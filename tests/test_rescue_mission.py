@@ -650,3 +650,16 @@ def test_simulation_never_imports_the_mission_package(package):
                 base = ".".join(base + ([node.module] if node.module else []))
                 names = [base] + [f"{base}.{a.name}" for a in node.names]
             assert not any(n == "naigos.mission" or n.startswith("naigos.mission.") for n in names), path
+
+
+def test_a_missed_pass_flies_out_before_turning_back():
+    r = Rig()
+    r.verify(0, pose_signal="NONE")
+    r.pos[0, 0] += 900.0  # passed it, nose pointing away
+    assert abs(r.steer()[0, 0]) < 0.05  # straight on
+    r.pos[0, 0] += 2_000.0
+    assert abs(r.steer()[0, 0]) < 0.05
+    r.pos[0, 0] += 1_000.0
+    assert abs(r.steer()[0, 0]) > 0.5  # far enough: back to it
+    r.psi[0] = np.pi
+    assert abs(r.steer()[0, 0]) < 0.05

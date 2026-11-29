@@ -32,6 +32,7 @@ GOOD_SIGNALS = ("Y_READY", "WAVING_URGENT", "PERSON_DETECTED")
 DEPARTURES = (d.DIVERT, d.ABORT, d.REPORT_UNABLE)
 UNSEEN_MAX_S = 180.0  # a contact not seen again for this long is given up
 CONTACT_MAX_S = 600.0  # ... and so is one that never ends in boarding
+PASS_MISSED_M, PASS_EXTEND_M = 1_100.0, 3_500.0  # missed pass: fly out this far, then return
 SAME_CONTACT_M = 3_000.0  # two estimates closer than this are one contact
 
 
@@ -122,6 +123,7 @@ class RescueMissionController(CSARMissionController):
         self._noted: dict | None = None
         self._holding, self._at_gate = np.zeros(b, bool), np.zeros(b, bool)
         self._hold_center = np.zeros((b, 2))
+        self._outbound = np.zeros(b, bool)
         self._bearing = np.full(b, np.nan)
         self._exit: list[tuple | None] = [None] * b
         self._closed: list[tuple[float, float]] = []
@@ -515,8 +517,8 @@ class RescueMissionController(CSARMissionController):
         p.phase, p.estimated_target_enu = "EXFIL", self._plane_exfil_target(pos)
 
     # ------------------------------------------------------------- steering
-    def _waypoint(self, i: int, pos, target):
-        """Where HOLD or REROUTE sends the aircraft, or None to fly its phase."""
+    def _waypoint(self, i: int, pos, target, psi: float = 0.0):
+        """Where HOLD, REROUTE or a missed pass sends the aircraft, or None to fly its phase."""
         card, q = self.card, pos[:2]
         if self._holding[i]:
             rel = q - self._hold_center[i]
@@ -529,6 +531,18 @@ class RescueMissionController(CSARMissionController):
             side = -1.0 if self._bearing[i] > 0 else 1.0  # away from the track
             return (q + along * min(card.reroute_lookahead_m, length)
                     + side * card.reroute_offset_m * np.array([-along[1], along[0]]))
+        # The parent turns hardest onto a marker inside its own turning circle and then
+        # orbits it banked 60 degrees with the camera blurred. Fly out and come back level.
+        self._outbound[i] &= self.contacts[i] is not None
+        if self.contacts[i] is not None and self.planes[i].phase in ("CIRCLE_BACK", "VERIFY"):
+            dist = math.dist(target[:2], q)
+            err = math.atan2(target[1] - q[1], target[0] - q[0]) - psi
+            if dist > PASS_EXTEND_M:
+                self._outbound[i] = False
+            elif dist < PASS_MISSED_M and math.cos(err) < math.cos(0.55):
+                self._outbound[i] = True
+            if self._outbound[i]:
+                return q + 10_000.0 * np.array([math.cos(psi), math.sin(psi)])
         return None
 
     def steer_actions(self, base_actions, pos_enu, psi, gamma, phi, speed, alt_agl, alive, max_lock):
@@ -547,7 +561,8 @@ class RescueMissionController(CSARMissionController):
                     p.phase = "EXFIL"
                     p.estimated_target_enu = self._exit[i] or self._plane_exfil_target(pos[i])
                     continue
-                wp = self._waypoint(i, pos[i], self._targets[i] if p.phase == "SEARCH" else p.estimated_target_enu)
+                wp = self._waypoint(i, pos[i], self._targets[i] if p.phase == "SEARCH"
+                                    else p.estimated_target_enu, float(psi[i]))
                 if wp is not None:
                     x0, x1, y0, y1 = self.bounds
                     m = 0.08 * min(x1 - x0, y1 - y0)
