@@ -194,7 +194,7 @@ def test_the_export_is_the_cesium_page_with_nothing_left_to_fetch(exported):
     srcs = re.findall(r'<script[^>]*src="([^"]+)"', html)
     assert len(srcs) == 1 and "cesium.com/downloads/cesiumjs" in srcs[0]
     assert "three.min.js" not in html, "the three.js viewer is gone; nothing may reload it"
-    assert "http://" not in html
+    assert "http://" not in html.replace('xmlns="http://www.w3.org/2000/svg"', "")
 
 
 def test_the_embed_stands_in_for_exactly_the_routes_the_page_fetches(exported):

@@ -266,5 +266,7 @@ def test_cesium_page_has_one_pinned_external_script():
 
     srcs = re.findall(r'<script[^>]*src="([^"]+)"', html)
     assert srcs == ["https://cesium.com/downloads/cesiumjs/releases/1.145/Build/Cesium/Cesium.js"]
-    assert "http://" not in html.replace("http://127.0.0.1", "")
+    # The inline SVG namespace is an identifier, with no network request.
+    outbound = html.replace('xmlns="http://www.w3.org/2000/svg"', "")
+    assert "http://" not in outbound.replace("http://127.0.0.1", "")
     assert "__ION_TOKEN__" in html  # the substitution point the server fills
