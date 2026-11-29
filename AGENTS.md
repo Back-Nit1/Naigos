@@ -36,3 +36,30 @@ not touched.
 | `naigos/mission/rescue.py`, `tests/test_rescue_mission.py`, `docs/RESCUE_DECISIONS.md` | `feat/rescue-decisions` |
 
 If you need a file you do not own, ask the user first.
+
+---
+
+## Live Viewer & CSAR Architecture (`design.md`)
+
+Before modifying `naigos/demo/live.py`, `naigos/demo/assets/cesium.html`, or
+`naigos/vision/camera.py`, read `design.md` at the repo root. Key invariants:
+
+1. **Do not replace CesiumJS or split terrain/HTTP into separate processes** without
+   new profiling data. Measured costs on Apple M4 Pro CPU: 1.8 ms/step baseline,
+   9.8 ms/step with CSAR vision, 0.07–0.11 s terrain load, 0.27 ms SSE JSON.
+2. **Never let `Simulation.run()` die silently.** Exceptions are caught, logged to
+   `stderr`, and published as `sim_error` so `cesium.html` shows a red banner.
+   `_stream()` must emit on `sim_error` changes as well as `t` changes, and send
+   SSE keep-alives.
+3. **Keep stall catch-up bounded (`MAX_CATCHUP_S = 0.5` s).** Do not revert to an
+   unbounded `next_tick += dt_wall` schedule that replays stalls as a fast-forward burst.
+4. **Preserve live-mode interpolation in `cesium.html`.** In live mode (`!isReplay`),
+   aircraft positions, orientations, trails, and chase camera are interpolated via
+   `liveAim`/`liveEval` (1-frame lag, never extrapolated) and snap on `retasked` /
+   respawn. Keep `ArcType.NONE` and cached `LOS_MAT` / lock colors to avoid per-tick
+   geodesic/material rebuilds.
+5. **NumPy 2 integer safety in `naigos/vision/camera.py`.** Terrain hash math uses
+   `int64` because `seed * 83492791` overflows `int32` for plane 1+ (`seed >= 26`).
+6. **Tests & local launcher:** Run `pytest tests/test_live_resilience.py` alongside
+   `tests/test_vision_csar.py` and `tests/test_visual_fidelity.py`. Launch Tehran
+   locally with `./scripts/run_tehran_live.sh` (pass `--port 8766` if `8765` is busy).
