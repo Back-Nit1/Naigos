@@ -502,6 +502,9 @@ class Simulation:
     # Handed plain coordinates each publish; it can read nothing else and
     # nothing it returns is fed back into the step.
     ambience: object = None
+    # Opt-in downward-vision mission controller (naigos.vision.csar.CSARMissionController).
+    # Steers strictly through the 3-axis flight-control space (bank, gamma, throttle).
+    vision_mission: object = None
 
     snapshot: dict = field(default_factory=dict)
     counters: Counters = field(default_factory=Counters)
@@ -533,6 +536,23 @@ class Simulation:
         self._step = jax.jit(
             self._raw_step if self.policy_memory is None else self._raw_recurrent_step
         )
+        self._step_action = (
+            jax.jit(self._raw_step_action) if self.vision_mission is not None else None
+        )
+        self._policy_act = (
+            jax.jit(
+                (lambda obs, key: self.policy(obs, key))
+                if self.policy_memory is None
+                else (lambda obs, key, mem: self.policy(obs, key, mem))
+            )
+            if self.vision_mission is not None
+            else None
+        )
+        self._vision_payload = (
+            self.vision_mission.to_frame_payload(self.georef)
+            if self.vision_mission is not None
+            else None
+        )
         self._track = self._build_tracker()
         self._respawn = jax.jit(self.env.respawn)
         self._reroll = jax.jit(self.env.reroll_threats)
@@ -555,6 +575,13 @@ class Simulation:
             action, feasible = self._afilter(state, obs, action)
         state2, obs2, terms, done, info = self.env.step(state, action)
         return state2, obs2, terms, info, feasible, k_next
+
+    def _raw_step_action(self, state, obs, action):
+        feasible = jnp.ones((self.env.cfg.n_blue,), dtype=bool)
+        if self._afilter is not None:
+            action, feasible = self._afilter(state, obs, action)
+        state2, obs2, terms, done, info = self.env.step(state, action)
+        return state2, obs2, terms, done, info, feasible
 
     def _raw_recurrent_step(self, state, obs, memory, key):
         k_pol, k_next = jax.random.split(key)
@@ -590,7 +617,40 @@ class Simulation:
         while not self._stop.is_set():
             self.key, k = jax.random.split(self.key)
             state_before = self.state
-            if self.policy_memory is None:
+            if self.vision_mission is not None:
+                if self.policy_memory is None:
+                    base_act = self._policy_act(self.obs, k)
+                else:
+                    base_act, self.policy_memory = self._policy_act(
+                        self.obs, k, self.policy_memory
+                    )
+                st_cur = jax.device_get(self.state)
+                pos_cur = np.asarray(st_cur.air.pos)
+                g_cur = np.asarray(
+                    _ground_m(self.state.hmap, cfg.terrain,
+                              self.state.air.pos[:, 0], self.state.air.pos[:, 1])
+                )
+                agl_cur = pos_cur[:, 2] - g_cur
+                max_lock = np.max(np.asarray(st_cur.lock), axis=0)
+                steered = self.vision_mission.steer_actions(
+                    np.asarray(jax.device_get(base_act)),
+                    pos_cur,
+                    np.asarray(st_cur.air.psi),
+                    np.asarray(st_cur.air.gamma),
+                    np.asarray(st_cur.air.phi),
+                    np.asarray(st_cur.air.speed),
+                    agl_cur,
+                    np.asarray(st_cur.alive),
+                    max_lock,
+                )
+                state2, obs2, terms, done, info, feasible = self._step_action(
+                    self.state, self.obs, jnp.asarray(steered, dtype=jnp.float32)
+                )
+                if self.policy_memory is not None:
+                    self._reset_policy_memory(
+                        np.asarray(jax.device_get(info["agent_done"] | done))
+                    )
+            elif self.policy_memory is None:
                 state2, obs2, terms, info, feasible, _ = self._step(
                     self.state, self.obs, k
                 )
@@ -642,6 +702,25 @@ class Simulation:
 
             # Measured, not scheduled: read after the step's work, before the
             # sleep toward the requested pace. Nothing reads it back.
+            if self.vision_mission is not None:
+                st_v = jax.device_get(self.state)
+                pos_v = np.asarray(st_v.air.pos)
+                g_v = np.asarray(
+                    _ground_m(self.state.hmap, cfg.terrain,
+                              self.state.air.pos[:, 0], self.state.air.pos[:, 1])
+                )
+                self.vision_mission.step(
+                    pos_v,
+                    np.asarray(st_v.air.psi),
+                    np.asarray(st_v.air.gamma),
+                    np.asarray(st_v.air.phi),
+                    np.asarray(st_v.air.speed),
+                    pos_v[:, 2] - g_v,
+                    np.asarray(st_v.alive),
+                    cfg.dt,
+                    render_preview=True,
+                )
+                self._vision_payload = self.vision_mission.to_frame_payload(self.georef)
             self.achieved.record(self.sim_t, time.perf_counter())
             self._publish(np.asarray(jax.device_get(feasible)), np.asarray(t.exposure), done_mask)
 
@@ -804,6 +883,8 @@ class Simulation:
             # time; empty unless --ambience was asked for
             "ambience": self._ambience_events(lon, lat, tpos, st),
         }
+        if self._vision_payload is not None:
+            frame["vision_mission"] = self._vision_payload
         with self._lock:
             self.snapshot = frame
 
@@ -1538,6 +1619,12 @@ def main(argv=None) -> int:
                     help="seed for the presentation-only ambience stream; same seed, same effects")
     ap.add_argument("--replay", default=None,
                     help="scrub a recorded rollout (runs/demo/demo.json) instead of streaming live")
+    ap.add_argument("--mission", default="none", choices=("none", "csar"),
+                    help="opt-in downward-vision mission mode: csar enables OpenCV + MediaPipe "
+                         "orange distress-marker search, circle-back verification, pickup docking, "
+                         "and stranded-personnel sprites in the viewer.")
+    ap.add_argument("--pose-model", default=None,
+                    help="optional local path to a MediaPipe pose_landmarker .task bundle")
     ap.add_argument("--open", action="store_true")
     ap.add_argument("--smoke-render", action="store_true",
                     help="print what the viewer would draw -- terrain source, imagery, model "
@@ -1624,6 +1711,18 @@ def main(argv=None) -> int:
     require_actor_ego_dim(params, cfg, ckpt)
 
     env = NaigosEnv(cfg, hmap=hmap)
+    vision_mission = None
+    if a.mission == "csar" and not a.replay:
+        from ..vision.csar import CSARMissionController
+
+        vision_mission = CSARMissionController(
+            bounds=(0.0, cfg.terrain.extent_x, 0.0, cfg.terrain.extent_y),
+            hmap=np.asarray(hmap),
+            terrain_cfg=cfg.terrain,
+            n_planes=cfg.n_blue,
+            n_groups=3,
+            pose_model_path=a.pose_model,
+        )
     sim = Simulation(
         env=env,
         policy=greedy_policy(params, cfg, **policy_kwargs(blob)),
@@ -1632,6 +1731,7 @@ def main(argv=None) -> int:
         use_cbf=a.cbf,
         reroll_s=a.reroll,
         ambience=None if a.replay else presentation.live_ambience(),
+        vision_mission=vision_mission,
     )
     replay = None
     if a.replay:

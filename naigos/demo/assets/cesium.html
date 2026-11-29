@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Naigos — live</title>
 <script src="https://cesium.com/downloads/cesiumjs/releases/1.145/Build/Cesium/Cesium.js"></script>
 <link href="https://cesium.com/downloads/cesiumjs/releases/1.145/Build/Cesium/Widgets/widgets.css" rel="stylesheet">
@@ -98,36 +99,92 @@
   #layerprov .un { color:var(--amber); }
   #urbanstatus { font-size:11px; font-variant-numeric:tabular-nums; }
   #urbanstatus .warn { color:var(--amber); }
+  #visionpanel { margin-top:8px; padding-top:4px; border-top:1px solid #223045; }
+  #visionsummary { font-size:11px; color:#cfe3ff; margin-bottom:6px; font-variant-numeric:tabular-nums; }
+  #visioncam { width:100%; max-width:168px; aspect-ratio:1/1; border:1px solid #355174;
+               border-radius:6px; display:block; margin:4px 0 6px; background:#09101a; image-rendering:pixelated; }
+  #visionplanes .vp { font-size:10.5px; padding:3px 0; border-bottom:1px solid #162030; line-height:1.35; }
+  #visionplanes .vp-top { display:flex; align-items:center; gap:6px; }
+  #visionplanes .vp-phase { font-weight:700; font-size:10px; padding:1px 5px; border-radius:4px;
+                            background:#1b2a40; color:#8ec5ff; letter-spacing:.04em; }
+  #visionplanes .vp-phase.cb { background:#3a260a; color:#ffb648; }
+  #visionplanes .vp-phase.dock { background:#0c3522; color:#45d17a; }
+  #visionplanes .vp-phase.exfil { background:#2a1742; color:#d29bff; }
+  #visionplanes .vp-pax { font-size:10px; color:#45d17a; font-weight:700; margin-left:auto; }
+  #visionplanes .vp-readout { color:#c9d7ea; margin-top:2px; }
   #urbanstatus .okc { color:#5fe3d0; }
   #urbannote.warnnote { color:var(--amber); }
   #t-occlusion.on { background:var(--amber); border-color:var(--amber); color:#1d1203; }
+  :root { --panel:#101b22f2; --line:#334750; --fg:#f1f5f3; --dim:#a3b4b9;
+          --accent:#bce8dd; --ui:system-ui,sans-serif; }
+  #hud,#status,#replaybar,#viewbar,#visualonly,#citybanner { font-family:var(--ui); }
+  #hud { top:16px; left:16px; width:min(306px,calc(100% - 32px));
+         box-sizing:border-box; padding:16px; border-radius:12px; box-shadow:0 12px 36px #040a1050;
+         max-height:calc(100% - 134px); }
+  #hud h1 { color:var(--accent); font-size:11px; font-weight:700; letter-spacing:.17em; }
+  #theatre { display:block; margin:5px 0 0; color:var(--fg); font-size:24px;
+             font-weight:650; line-height:1.1; letter-spacing:-.035em; }
+  #scenario { background:transparent; border:0; border-left:2px solid #b89255; border-radius:0;
+              padding:0 0 0 8px; margin:0 0 14px; }
+  #hud h2 { letter-spacing:.08em; }
+  #hud button,#viewbar button,#replaybar button { font-size:12px; padding:6px 9px; }
+  #hud button.on,#viewbar button.on,#replaybar button.on { background:var(--accent); border-color:var(--accent); color:#162d29; }
+  button:hover:not(:disabled) { border-color:var(--accent); }
+  button:focus-visible,summary:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  #aircraft { display:grid; gap:4px; }
+  #aircraft .ac { width:100%; text-align:left; background:#16262e; }
+  #aircraft .ac[aria-pressed="true"] { border-color:var(--accent); }
+  .aircraft-name { min-width:48px; }
+  .aircraft-height { color:var(--dim); font-size:11px; }
+  #hud details { border-top:1px solid var(--line); padding-top:8px; margin-top:10px; }
+  #hud details summary { width:fit-content; cursor:pointer; font-weight:600; }
+  #viewbar { position:absolute; top:16px; right:16px; max-width:calc(100% - 350px);
+             display:flex; justify-content:flex-end; gap:6px; padding:6px; background:var(--panel);
+             border:1px solid var(--line); border-radius:10px; }
+  #status { top:auto; bottom:38px; right:16px; font:11px ui-monospace,monospace; }
+  #visualonly,#citybanner { top:72px; left:338px; right:16px; }
+  #replaybar { left:16px; right:16px; bottom:32px; padding:8px 12px;
+               display:grid; grid-template-columns:auto 1fr; gap:7px 12px; }
+  #replaybar .rp-label { align-self:center; }
+  #replay-moments { grid-column:2; display:flex; gap:5px; overflow-x:auto; padding:2px; }
+  #replay-moments button { flex:none; }
+  #replaybar ~ #status { z-index:1; }
+  body.replay #status { bottom:136px; }
+  #eventlog button { width:100%; text-align:left; background:#16262e; margin-bottom:3px; }
+  #detail-banner { position:absolute; top:122px; right:16px; max-width:260px;
+                   padding:8px 11px; border:1px solid var(--amber); border-radius:8px;
+                   background:var(--panel); color:#f2d49e; font:12px/1.4 var(--ui); z-index:6; }
+  @media (max-width:740px) {
+    #hud { top:auto; bottom:66px; max-height:35%; width:min(300px,calc(100% - 24px)); left:12px; padding:10px; }
+    body.replay #hud { bottom:138px; }
+    #theatre { font-size:18px; }
+    #viewbar { top:10px; left:10px; right:10px; max-width:none; justify-content:flex-start; overflow-x:auto; }
+    #viewbar button { flex:none; }
+    #visualonly,#citybanner { left:10px; right:10px; top:62px; }
+    #replaybar { left:10px; right:10px; }
+    #status { right:10px; }
+  }
+  @media (prefers-reduced-motion:reduce) { .live { animation:none; } .meter > i { transition:none; } }
 </style>
 </head>
 <body>
 <div id="cesiumContainer"></div>
 
 <div id="hud">
-  <h1>NAIGOS <span style="color:var(--dim);font-weight:400" id="theatre"></span></h1>
+  <h1>NAIGOS</h1>
+  <div id="theatre"></div>
   <div class="sub"><span class="live"></span><span id="rate"></span></div>
   <div id="scenario"><span id="sc-label"></span><span class="ck" id="sc-ckpt"></span></div>
 
-  <h2>Aircraft — worst track held on it</h2>
+  <h2>Aircraft · tracking level</h2>
   <div id="aircraft"></div>
 
+  <details>
+  <summary>Analysis and layers</summary>
   <h2>Cumulative</h2>
   <table id="counters"></table>
   <!-- live only: one cell per completed threat layout, coloured by its success rate -->
   <div id="layoutstrip" role="list" aria-label="success rate per completed threat layout" hidden></div>
-
-  <h2>Camera</h2>
-  <div class="row">
-    <button id="t-overview" class="on">terrain overview</button>
-    <button id="t-follow">follow aircraft</button>
-    <button id="t-topdown">top-down analysis</button>
-    <button id="t-urban">urban overview</button>
-    <button id="t-street">street canyon</button>
-    <span id="cam-city" class="row"></span>
-  </div>
 
   <h2>Layers</h2>
   <div class="row">
@@ -142,6 +199,8 @@
     <button id="t-shade" class="on">hillshade</button>
     <button id="t-imagery" class="on">imagery</button>
     <button id="t-photo">photoreal</button>
+    <button id="t-aerial" hidden>Aerial imagery</button>
+    <button id="t-detail" hidden>Detailed terrain</button>
   </div>
   <div id="modelwarn" hidden></div>
 
@@ -173,16 +232,34 @@
   </div>
   <div class="note" id="atmosnote"></div>
 
-  <h2>Events — from recorded simulation state</h2>
-  <div id="eventlog"></div>
-  <div class="note" id="eventnote"></div>
+  <div id="visionpanel" hidden>
+    <h2>Downward Vision &amp; CSAR Mission</h2>
+    <div id="visionsummary"></div>
+    <img id="visioncam" alt="Downward EO camera feed" hidden>
+    <div id="visionplanes"></div>
+  </div>
 
   <div class="note" id="note"></div>
   <div class="note" id="terrainnote"></div>
   <div class="note" id="imagerynote"></div>
   <div class="note" id="visualnote"></div>
+  <div class="note" id="eventnote"></div>
+  </details>
+  <details>
+    <summary>Recent events</summary>
+    <div id="eventlog"></div>
+  </details>
 </div>
 
+<nav id="viewbar" aria-label="Camera views">
+  <button id="t-overview" class="on">Overview</button>
+  <button id="t-follow">Follow</button>
+  <button id="t-topdown">Map</button>
+  <button id="t-urban">City</button>
+  <button id="t-street">Street</button>
+  <span id="cam-city" class="row"></span>
+</nav>
+<div id="detail-banner" role="status" hidden>Detailed terrain · presentation only. Flight paths and detection still use the simulation terrain.</div>
 <!-- Shown for as long as, and only as long as, the photorealistic mode is on. -->
 <div id="visualonly" hidden>
   <div class="vo-title" id="vo-title"></div>
@@ -205,8 +282,10 @@
 <div id="filenote" hidden></div>
 
 <div id="replaybar" hidden>
-  <span class="rp-label">policy</span>
+  <span class="rp-label">Flight policy</span>
   <span id="rp-policies" class="row"></span>
+  <span class="rp-label">Key moments</span>
+  <div id="replay-moments" aria-label="Replay key moments"></div>
 </div>
 
 <script>
@@ -3083,6 +3162,137 @@ async function boot() {
   startAmbience(() => ambLive.list, () => ambLive.t + Math.min(
     (performance.now() - ambLive.wall) / 1000 * (scene.speed || 1), 2 * (scene.dt_s || 1)));
 
+  // ---- Downward Vision & CSAR stranded-personnel sprites ------------------
+  function makeSoldierSprite(state) {
+    const ring = state === "boarding" ? "#45d17a"
+               : state === "spotted" || state === "verifying" ? "#ff7a1a"
+               : state === "extracted" ? "#6c829e" : "#ffb648";
+    const bg = state === "boarding" ? "rgba(12,53,34,0.88)"
+             : state === "extracted" ? "rgba(22,30,44,0.65)" : "rgba(24,18,10,0.86)";
+    const panelFill = state === "extracted" ? "#5c6d80" : "#ff5a00";
+    const bodyCol = state === "extracted" ? "#93a5bc" : "#f5f8ff";
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+      <circle cx="32" cy="32" r="29" fill="${bg}" stroke="${ring}" stroke-width="3.2"/>
+      <!-- Fluorescent orange VS-17 distress panel -->
+      <rect x="8" y="40" width="18" height="12" rx="2" fill="${panelFill}" stroke="#ffd27a" stroke-width="1.5"/>
+      <!-- Stranded soldier 1 (SAR 'Y' arms raised) -->
+      <circle cx="36" cy="20" r="4.2" fill="${bodyCol}"/>
+      <path d="M27 17 L36 27 L45 17 M36 26 L36 40 M36 40 L30 51 M36 40 L42 51"
+            stroke="${bodyCol}" stroke-width="3" stroke-linecap="round" fill="none"/>
+      <!-- Stranded soldier 2 (beside panel) -->
+      <circle cx="50" cy="24" r="3.4" fill="${bodyCol}" opacity="0.9"/>
+      <path d="M44 22 L50 30 L56 22 M50 29 L50 40 M50 40 L46 49 M50 40 L54 49"
+            stroke="${bodyCol}" stroke-width="2.4" stroke-linecap="round" fill="none" opacity="0.9"/>
+    </svg>`;
+    return "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
+  }
+  const CSAR_SPRITES = {
+    hidden: makeSoldierSprite("hidden"),
+    spotted: makeSoldierSprite("spotted"),
+    verifying: makeSoldierSprite("verifying"),
+    boarding: makeSoldierSprite("boarding"),
+    extracted: makeSoldierSprite("extracted"),
+  };
+  const csarEntities = new Map();
+
+  function drawVisionMission(vm) {
+    const panel = document.getElementById("visionpanel");
+    if (!vm) {
+      panel.hidden = true;
+      return;
+    }
+    panel.hidden = false;
+    const activeGroups = (vm.groups || []).filter(g => g.state !== "extracted").length;
+    document.getElementById("visionsummary").textContent =
+      `mission: ${vm.mission_type || "CSAR"} · rescued: ${vm.total_rescued || 0} · active groups: ${activeGroups}`;
+
+    // Render stranded-personnel & orange distress-marker sprites on the globe
+    const seenIds = new Set();
+    for (const g of vm.groups || []) {
+      seenIds.add(g.group_id);
+      const pos = c3(g.lon, g.lat, (g.alt || 0) + 14);
+      const sprite = CSAR_SPRITES[g.state] || CSAR_SPRITES.hidden;
+      const pct = Math.round((g.boarding_progress || 0) * 100);
+      const lbl = g.state === "boarding"
+        ? `BOARDING ${pct}% (${g.count} SOLDIERS)`
+        : g.state === "extracted"
+        ? `EXTRACTED (${g.count})`
+        : g.state === "spotted" || g.state === "verifying"
+        ? `${g.count} SOLDIERS · VS-17 SPOTTED`
+        : `${g.count} SOLDIERS · DISTRESS`;
+      const lblCol = g.state === "boarding" ? "#45d17a"
+                   : g.state === "extracted" ? "#8b9cb3" : "#ffb648";
+      let ent = csarEntities.get(g.group_id);
+      if (!ent) {
+        ent = viewer.entities.add({
+          position: pos,
+          billboard: {
+            image: sprite,
+            width: 34,
+            height: 34,
+            verticalOrigin: Cesium.VerticalOrigin.BOTTOM,
+            disableDepthTestDistance: Number.POSITIVE_INFINITY,
+          },
+          label: {
+            text: lbl,
+            font: "bold 11px monospace",
+            fillColor: Cesium.Color.fromCssColorString(lblCol),
+            outlineColor: Cesium.Color.BLACK,
+            outlineWidth: 2,
+            style: Cesium.LabelStyle.FILL_AND_OUTLINE,
+            pixelOffset: new Cesium.Cartesian2(0, -40),
+            disableDepthTestDistance: Number.POSITIVE_INFINITY,
+          },
+        });
+        csarEntities.set(g.group_id, ent);
+      } else {
+        ent.position = pos;
+        ent.billboard.image = sprite;
+        ent.billboard.scale = g.state === "boarding" ? 1.2 : g.state === "extracted" ? 0.75 : 1.0;
+        ent.label.text = lbl;
+        ent.label.fillColor = Cesium.Color.fromCssColorString(lblCol);
+      }
+    }
+    for (const [gid, ent] of csarEntities.entries()) {
+      if (!seenIds.has(gid)) {
+        viewer.entities.remove(ent);
+        csarEntities.delete(gid);
+      }
+    }
+
+    // Per-plane CV readout & live downward camera preview
+    let previewB64 = null;
+    const rows = (vm.planes || []).map(p => {
+      if (!previewB64 && p.preview_jpeg_b64) previewB64 = p.preview_jpeg_b64;
+      if (p.detection && p.detection.marker_found && p.preview_jpeg_b64) {
+        previewB64 = p.preview_jpeg_b64;
+      }
+      const col = AC_COLORS[p.plane_id % AC_COLORS.length].toCssColorString();
+      const phClass = p.phase === "PICKUP_DOCK" ? "dock"
+                    : p.phase === "CIRCLE_BACK" || p.phase === "VERIFY" ? "cb"
+                    : p.phase === "EXFIL" ? "exfil" : "";
+      const pax = p.passengers_aboard > 0
+        ? `<span class="vp-pax">+${p.passengers_aboard} ABOARD</span>` : "";
+      return `<div class="vp">
+        <div class="vp-top">
+          <span class="dot" style="background:${col}"></span>
+          <span>P${p.plane_id}</span>
+          <span class="vp-phase ${phClass}">${p.phase}</span>
+          ${pax}
+        </div>
+        <div class="vp-readout">${p.readout}</div>
+      </div>`;
+    }).join("");
+    document.getElementById("visionplanes").innerHTML = rows;
+    const cam = document.getElementById("visioncam");
+    if (previewB64) {
+      cam.src = "data:image/jpeg;base64," + previewB64;
+      cam.hidden = false;
+    } else {
+      cam.hidden = true;
+    }
+  }
+
   const es = new EventSource("/stream");
   es.onmessage = async ev => {
     const f = JSON.parse(ev.data);
@@ -3095,6 +3305,7 @@ async function boot() {
     document.getElementById("clock").textContent = f.t.toFixed(0);
     drawThreats(f.threats, /* place */ true);
     drawAircraft(f.aircraft, false);
+    drawVisionMission(f.vision_mission);
     takeEvents(f.events);
     liveAmbience(f);
     renderCounters(f.counters, false);
