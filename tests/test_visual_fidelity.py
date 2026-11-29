@@ -432,7 +432,7 @@ def test_the_exported_artifact_fetches_nothing_but_cesium(recording, tmp_path):
     embed = json.loads(re.search(r"^const EMBED = (\{.*\});$", html, re.M).group(1))
     for m in embed["/scene"]["models"]["models"].values():
         assert m["uri"].startswith("data:")
-    assert "http://" not in html
+    assert "http://" not in html.replace('xmlns="http://www.w3.org/2000/svg"', "")
     # no model is fetched from the live route either -- it does not exist here
     assert '"uri": "/models/' not in html and '"uri":"/models/' not in html
     assert re.findall(r'<script[^>]*src="([^"]+)"', html) == [
