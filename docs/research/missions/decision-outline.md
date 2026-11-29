@@ -1,0 +1,109 @@
+# Mission decision outline (proposed)
+
+Nothing here is implemented. It is a design for review, built on the four evidence
+files in this folder. Evidence says which decisions matter. It does not supply
+thresholds: almost all are UNKNOWN, so every number must be a labeled simulation
+assumption that is swept in testing.
+
+Invariant: blue stays unarmed. The three flight controls do not change. Combat
+missions contribute only timing, support, risk and withdrawal decisions.
+
+## Layers
+
+| layer | decides | status |
+|---|---|---|
+| Tasking (scripted) | mission, priority, risk limit, re-task | new |
+| Mission decision | one choice from the list below | new |
+| Route intent | one of nine routes (`naigos/planner/intents.py`) | exists, offline |
+| Flight actor | bank, flight-path angle, throttle | exists |
+| CBF | last-moment correction; attempted backstop, not a guarantee | exists |
+
+A separate mission-decision vocabulary is needed. The nine intent labels are
+persisted in datasets and should not be repurposed.
+
+## Mission card (input, fixed shape)
+
+Objective and type; priority; risk limit and who set it; minimum team count;
+support required; time window; fuel reserve and recovery options; lost-comms plan;
+age and confidence of each key report; which choices need higher approval.
+
+## Choices
+
+CONTINUE, HOLD, REROUTE, COMMIT, DIVERT, ABORT, HAND_OFF, REPORT_UNABLE.
+ABORT means end the task and recover safely. DIVERT means recover elsewhere.
+COMMIT passes a gate and is unavailable until that gate's checks pass.
+
+## Decision order (design choice)
+
+1. Immediate safety: terrain, collision, aircraft limits, fuel to recover.
+2. Survival of this aircraft and the team.
+3. Authority and the risk limit. An agent may be more cautious than the limit,
+   never less.
+4. Feasibility: team count, support, weather, time window.
+5. Information: too old or too uncertain means hold, confirm or report.
+6. Mission value.
+7. Efficiency.
+
+Steps 1 and 3 are limits, not reward weights that mission value can outbid.
+
+## Decision rules and their evidence
+
+| trigger | rule | evidence |
+|---|---|---|
+| Team below minimum | ABORT unless tasking changes it | Eagle Claw |
+| Required support lost | re-evaluate; no silent CONTINUE | Package Q |
+| Report old or unverified | no COMMIT; HOLD or confirm | Vega 31, Basher 52 |
+| Losses mount | HOLD or ABORT; a new method needs new tasking | Bat 21 |
+| Identity unconfirmed | say so; do not infer from location | 1994 fratricide, JP 3-01 |
+| Weather closes | change plan, HOLD or DIVERT | Vega 31, Bat 21 |
+| Fuel near reserve | DIVERT before the reserve is spent | civil IFR rule, analogue only |
+| Communications lost | follow the card's plan | civil 91.185, analogue only |
+| Threat reach uncertain | widen standoff | RQ-4 2019 (inference) |
+| On-scene lead must leave | HAND_OFF before leaving | Vega 31 |
+| Aborting | recovery is still a hazardous phase | Eagle Claw |
+
+## Mission families, in build order
+
+1. Personnel recovery: search, locate, authenticate, COMMIT gate, recover, leave.
+   Survivor has uncertain position and a time limit; detection may start from
+   POD = 1 - exp(-C), the random-search baseline.
+2. Surveillance and relay: orbit, report with age and confidence, hand off.
+   Closest to the existing time-on-station family.
+3. Airlift and resupply: delivery window, abort, divert, saturated destination.
+4. Package timing and support: rendezvous and support loss, unarmed roles only.
+
+Not planned: maritime counter-surface and armed overwatch (no doctrine read), and
+aeromedical evacuation as its own family (phases unsourced).
+
+## Outcomes
+
+Primary completion; justified abort; unjustified abort; safe divert; loss;
+timeout; unauthorized decision. Today a timeout counts as failure and no outcome
+credits a correct abort. Justification is judged on what the agent could observe
+at the time, not on how the episode ended.
+
+## Evaluation
+
+- Branch each decision over all allowed choices under common random numbers, as
+  `docs/QWEN_PLANNER.md` proposes for route intents.
+- Paired scenarios differing in one fact (support present or lost, report fresh or
+  stale). The right choice must flip.
+- Report missed aborts and unnecessary aborts separately.
+- Baselines: always CONTINUE, always ABORT, and these rules hand-written.
+- Held-out missions, seeds and theatres. Unsafe and unauthorized counts shown
+  beside success rate.
+
+## Build phases
+
+1. Mission card, choices, outcomes and the rule-based decider, behind a new opt-in
+   environment identity. Baseline observations and checkpoints unchanged.
+2. Personnel recovery family and paired-scenario tests.
+3. Surveillance and relay, comms loss, hand-off.
+4. Learned decider, only if it beats the rules on held-out scenarios.
+
+## Open decisions
+
+- Does one agent decide for all four aircraft, or does each aircraft decide?
+- What does a lost aircraft cost relative to the objective, and who may change it?
+- Who reviews the rules? Doctrine was mostly unreadable, so someone with aircrew
+  or planning experience should check them before any realism claim.
