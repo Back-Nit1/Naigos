@@ -101,9 +101,14 @@ at the time, not on how the episode ended.
 3. Surveillance and relay, comms loss, hand-off.
 4. Learned decider, only if it beats the rules on held-out scenarios.
 
-## Open decisions
+## Decided
 
-- Does one agent decide for all four aircraft, or does each aircraft decide?
-- What does a lost aircraft cost relative to the objective, and who may change it?
-- Who reviews the rules? Doctrine was mostly unreadable, so someone with aircrew
-  or planning experience should check them before any realism claim.
+- One mission lead decides for the team. Every aircraft keeps its own safety abort,
+  which the lead cannot override.
+- Aircraft loss versus objective is a per-mission risk limit on the card, not one
+  fixed reward.
+
+## Open
+
+- JP 3-50, AFDP 3-50 and AFMAN 11-202v3 still need to be read, and someone with
+  aircrew or planning experience should check the rules before any realism claim.
