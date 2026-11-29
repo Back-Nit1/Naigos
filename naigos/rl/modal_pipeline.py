@@ -123,13 +123,16 @@ if modal is not None:
     # a candidate trains on its snapshot, never on whatever the image carried.
     # pyproj: `env_from_theatre` needs it on every real-theatre run; orbax: `rl.checkpoint`
     # imports it directly (flax only pulls it in transitively).
-    train_image = _finish(_base.pip_install(
+    _vision_base = _base.apt_install("libgl1", "libglib2.0-0")
+    train_image = _finish(_vision_base.pip_install(
         "jax[cuda12]>=0.4.34", "flax>=0.10", "optax>=0.2.3", "distrax>=0.1.5", "numpy>=1.26",
         "pyproj>=3.6", "orbax-checkpoint>=0.5",
+        "opencv-python-headless>=4.10", "mediapipe>=0.10",
         extra_index_url="https://storage.googleapis.com/jax-releases/jax_cuda_releases.html"))
-    eval_image = _finish(_base.pip_install(
+    eval_image = _finish(_vision_base.pip_install(
         "jax>=0.4.34", "flax>=0.10", "optax>=0.2.3", "distrax>=0.1.5", "numpy>=1.26",
         "pyproj>=3.6", "orbax-checkpoint>=0.5",
+        "opencv-python-headless>=4.10", "mediapipe>=0.10",
     ).env({"JAX_PLATFORMS": "cpu"}))
 
     app = modal.App(APP_NAME)

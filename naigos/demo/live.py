@@ -690,6 +690,8 @@ class Simulation:
                 self.counters.sorties += int(done_mask.sum())
                 # a new sortie: nothing from the old one can be emitted again
                 self.events.retask(done_mask)
+                if self.vision_mission is not None:
+                    self.vision_mission.on_retask(done_mask)
 
             if self.reroll_s > 0 and self.sim_t >= self._next_reroll:
                 self.key, kt = jax.random.split(self.key)

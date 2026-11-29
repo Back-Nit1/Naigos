@@ -399,3 +399,54 @@ def test_steer_actions_yields_to_rl_policy_under_high_threat_lock():
     assert np.all(actions >= -1.0) and np.all(actions <= 1.0)
     np.testing.assert_allclose(actions[0], base[0], atol=1e-6)
     assert not np.allclose(actions[1], base[1], atol=1e-3)
+
+
+def test_analyze_rejects_invalid_frame_shapes_and_dtypes():
+    with VisionPipeline() as pipe:
+        with pytest.raises(ValueError, match="BGR image"):
+            pipe.analyze(np.zeros((160, 160), dtype=np.uint8), 500.0)
+        with pytest.raises(ValueError, match="BGR image"):
+            pipe.analyze(np.zeros((4, 4, 3), dtype=np.uint8), 500.0)
+        with pytest.raises(ValueError, match="uint8"):
+            pipe.analyze(np.zeros((160, 160, 3), dtype=np.float32), 500.0)
+
+
+def test_contour_exact_orange_centroid_not_skewed_by_second_patch():
+    import cv2
+
+    img = np.full((160, 160, 3), (65, 92, 82), dtype=np.uint8)
+    # L-shaped / concave primary orange patch around (40..66, 40..66)
+    cv2.rectangle(img, (40, 40), (66, 48), (0, 95, 255), -1)
+    cv2.rectangle(img, (40, 40), (48, 66), (0, 95, 255), -1)
+    # Smaller separate orange patch tucked inside the L's bounding rectangle
+    cv2.rectangle(img, (58, 58), (64, 64), (0, 95, 255), -1)
+
+    det = VisionPipeline().analyze(img, alt_agl=500.0)
+    assert det.marker_found is True
+    # Exact area of the L-shaped contour is 27*9 + 18*9 = 405 px (not +49 from the inner box)
+    assert 390 <= det.orange_area_px <= 420
+
+
+def test_csar_on_retask_releases_group_and_clears_passengers():
+    group = StrandedGroup(
+        group_id=1,
+        pos_enu=(25_000.0, 25_000.0, 100.0),
+        count=3,
+        state="boarding",
+        boarding_s=3.0,
+        assigned_plane=0,
+    )
+    ctrl = CSARMissionController(
+        bounds=(0.0, 50_000.0, 0.0, 50_000.0), n_planes=2, groups=[group]
+    )
+    ctrl.planes[0].phase = "PICKUP_DOCK"
+    ctrl.planes[0].target_group_id = 1
+    ctrl.planes[0].passengers_aboard = 2
+
+    ctrl.on_retask(np.array([True, False]))
+    assert ctrl.planes[0].phase == "SEARCH"
+    assert ctrl.planes[0].passengers_aboard == 0
+    assert ctrl.planes[0].target_group_id is None
+    assert group.assigned_plane is None
+    assert group.state == "hidden"
+    assert group.boarding_s == 0.0
