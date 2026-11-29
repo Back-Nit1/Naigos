@@ -13,10 +13,15 @@ import pytest
 
 from naigos.data.enu import ENUGrid, TheatreTooSmall, natural_grid_shape, real_terrain
 from naigos.data.terrain import TerrainGrid
-from naigos.research.spec import COMPONENTS_DIR
+from naigos.research.cache import CACHE_DIR, load_manifest
+from naigos.research.spec import load_component
 
+# Not "does the spec exist": the spec is committed, the DEM it cites is gitignored. A DEM the
+# manifest lists but the disk lacks is a broken cache and must fail, not skip.
+_manifest = load_manifest()
 needs_cache = pytest.mark.skipif(
-    not (COMPONENTS_DIR / "data.terrain_dem.json").exists(),
+    not any(a["key"] in _manifest or (CACHE_DIR / a["path"]).exists()
+            for a in load_component("data.terrain_dem")["cached_artifacts"]),
     reason="research cache not built; run `naigos-research`",
 )
 
