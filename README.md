@@ -66,6 +66,26 @@ Three caveats that belong next to that table, not in a footnote:
   not the signature mechanic the design intended. Diagnosed in detail in
   [next-steps.md](next-steps.md) V-1.
 
+## See it fly
+
+Screen recordings of the live viewer's rescue mode over Tehran, sampled once per
+second and played at five times recording speed.
+
+**3D view:** threat envelopes, terrain, aircraft trails and stranded groups. Parts
+of this recording use 3x vertical exaggeration, labelled on screen.
+
+![Live 3D viewer over Tehran: six aircraft, red threat envelopes and stranded groups, with layers toggled and a follow camera](docs/artifacts/tehran_rescue_3d.gif)
+
+**Map and follow views:** top-down routes, red line-of-sight rays and chase camera.
+
+![Live map view over Tehran: aircraft routes, tracking levels and rescue markers, then a follow camera](docs/artifacts/tehran_rescue_map.gif)
+
+These show the viewer, not a benchmark result. The policy was trained on Owens
+Valley and flies Tehran zero-shot, with losses. The scenario is notional. Rescue
+mode blends in up to 95% hand-written guidance, and its search in these recordings
+steers toward the groups' true positions. Map data: OpenStreetMap contributors;
+rendered with CesiumJS.
+
 ## What exists beyond the shipped result
 
 The table above is still the only trained-policy result. Everything below is
