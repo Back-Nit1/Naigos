@@ -179,8 +179,9 @@ class SearchPlanner:
         g = np.exp(-self._dist2(ex, ey)[si, sj] / (2 * sigma**2))
         # P(report here | group in this cell) over P(report here | false alarm in the frame).
         lr = (2 * h * _TAN) ** 2 / (2 * math.pi * sigma**2) / P_FALSE
-        self._log_hit[si, sj] = np.minimum(
-            self._log_hit[si, sj] + np.log1p(lr * conf * g) - np.log1p(lr * old * g), LOG_LR_MAX)
+        hit = self._log_hit[si, sj] + np.log1p(lr * conf * g) - np.log1p(lr * old * g)
+        # Scale, do not clip: clipping would flatten the peak into a plateau.
+        self._log_hit[si, sj] = hit * min(1.0, LOG_LR_MAX / max(hit.max(initial=0.0), 1e-9))
 
     def mark_resolved(self, x, y, radius_m):
         """A group was recovered here, or the marker was checked and rejected."""
