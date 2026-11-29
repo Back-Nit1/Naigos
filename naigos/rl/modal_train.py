@@ -163,7 +163,7 @@ if modal is not None:
     image = (
         modal.Image.debian_slim(python_version="3.12")
         # Headless system libs required by OpenCV / MediaPipe on Debian slim containers
-        .apt_install("libgl1", "libglib2.0-0")
+        .apt_install("libgl1", "libglib2.0-0", "libegl1", "libgles2")
         .pip_install(
             "jax[cuda12]>=0.4.34",
             "flax>=0.10",

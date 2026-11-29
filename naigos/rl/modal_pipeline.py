@@ -123,7 +123,7 @@ if modal is not None:
     # a candidate trains on its snapshot, never on whatever the image carried.
     # pyproj: `env_from_theatre` needs it on every real-theatre run; orbax: `rl.checkpoint`
     # imports it directly (flax only pulls it in transitively).
-    _vision_base = _base.apt_install("libgl1", "libglib2.0-0")
+    _vision_base = _base.apt_install("libgl1", "libglib2.0-0", "libegl1", "libgles2")
     train_image = _finish(_vision_base.pip_install(
         "jax[cuda12]>=0.4.34", "flax>=0.10", "optax>=0.2.3", "distrax>=0.1.5", "numpy>=1.26",
         "pyproj>=3.6", "orbax-checkpoint>=0.5",
