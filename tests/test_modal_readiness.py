@@ -67,13 +67,20 @@ def test_training_and_evaluation_images_carry_the_theatre_and_checkpoint_depende
               (REPO / "naigos/rl/modal_pipeline.py", "eval_image")]
     for path, var in images:
         pkgs = _pip_packages(path, var)
-        for needed in ("pyproj", "orbax-checkpoint", "opencv-python-headless", "mediapipe"):
+        for needed in ("pyproj", "orbax-checkpoint"):
             assert needed in pkgs, f"{path.name}:{var} does not install {needed}"
-    # cv2 (opencv-contrib, via mediapipe) links libGL + glib; libmediapipe.so links libEGL + libGLESv2
-    for name in ("modal_train.py", "modal_pipeline.py"):
-        src = (REPO / "naigos/rl" / name).read_text()
-        for lib in ("libgl1", "libglib2.0-0", "libegl1", "libgles2"):
-            assert f'"{lib}"' in src, f"{name} does not apt-install {lib}"
+
+
+@pytest.mark.parametrize("name", ["modal_train.py", "modal_pipeline.py"])
+def test_no_modal_image_installs_the_vision_stack(name):
+    """docs/decisions/0001-no-vision-in-modal-images.md. Every non-docstring string in the file
+    is checked, so a shared base image or a package list variable cannot hide an install."""
+    tree = ast.parse((REPO / "naigos/rl" / name).read_text())
+    docs = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Expr)}
+    found = [n.value for n in ast.walk(tree)
+             if isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in docs
+             and re.search(r"opencv|mediapipe|\bvision\b", n.value, re.I)]
+    assert not found, f"{name} puts the vision stack in a Modal image: {found}"
 
 
 def test_deployed_image_source_is_independent_and_must_match_requested_code():
