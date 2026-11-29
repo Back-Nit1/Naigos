@@ -38,6 +38,9 @@ planner = [
   "accelerate>=1.2",
   "safetensors>=0.4",
 ]
+# Optional downward-facing EO vision + MediaPipe CSAR pipeline. Deliberately
+# excluded from `all` like `planner`.
+vision = ["opencv-python>=4.10", "mediapipe>=0.10"]
 # Everything needed to run the full suite and the demo in one go.
 all = ["naigos[research,data,rl,demo,validation,dev]"]
 
