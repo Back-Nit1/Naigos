@@ -1,12 +1,12 @@
 # Personnel recovery: decisions (first pass)
 
-Status: interim, follow-up in progress. Doctrine text was not readable on this
-pass; the five tasks (report, locate, support, recover, reintegrate) are from a
-search snippet. Case facts come from fetch summaries, one of them Wikipedia.
+Status: follow-up complete. JP 3-50 and JP 3-68 could not be read, so the five
+tasks and the evacuation roles are snippet-only and launch authority is UNKNOWN.
+Case facts come from fetch summaries, one of them Wikipedia.
 
 ## Decisions supported by cases
 
-1. Launch, stage forward or wait. Launch authority is inference, unconfirmed.
+1. Launch, stage forward or wait. Who holds launch authority is UNKNOWN.
 2. Authenticate, and re-authenticate after a report of capture.
 3. Trust, refine or reject a reported position.
 4. Commit the recovery vehicle (on-scene commander in Vega 31).
@@ -28,7 +28,25 @@ search snippet. Case facts come from fetch summaries, one of them Wikipedia.
   air recovery was stopped and a ground team succeeded.
   https://en.wikipedia.org/wiki/Rescue_of_Bat_21_Bravo
 
+## Search theory (read: USCG/Soza, The Theory of Search, October 1996)
+
+- Probability of success = probability of containment x probability of detection.
+- Track search coverage C = W L / A (sweep width, track length, area).
+- Random search: POD = 1 - exp(-C), so 0.6321 at C = 1.
+- A pattern must be fixed on the best estimate of the object's location and
+  movement; otherwise it can be worse than random.
+- Drift uncertainty can grow rapidly with time; no numeric rate is given.
+https://navcen.uscg.gov/sites/default/files/pdf/Theory_of_Search.pdf
+
+## Aeromedical evacuation
+
+Precedence classes urgent, priority and routine come from an undated Army manual
+page. Time windows conflict by source and era, so treat them as UNKNOWN. Mission
+phases are unsourced.
+
 ## Unknown
+
+Sweep widths and choice among search patterns: UNKNOWN.
 
 Doctrinal launch thresholds, fuel reserves, survivor time limits, maximum
 acceptable loss: UNKNOWN.
