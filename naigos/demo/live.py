@@ -54,6 +54,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import mimetypes
 import threading
 import time
 from collections import deque
@@ -85,6 +86,7 @@ from . import presentation as presentation_mod
 from . import atmosphere as atmosphere_mod
 from . import scenario as scenario_mod
 from . import physics_urban as phys_mod
+from . import terrain_detail
 
 ASSETS = Path(__file__).parent / "assets"
 
@@ -1322,6 +1324,20 @@ def make_handler(sim: Simulation, notes: dict, ion_token: str | None,
     """
     visual = visual or imagery_mod.resolve_visual_config(ion_token=ion_token)
     html = render_page(visual, ion_token, google_api_key)
+    # A checkout with the pinned npm build can start the globe over loopback.
+    # Packaged Python installs still use the pinned CDN URL in the template.
+    cesium_package = ASSETS.parents[2] / "node_modules" / "cesium"
+    cesium_build = (cesium_package / "Build" / "Cesium").resolve()
+    try:
+        version = json.loads((cesium_package / "package.json").read_text())["version"].removesuffix(".0")
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):
+        version = None
+    cdn = f"https://cesium.com/downloads/cesiumjs/releases/{version}/Build/Cesium/"
+    local_cesium = cdn in html and all(
+        (cesium_build / name).exists() for name in ("Cesium.js", "Widgets/widgets.css", "Workers")
+    )
+    if local_cesium:
+        html = html.replace(cdn, "/cesium/")
     # The local city layer is served only to the mode that draws it; physics
     # and photorealistic pages get a 404 and never hold the bytes.
     urban_body = None
@@ -1337,6 +1353,10 @@ def make_handler(sim: Simulation, notes: dict, ion_token: str | None,
     if visual.mode == imagery_mod.DEFAULT_VISUAL_MODE and physics_urban.available:
         phys_body = json.dumps(physics_urban.page_payload(), separators=(",", ":")).encode()
     view_cache: dict = {}
+    replay_scene_data = replay.get("_scene") if replay else None
+    detail_path = terrain_detail.source_for((replay_scene_data or notes).get("theatre"))
+    detail_lock = threading.Lock()
+    detail_body = None
 
     def terrain_pair():
         if replay is not None and replay.get("_terrain"):
@@ -1358,9 +1378,16 @@ def make_handler(sim: Simulation, notes: dict, ion_token: str | None,
             self.wfile.write(body)
 
         def do_GET(self):
+            nonlocal detail_body
             self.path = self.path.partition("?")[0]  # ?fps=/?msaa= are read by the page, not routed
             if self.path in ("/", "/index.html"):
                 return self._send(html.encode(), "text/html; charset=utf-8")
+            if local_cesium and self.path.startswith("/cesium/"):
+                asset = (cesium_build / self.path.removeprefix("/cesium/")).resolve()
+                if asset.is_relative_to(cesium_build) and asset.is_file():
+                    media_type = mimetypes.guess_type(asset)[0] or "application/octet-stream"
+                    return self._send(asset.read_bytes(), media_type)
+                return self.send_error(404)
             if self.path == "/scene":
                 # A recording describes its own scene; the running env's threat
                 # field has nothing to do with it.
@@ -1369,6 +1396,8 @@ def make_handler(sim: Simulation, notes: dict, ion_token: str | None,
                 # The viewer states what it is showing, and whether that is
                 # evidence. Credential-free: see VisualConfig.
                 sc["visual"] = visual.as_dict()
+                if detail_path is not None:
+                    sc["terrain_detail"] = {"side": terrain_detail.SIDE, "missing": terrain_detail.MISSING}
                 sc["physics_urban"] = {**physics_urban.scene_block(),
                                        "drawn_in_this_mode": phys_body is not None}
                 if replay is not None:
@@ -1410,6 +1439,14 @@ def make_handler(sim: Simulation, notes: dict, ion_token: str | None,
                     return self._send(replay["_terrain"][0], "application/octet-stream")
                 body, _ = sim.terrain_grid(notes)
                 return self._send(body, "application/octet-stream")
+            if self.path == "/terrain-detail" and detail_path is not None:
+                with detail_lock:
+                    if detail_body is None:
+                        try:
+                            detail_body = terrain_detail.render_grid(detail_path, terrain_pair()[1])
+                        except (ImportError, OSError, ValueError):
+                            return self.send_error(503, "detailed terrain unavailable")
+                return self._send(detail_body, "application/octet-stream")
             if self.path == "/stream":
                 return self._stream()
             if self.path.startswith(models_mod.MODEL_ROUTE):
