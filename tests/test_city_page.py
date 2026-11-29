@@ -158,7 +158,7 @@ def test_protected_zones_are_cut_out_clipped_and_guarded():
     photo = PAGE[PAGE.index("async function showPhotorealisticContext()"):PAGE.index("photoBtn.onclick =")]
     assert "tileset.clippingPolygons = new Cesium.ClippingPolygonCollection({" in photo
     assert 'zoneAt(lon, lat, ZONES, "camera") === null' in PAGE
-    assert "chaseHeading(a.lon, a.lat, a.heading ?? 0)" in PAGE
+    assert "chaseHeading(tr.lon, tr.lat, tr.h)" in PAGE
     # replay hands the camera to entity tracking only when no zone needs clamping
     assert "viewer.trackedEntity = follow && !SAFE_FOLLOW" in PAGE
 

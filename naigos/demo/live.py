@@ -55,8 +55,10 @@ import argparse
 import base64
 import json
 import mimetypes
+import sys
 import threading
 import time
+import traceback
 from collections import deque
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -107,6 +109,10 @@ EVENT_HONESTY_NOTE = (
 #: How many recent events each live frame carries, so a client that misses a
 #: tick still sees an event once. The page de-duplicates by event id.
 LIVE_EVENT_BUFFER = 48
+
+#: How far (wall seconds) the worker may fall behind its schedule before it stops
+#: trying to catch up. See `Simulation._loop`.
+MAX_CATCHUP_S = 0.5
 
 
 
@@ -513,6 +519,8 @@ class Simulation:
     achieved: AchievedRate = field(default_factory=AchievedRate)
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _stop: threading.Event = field(default_factory=threading.Event)
+    #: Set by `run` if the worker thread dies; None while it is healthy.
+    error: str | None = None
 
     def __post_init__(self):
         cfg = self.env.cfg
@@ -612,6 +620,28 @@ class Simulation:
 
     # ------------------------------------------------------------------ loop
     def run(self):
+        """Worker-thread entry point: the loop, with a crash that cannot be silent.
+
+        This runs as a daemon thread beside the HTTP server. An exception used to
+        end the thread and leave the server up, replaying the last snapshot
+        forever -- every aircraft frozen mid-air, no message in the page, and a
+        traceback only in a terminal nobody was reading. (A NumPy 2 overflow in
+        the CSAR camera did exactly that on the first step.) Now the traceback is
+        printed, kept on `self.error`, and carried in every later frame as
+        `sim_error`, which the page turns into a banner.
+        """
+        try:
+            self._loop()
+        except BaseException as exc:  # noqa: BLE001 -- the point is to catch everything
+            self.error = f"{type(exc).__name__}: {exc}"
+            print(f"\n*** simulation worker stopped at sim t={self.sim_t:.0f} s: {self.error}\n"
+                  f"{traceback.format_exc()}", file=sys.stderr, flush=True)
+            with self._lock:
+                self.snapshot = {**self.snapshot, "sim_error": self.error}
+            if not isinstance(exc, Exception):
+                raise
+
+    def _loop(self):
         cfg = self.env.cfg
         dt_wall = cfg.dt / max(self.speed, 1e-6)
         next_tick = time.perf_counter()
@@ -729,7 +759,14 @@ class Simulation:
             self._publish(np.asarray(jax.device_get(feasible)), np.asarray(t.exposure), done_mask)
 
             next_tick += dt_wall
-            time.sleep(max(0.0, next_tick - time.perf_counter()))
+            now = time.perf_counter()
+            if now - next_tick > MAX_CATCHUP_S:
+                # A stall (GC, a respawn, a busy laptop) must not be repaid as a
+                # sprint: the absolute schedule would run every step back to back
+                # until it caught up, which the viewer shows as a fast-forward
+                # burst. Drop the debt instead; `achieved` reports the shortfall.
+                next_tick = now
+            time.sleep(max(0.0, next_tick - now))
 
     def stop(self):
         self._stop.set()
@@ -1466,14 +1503,24 @@ def make_handler(sim: Simulation, notes: dict, ion_token: str | None,
             self.send_header("Connection", "keep-alive")
             self.end_headers()
             last_t = None
+            last_err = None
+            last_write = time.monotonic()
             try:
                 while True:
                     frame = sim.latest()
-                    if frame and frame.get("t") != last_t:
-                        last_t = frame["t"]
+                    err = frame.get("sim_error") if frame else None
+                    if frame and (frame.get("t") != last_t or err != last_err):
+                        last_t, last_err = frame.get("t"), err
                         self.wfile.write(f"data: {json.dumps(frame)}\n\n".encode())
                         self.wfile.flush()
-                    time.sleep(0.02)
+                        last_write = time.monotonic()
+                    elif time.monotonic() - last_write > 5.0:
+                        # An SSE comment: keeps idle proxies from closing the
+                        # stream and lets a dead peer surface as BrokenPipe.
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+                        last_write = time.monotonic()
+                    time.sleep(0.01)
             except (BrokenPipeError, ConnectionResetError):
                 pass  # the tab closed; not an error
 

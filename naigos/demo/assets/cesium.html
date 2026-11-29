@@ -1544,13 +1544,26 @@ async function boot() {
   const acFailed = !!modelFailed[AC_KEY];
   const craft = [], trails = [], trailPts = [], objMarks = [];
   const losLines = [], losPts = [], losBlocks = [], dropLines = [], dropPts = [];
+  // Live smoothing state, one record per aircraft (see "live smoothing" below).
+  const liveTrack = [];
+  // The trail ends on the aircraft as DRAWN, not on the newest sample: the
+  // model is gliding toward that sample, and a line running ahead of it would
+  // show track the aircraft has not flown yet.
+  const trailLive = i => {
+    const pts = trailPts[i], tr = liveTrack[i];
+    if (REPLAY || !tr || !tr.alive || pts.length < 2) return pts;
+    const out = pts.slice();
+    out[out.length - 1] = Cesium.Cartesian3.clone(liveEval(tr).pos);
+    return out;
+  };
   for (let i = 0; i < scene.n_blue; i++) {
     const col = AC_COLORS[i % AC_COLORS.length];
     trailPts.push([]);
     trails.push(viewer.entities.add({
       polyline: {
-        positions: new Cesium.CallbackProperty(() => trailPts[i], false),
+        positions: new Cesium.CallbackProperty(() => trailLive(i), false),
         width: 2, material: col.withAlpha(0.85), clampToGround: false,
+        arcType: Cesium.ArcType.NONE,
       },
     }));
     craft.push(viewer.entities.add({
@@ -1588,6 +1601,7 @@ async function boot() {
       polyline: {
         positions: new Cesium.CallbackProperty(() => losPts[i], false),
         width: 1.5, material: Cesium.Color.WHITE.withAlpha(0.5),
+        arcType: Cesium.ArcType.NONE,
       },
       show: false,
     }));
@@ -1613,6 +1627,7 @@ async function boot() {
       polyline: {
         positions: new Cesium.CallbackProperty(() => dropPts[i], false),
         width: 1, material: col.withAlpha(0.35),
+        arcType: Cesium.ArcType.NONE,
       },
       show: false,
     }));
@@ -2732,6 +2747,88 @@ async function boot() {
   // Live frames and recorded frames carry the same aircraft shape, so the draw
   // path is shared. Only the fields a recording cannot have (tracker ray,
   // objective marker, retask flag) are guarded.
+  // ---- live smoothing: draw between stream frames --------------------------
+  // The stream carries one snapshot per sim step, i.e. one every dt_s / speed
+  // wall seconds: 0.2 s at the default 10x, 2 s at 1x. Writing each snapshot
+  // straight onto the entity teleports every aircraft by dt_s of flight (a few
+  // hundred metres) once per snapshot, at any render rate -- the "planes are not
+  // moving in live time" symptom. Instead each aircraft glides from where it is
+  // DRAWN to the latest sample using the measured frame interval, capped at
+  // 100 ms. After the glide, the aircraft holds at that sample until the next
+  // update. HUD numbers and events update as soon as the message arrives.
+  const LIVE_NOMINAL_MS = 1000 * (scene.dt_s || 1) / Math.max(scene.speed || 1, 1e-6);
+  const LIVE_SMOOTHING_MAX_MS = 100;
+  let liveLastArrival = 0, liveInterval = LIVE_NOMINAL_MS, liveFollowId = null;
+  const lerpDeg = (a, b, t) => a + ((((b - a) % 360) + 540) % 360 - 180) * t;
+  function liveEval(tr) {
+    const now = performance.now();
+    if (now - tr.evalT < 4) return tr;   // position, orientation and trail share one evaluation
+    tr.evalT = now;
+    const k = Math.min(Math.max((now - tr.t1) / tr.dur, 0), 1);
+    Cesium.Cartesian3.lerp(tr.p0, tr.p1, k, tr.pos);
+    Cesium.Quaternion.slerp(tr.q0, tr.q1, k, tr.q);
+    tr.h = lerpDeg(tr.h0, tr.h1, k);
+    return tr;
+  }
+  // Once per stream frame: track the measured interval between frames.
+  function liveNote() {
+    const now = performance.now();
+    if (liveLastArrival) {
+      liveInterval = Math.min(Math.max(0.7 * liveInterval + 0.3 * (now - liveLastArrival),
+                                       0.5 * LIVE_NOMINAL_MS), 3 * LIVE_NOMINAL_MS);
+    }
+    liveLastArrival = now;
+  }
+  // Aim aircraft `id` at a new sample. `snap` jumps instead of gliding: a first
+  // frame, a re-tasked aircraft (it really does teleport to the start line) or
+  // one coming back from dead.
+  function liveAim(id, pos, quat, heading, snap) {
+    let tr = liveTrack[id];
+    const now = performance.now();
+    const duration = Math.min(liveInterval, LIVE_SMOOTHING_MAX_MS);
+    if (!tr) {
+      tr = liveTrack[id] = {
+        p0: Cesium.Cartesian3.clone(pos), p1: Cesium.Cartesian3.clone(pos), pos: Cesium.Cartesian3.clone(pos),
+        q0: Cesium.Quaternion.clone(quat), q1: Cesium.Quaternion.clone(quat), q: Cesium.Quaternion.clone(quat),
+        h0: heading, h1: heading, h: heading, t1: now, dur: duration, evalT: -Infinity,
+        alive: true, lon: 0, lat: 0,
+      };
+      return tr;
+    }
+    if (snap) {
+      Cesium.Cartesian3.clone(pos, tr.p0); Cesium.Quaternion.clone(quat, tr.q0); tr.h0 = heading;
+    } else {
+      tr.evalT = -Infinity;
+      liveEval(tr);                       // where it is drawn right now becomes the start
+      Cesium.Cartesian3.clone(tr.pos, tr.p0); Cesium.Quaternion.clone(tr.q, tr.q0); tr.h0 = tr.h;
+    }
+    Cesium.Cartesian3.clone(pos, tr.p1); Cesium.Quaternion.clone(quat, tr.q1); tr.h1 = heading;
+    tr.t1 = now; tr.dur = duration; tr.evalT = -Infinity;
+    return tr;
+  }
+  // The chase camera follows the DRAWN aircraft every render frame. It used to
+  // be moved once per stream message, so it stepped at the stream rate too.
+  viewer.scene.preRender.addEventListener(() => {
+    if (REPLAY || !follow || liveFollowId === null) return;
+    const tr = liveTrack[liveFollowId];
+    if (!tr || !tr.alive) return;
+    liveEval(tr);
+    viewer.camera.lookAt(
+      tr.pos,
+      new Cesium.HeadingPitchRange(Cesium.Math.toRadians(chaseHeading(tr.lon, tr.lat, tr.h)),
+                                   Cesium.Math.toRadians(FOLLOW.pitch_deg), FOLLOW.range_m));
+  });
+
+  const LOCK_COL_HIGH = Cesium.Color.fromCssColorString("#ff5a5a");
+  const LOCK_COL_MED  = Cesium.Color.fromCssColorString("#ffb648");
+  const LOS_MAT = {
+    masked:  new Cesium.ColorMaterialProperty(Cesium.Color.fromCssColorString("#45d17a").withAlpha(0.5)),
+    grazing: new Cesium.ColorMaterialProperty(Cesium.Color.fromCssColorString("#ffb648").withAlpha(0.6)),
+    clear:   new Cesium.ColorMaterialProperty(Cesium.Color.fromCssColorString("#ff5a5a").withAlpha(0.6)),
+  };
+  const losBandPrev = new Array(scene.n_blue).fill(null);
+  const lockTierPrev = new Array(scene.n_blue).fill(-1);
+
   function drawAircraft(aircraft, isReplay) {
     for (const a of aircraft) {
       const c = craft[a.id], col = AC_COLORS[a.id % AC_COLORS.length];
@@ -2741,11 +2838,20 @@ async function boot() {
       // track ends. Writing them per frame here would overwrite the interpolated
       // position with the nearest logged one and undo the whole point.
       if (!isReplay) {
-        c.position = pos;
         // attitude from the airframe state, through the one conversion
         // (modelHpr <-> naigos.demo.attitude.cesium_hpr_deg)
-        c.orientation = Cesium.Transforms.headingPitchRollQuaternion(
+        const quat = Cesium.Transforms.headingPitchRollQuaternion(
           pos, modelHpr(a.heading, a.pitch, a.roll, acSpec));
+        const prev = liveTrack[a.id];
+        const tr = liveAim(a.id, pos, quat, a.heading ?? 0, !prev || !!a.retasked || !a.alive || !prev.alive);
+        tr.alive = a.alive; tr.lon = a.lon; tr.lat = a.lat;
+        if (!c.liveDriven) {
+          c.liveDriven = true;
+          c.position = new Cesium.CallbackPositionProperty(
+            (t, out) => Cesium.Cartesian3.clone(liveEval(tr).pos, out), false);
+          c.orientation = new Cesium.CallbackProperty(
+            (t, out) => Cesium.Quaternion.clone(liveEval(tr).q, out), false);
+        }
         c.show = a.alive;
         // A re-tasked aircraft teleports to the start line; carrying its old trail
         // across the map would draw a route it never flew.
@@ -2757,11 +2863,15 @@ async function boot() {
       }
       // Track quality shows on the model's outline (and on the marker when the
       // marker is what is drawn): amber once a track is building, red at lock.
-      c.point.color = a.lock > 0.6 ? Cesium.Color.fromCssColorString("#ff5a5a")
-                    : a.lock > 0.25 ? Cesium.Color.fromCssColorString("#ffb648") : col;
-      if (c.model) {
-        c.model.silhouetteColor = c.point.color.getValue();
-        c.model.silhouetteSize = a.lock > 0.25 ? 2.2 : 1.2;
+      const lockTier = a.lock > 0.6 ? 2 : a.lock > 0.25 ? 1 : 0;
+      if (lockTierPrev[a.id] !== lockTier) {
+        lockTierPrev[a.id] = lockTier;
+        const lockCol = lockTier === 2 ? LOCK_COL_HIGH : lockTier === 1 ? LOCK_COL_MED : col;
+        c.point.color = lockCol;
+        if (c.model) {
+          c.model.silhouetteColor = lockCol;
+          c.model.silhouetteSize = lockTier >= 1 ? 2.2 : 1.2;
+        }
       }
 
       if (a.objective) {
@@ -2790,10 +2900,11 @@ async function boot() {
         // is a sigmoid rather than a step and grazing is where the tactic lives.
         // The band comes from the server so the colour cannot drift from the
         // number: naigos.demo.los.band owns the thresholds.
-        losLines[a.id].polyline.material =
-          ray.band === "masked"  ? Cesium.Color.fromCssColorString("#45d17a").withAlpha(0.5)
-        : ray.band === "grazing" ? Cesium.Color.fromCssColorString("#ffb648").withAlpha(0.6)
-                                 : Cesium.Color.fromCssColorString("#ff5a5a").withAlpha(0.6);
+        const bandKey = ray.band === "masked" ? "masked" : ray.band === "grazing" ? "grazing" : "clear";
+        if (losBandPrev[a.id] !== bandKey) {
+          losBandPrev[a.id] = bandKey;
+          losLines[a.id].polyline.material = LOS_MAT[bandKey];
+        }
         losLines[a.id].show = losOn;
         // The pinch point, marked only while the ray is genuinely cut. A marker
         // on every ray would say nothing; on a blocked one it says exactly where
@@ -2823,16 +2934,14 @@ async function boot() {
 
     // Replay's camera is viewer.trackedEntity, set by the follow button.
     if (isReplay) return;
+    // Live: which aircraft the chase camera follows. The camera itself moves in
+    // the preRender hook above, on the drawn position.
     if (follow) {
       const a = focusedAircraft === null ? aircraft.find(a => a.alive)
         : aircraft.find(a => a.id === focusedAircraft && a.alive);
-      if (a) {
-        // chase view: looking along the aircraft's own heading, from behind
-        viewer.camera.lookAt(
-          c3(a.lon, a.lat, a.alt),
-          new Cesium.HeadingPitchRange(Cesium.Math.toRadians(chaseHeading(a.lon, a.lat, a.heading ?? 0)),
-                                       Cesium.Math.toRadians(FOLLOW.pitch_deg), FOLLOW.range_m));
-      }
+      liveFollowId = a ? a.id : null;
+    } else {
+      liveFollowId = null;
     }
   }
 
@@ -3505,9 +3614,43 @@ async function boot() {
     }
   }
 
+  // The worker thread can die while the server stays up, and the stream then
+  // replays one frozen snapshot. Say so, loudly, instead of looking "live".
+  const simBanner = document.createElement("div");
+  simBanner.style.cssText = "position:absolute;z-index:30;top:0;left:0;right:0;padding:10px 16px;"
+    + "background:#7a1010;color:#fff;font:600 13px monospace;text-align:center;display:none";
+  document.body.appendChild(simBanner);
+  let simError = null, lastRateText = 0;
+  const rateEl = document.getElementById("rate");
+  const baseRateText = rateEl.textContent;
+  // Staleness watchdog: a stream that is open but silent is not live either.
+  setInterval(() => {
+    if (simError || !liveLastArrival) return;
+    const quiet = performance.now() - liveLastArrival;
+    if (quiet > Math.max(4000, 4 * LIVE_NOMINAL_MS)) {
+      rateEl.textContent = `STALLED · no frame for ${(quiet / 1000).toFixed(0)} s`;
+    }
+  }, 1000);
+
   const es = new EventSource("/stream");
   es.onmessage = async ev => {
     const f = JSON.parse(ev.data);
+    if (f.sim_error) {
+      simError = f.sim_error;
+      simBanner.textContent = `SIMULATION STOPPED at t=${f.t}s — ${f.sim_error}. What you see is frozen. See the server terminal.`;
+      simBanner.style.display = "block";
+      rateEl.textContent = "simulation stopped";
+      return;
+    }
+    liveNote();
+    // Requested vs achieved pace, from the server's own measurement (AchievedRate).
+    const nowMs = performance.now();
+    if (f.live_rate && nowMs - lastRateText > 1000) {
+      lastRateText = nowMs;
+      const got = f.live_rate.achieved_sim_s_per_wall_s;
+      rateEl.textContent = got == null ? baseRateText
+        : `${baseRateText} · achieved ${got.toFixed(1)}×`;
+    }
     if (f.threat_draw && f.threat_draw !== drawId) {
       drawId = f.threat_draw;
       clearThreats();

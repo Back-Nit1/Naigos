@@ -143,9 +143,12 @@ class DownwardCamera:
 
         # World-cell hash texture (smoothly modulated so ground scrolls realistically)
         cell_scale = np.float32(max(2.0, 3.0 * m_per_px))
-        cx = np.floor(wx / cell_scale).astype(np.int32)
-        cy = np.floor(wy / cell_scale).astype(np.int32)
-        hashed = ((cx * 73856093) ^ (cy * 19349663) ^ (seed * 83492791)) & 0xFF
+        # int64, not int32: under NumPy 2 a Python int that does not fit the array
+        # dtype raises OverflowError (seed * 83492791 exceeds int32 for any seed >= 26),
+        # which killed the live sim thread on the first CSAR step for plane 1.
+        cx = np.floor(wx / cell_scale).astype(np.int64)
+        cy = np.floor(wy / cell_scale).astype(np.int64)
+        hashed = ((cx * 73856093) ^ (cy * 19349663) ^ np.int64(seed * 83492791)) & 0xFF
         cell_tex = (hashed.astype(np.float32) / 255.0 - 0.5) * 10.0
 
         # Atmospheric haze blend with altitude (keeps low saturation, earth/olive/sand)
