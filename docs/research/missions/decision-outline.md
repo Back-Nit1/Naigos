@@ -1,7 +1,9 @@
 # Mission decision outline (proposed)
 
-Nothing here is implemented. It is a design for review, built on the four evidence
-files in this folder. Evidence says which decisions matter. It does not supply
+Phase 1 is implemented and opt-in (`mission-decision-v1`): `naigos/env/decision.py`
+holds the card, choices, limits and rules; `naigos/env/decision_env.py` wraps
+`NaigosEnv`, which is not modified. Phases 2 to 4 are design. The design is built
+on the four evidence files in this folder. Evidence says which decisions matter. It does not supply
 thresholds: almost all are UNKNOWN, so every number must be a labeled simulation
 assumption that is swept in testing.
 
@@ -100,6 +102,19 @@ at the time, not on how the episode ended.
 2. Personnel recovery family and paired-scenario tests.
 3. Surveillance and relay, comms loss, hand-off.
 4. Learned decider, only if it beats the rules on held-out scenarios.
+
+## Phase 1 limits
+
+- Requires the endurance resource model and the single-objective mission.
+- No decision reward, checkpoint identity or trajectory recording. Do not train on
+  the wrapper yet: `progress` still measures the primary objective while holding.
+- Tasking, support, weather closure, report and approval are scripted events.
+  There is no survivor, search or re-tasking; those are phase 2 and 3.
+- Reaching the objective ends the sortie, so there is no flight home afterwards.
+- Every aircraft choice is computed centrally; comms loss affects incoming
+  messages and the card's plan, not contact between aircraft.
+- Arrival without COMMIT is recorded as unauthorized, not physically prevented.
+- No trained policy has been evaluated with it.
 
 ## Decided
 
