@@ -13,6 +13,7 @@ import json
 import re
 import struct
 
+import numpy as np
 import pytest
 
 from naigos.demo import modelgen, models
@@ -71,6 +72,18 @@ def test_the_generator_is_deterministic():
         assert modelgen.build(key) == modelgen.build(key)
 
 
+@pytest.mark.parametrize("key", sorted(REQUIRED_CLASSES))
+def test_a_last_ulp_of_platform_trig_does_not_reach_the_bytes(key, monkeypatch):
+    """macOS and Linux trig disagree in the last ulp, which flips the sign of a
+    coordinate that should be zero."""
+    want = modelgen.build(key)
+    cos, sin = np.cos, np.sin
+    for nudge in (-1e-15, 1e-15):
+        monkeypatch.setattr(np, "cos", lambda a: cos(a) + nudge)
+        monkeypatch.setattr(np, "sin", lambda a: sin(a) + nudge)
+        assert modelgen.build(key) == want
+
+
 def test_models_are_generic_and_unmarked():
     """No texture (so no insignia or photo can ride along), and no node or
     material named after anything but its generic role."""
@@ -88,8 +101,6 @@ def test_the_models_follow_the_documented_axes():
     correction expects, which is why every registry offset is zero."""
     for key in ("fixed_wing", "interceptor_drone"):
         tris = [t for n in modelgen.BUILDERS[key]()["nodes"] for p in n["parts"] for t in p.tris]
-        import numpy as np
-
         pts = np.concatenate(tris)
         nose = pts[pts[:, 2].argmax()]
         assert abs(nose[0]) < 1e-6, "the nose is on the centreline, at +Z"
