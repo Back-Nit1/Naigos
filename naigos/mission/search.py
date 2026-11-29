@@ -25,6 +25,7 @@ P_UNDETECTABLE = 0.05  # chance a group cannot be seen however often it is flown
 P_FALSE = 1e-3  # false markers per look
 LOG_LR_MAX = math.log(1e4)  # most a cell can gain from sightings, so misses can undo it
 LOOK_GAP_STEPS = 15  # observe() calls a cell must be out of view before a new look counts
+SWEEP_SWATHS = 3.0  # how much of the ground on the way counts; tuned on benchmark seeds 1000-1149
 TURN_RADIUS_M = 1500.0  # about 120 m/s at 45 degrees of bank; a faster plane needs more
 
 
@@ -146,12 +147,15 @@ class SearchPlanner:
         si, sj = self._window(x, y, reach)
         if si.start == si.stop or sj.start == sj.stop:
             return
-        # 3 x 3 points per cell, so a swath narrower than a cell earns partial credit.
-        off = np.array([-1.0, 0.0, 1.0]) / 3.0
+        # 3 x 3 points per cell, so a swath narrower than a cell earns partial credit;
+        # one is enough (and nine times cheaper) when the swath spans many cells.
+        wide = 2 * h * _TAN > 6 * max(self.dx, self.dy)
+        off = np.zeros(1) if wide else np.array([-1.0, 0.0, 1.0]) / 3.0
+        m = off.size
         gx = (self.xc[sj, None] + off * self.dx).ravel() - x
         gy = (self.yc[si, None] + off * self.dy).ravel() - y
         pd = look(gx[None], gy[:, None], psi, phi, h)
-        pd = pd.reshape(gy.size // 3, 3, gx.size // 3, 3).mean(axis=(1, 3))
+        pd = pd.reshape(gy.size // m, m, gx.size // m, m).mean(axis=(1, 3))
         # Consecutive frames are one look: it is worth its best Pd, not the product.
         step, best = self._look_step[i][si, sj], self._look_pd[i][si, sj]
         old = np.where(self._step - step > LOOK_GAP_STEPS, 0.0, best)
@@ -260,7 +264,17 @@ class SearchPlanner:
             # Already under the camera: nothing to fly to.
             path = np.where(dx * dx + dy * dy < (swath / 2) ** 2, np.inf, path)
             # Constant speed, so distance stands in for time.
-            score = gain / (path + swath / 2) * self._tie
+            # A long straight leg also earns what it sweeps on the way, which is what
+            # stops a fixed-wing plane turning for every nearby scrap.
+            shape = (-1, len(range(0, self.nx, self._stride)))
+            field, swept = gain.reshape(shape), 0.0
+            for t in (0.25, 0.5, 0.75):
+                ii = np.clip((y + t * dy - self.y0) / (self.dy * self._stride), 0, field.shape[0] - 1)
+                jj = np.clip((x + t * dx - self.x0) / (self.dx * self._stride), 0, field.shape[1] - 1)
+                swept = swept + field[ii.astype(int), jj.astype(int)] / 3
+            # Never more per swath than the end point, so a sighting is flown to, not past.
+            straight = np.minimum(np.hypot(dx, dy) / swath, SWEEP_SWATHS)
+            score = (gain + np.minimum(swept, gain) * straight) / (path + swath / 2) * self._tie
             if rg is not None:
                 exposure = 0.0
                 for t in (0.2, 0.4, 0.6, 0.8, 1.0):

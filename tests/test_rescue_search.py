@@ -150,17 +150,22 @@ def _job(a):
 def benchmark(seeds):
     from multiprocessing import Pool
 
-    print("| scenario | search | first find median s | p90 s | found any | groups found | all found | threat s |")
-    print("|---|---|---|---|---|---|---|---|")
+    print("| scenario | search | first find median s | p90 s | found any | groups found | all found | threat s "
+          "| first find minus belief, mean s (se) |")
+    print("|---|---|---|---|---|---|---|---|---|")
     with Pool() as pool:
         for name, kw in SCENARIOS.items():
             for mode in ("belief", "lawnmower", "random", "oracle"):
                 r = np.array(pool.map(_job, [(mode, s, kw) for s in range(seeds)], chunksize=4))
+                # Paired by seed; a search that found nothing counts as the deadline.
+                t = np.minimum(r[:, 0], kw.get("deadline", 1800.0))
+                base = t if mode == "belief" else base
+                diff, se = (t - base).mean(), (t - base).std() / math.sqrt(seeds)
                 q = [np.percentile(r[:, 0], p, method="higher") for p in (50, 90)]
                 q = ["%.0f" % v if np.isfinite(v) else "not found" for v in q]
                 print(f"| {name} | {mode} | {q[0]} | {q[1]} | {np.isfinite(r[:, 0]).mean():.2f} "
                       f"| {r[:, 2].mean():.2f} | {np.isfinite(r[:, 1]).mean():.2f} "
-                      f"| {r[:, 3].mean():.0f} |", flush=True)
+                      f"| {r[:, 3].mean():.0f} | {diff:+.0f} ({se:.0f}) |", flush=True)
 
 
 # -------------------------------------------------------------------- tests
