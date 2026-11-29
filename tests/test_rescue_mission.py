@@ -284,7 +284,7 @@ def test_nothing_clears_a_loss():
     r.alive[0] = True
     for done in ([True] * B, [False] * B, [True, False, False, False]):
         r.tick(3, done=np.array(done), recovered=np.array([True] + [False] * 3))
-        assert r.c.lost[0]
+        assert r.c.lost[0] and not r.c.exited[0]
     r.c.tally()["lost"][:] = False  # callers get copies
     r.c.finish()["lost"][:] = False
     t = r.c.finish()
@@ -304,6 +304,8 @@ def test_loss_after_a_safe_exit_still_latches():
     r.board()
     r.home()
     r.c.leaving[0], r.c.exited[0] = True, True
+    r.tick()
+    assert d.OUTCOMES[r.c.outcome[0]] != "ongoing"
     r.alive[0] = False
     r.tick()
     t = r.c.tally()
