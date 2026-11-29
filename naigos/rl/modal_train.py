@@ -162,6 +162,8 @@ MAX_RETRIES = int(os.environ.get("NAIGOS_MODAL_RETRIES", 0))
 if modal is not None:
     image = (
         modal.Image.debian_slim(python_version="3.12")
+        # Headless system libs required by OpenCV / MediaPipe on Debian slim containers
+        .apt_install("libgl1", "libglib2.0-0")
         .pip_install(
             "jax[cuda12]>=0.4.34",
             "flax>=0.10",
@@ -172,6 +174,9 @@ if modal is not None:
             # run; `rl.checkpoint` imports orbax directly (flax only pulls it in transitively).
             "pyproj>=3.6",
             "orbax-checkpoint>=0.5",
+            # Downward-vision CSAR stack (headless OpenCV avoids X11/Qt on Modal Linux)
+            "opencv-python-headless>=4.10",
+            "mediapipe>=0.10",
             extra_index_url="https://storage.googleapis.com/jax-releases/jax_cuda_releases.html",
         )
         .env({

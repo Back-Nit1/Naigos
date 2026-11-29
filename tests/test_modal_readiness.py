@@ -67,8 +67,12 @@ def test_training_and_evaluation_images_carry_the_theatre_and_checkpoint_depende
               (REPO / "naigos/rl/modal_pipeline.py", "eval_image")]
     for path, var in images:
         pkgs = _pip_packages(path, var)
-        for needed in ("pyproj", "orbax-checkpoint"):
+        for needed in ("pyproj", "orbax-checkpoint", "opencv-python-headless", "mediapipe"):
             assert needed in pkgs, f"{path.name}:{var} does not install {needed}"
+    # Headless Linux containers need libgl1 + libglib2.0-0 for cv2/mediapipe shared libs
+    for name in ("modal_train.py", "modal_pipeline.py"):
+        src = (REPO / "naigos/rl" / name).read_text()
+        assert "libgl1" in src and "libglib2.0-0" in src, f"{name} missing headless CV apt libs"
 
 
 def test_deployed_image_source_is_independent_and_must_match_requested_code():

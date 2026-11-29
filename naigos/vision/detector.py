@@ -133,6 +133,21 @@ class VisionPipeline:
         self._landmarker = None
         self._landmarker_checked = False
 
+    def close(self) -> None:
+        """Release any loaded MediaPipe PoseLandmarker C++ resources."""
+        if self._landmarker is not None:
+            close_fn = getattr(self._landmarker, "close", None)
+            if callable(close_fn):
+                close_fn()
+            self._landmarker = None
+        self._landmarker_checked = False
+
+    def __enter__(self) -> "VisionPipeline":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
     def _get_landmarker(self, mp):
         """Lazily load local MediaPipe PoseLandmarker if a .task path exists."""
         if self._landmarker_checked:
@@ -361,6 +376,15 @@ class VisionPipeline:
         encode_preview: bool = False,
     ) -> VisionDetection:
         """Analyze a nadir BGR uint8 frame and return structured detection + readout."""
+        frame = np.asarray(frame_bgr)
+        if frame.ndim != 3 or frame.shape[2] != 3 or frame.shape[0] < 8 or frame.shape[1] < 8:
+            raise ValueError(
+                f"expected non-empty (H, W, 3) BGR image with H,W >= 8, got shape {frame.shape}"
+            )
+        if frame.dtype != np.uint8:
+            raise ValueError(f"expected uint8 BGR image, got dtype {frame.dtype}")
+        frame_bgr = np.ascontiguousarray(frame)
+
         cv2 = _cv2()
         mp = _mp()
 
@@ -381,12 +405,19 @@ class VisionPipeline:
         contours, _ = cv2.findContours(orange_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         best_cnt = None
         best_area = 0
+        best_local_mask = None
         for cnt in contours:
             bx, by, bw, bh = cv2.boundingRect(cnt)
-            px_area = int(cv2.countNonZero(orange_mask[by:by + bh, bx:bx + bw]))
+            # Mask strictly to this contour so neighboring orange patches never inflate area/centroid
+            local_cnt = cnt - np.array([[[bx, by]]], dtype=cnt.dtype)
+            local_mask = np.zeros((bh, bw), dtype=np.uint8)
+            cv2.drawContours(local_mask, [local_cnt], -1, 255, -1)
+            local_mask = cv2.bitwise_and(local_mask, orange_mask[by:by + bh, bx:bx + bw])
+            px_area = int(cv2.countNonZero(local_mask))
             if px_area >= self.min_orange_area_px and px_area > best_area:
                 best_area = px_area
                 best_cnt = (cnt, (bx, by, bw, bh))
+                best_local_mask = local_mask
 
         if best_cnt is None:
             readout = _format_readout(
@@ -422,7 +453,7 @@ class VisionPipeline:
 
         cnt, bbox = best_cnt
         bx, by, bw, bh = bbox
-        moments = cv2.moments(orange_mask[by:by + bh, bx:bx + bw])
+        moments = cv2.moments(best_local_mask)
         if moments["m00"] > 1e-6:
             cx = bx + moments["m10"] / moments["m00"]
             cy = by + moments["m01"] / moments["m00"]
@@ -453,16 +484,6 @@ class VisionPipeline:
         by_body_norm = float(np.clip(-forward_m / swath_half, -1.0, 1.0))
         bearing_label = _bearing_label_from_norm(bx_body_norm, by_body_norm)
 
-        # Bright white-yellow strobe check near marker
-        sr = max(8, max(bw, bh) + 5)
-        sx0 = max(0, int(round(cx)) - sr)
-        sx1 = min(w_img, int(round(cx)) + sr)
-        sy0 = max(0, int(round(cy)) - sr)
-        sy1 = min(h_img, int(round(cy)) + sr)
-        roi_hsv = hsv[sy0:sy1, sx0:sx1]
-        strobe_px = int(np.count_nonzero((roi_hsv[:, :, 2] >= 242) & (roi_hsv[:, :, 1] <= 115)))
-        strobe_detected = bool(2 <= strobe_px <= max(36, bw * bh + 20))
-
         # Survivor pose verification (only when EO frame is sharp)
         if not is_blurry:
             pose_signal, pose_backend, person_mask = self._detect_person_and_pose(
@@ -471,6 +492,19 @@ class VisionPipeline:
         else:
             pose_signal, pose_backend = "NONE", "none"
             person_mask = np.zeros_like(gray, dtype=np.uint8)
+
+        # Bright white-yellow strobe check near marker (excluding survivor uniform pixels)
+        sr = max(8, max(bw, bh) + 5)
+        sx0 = max(0, int(round(cx)) - sr)
+        sx1 = min(w_img, int(round(cx)) + sr)
+        sy0 = max(0, int(round(cy)) - sr)
+        sy1 = min(h_img, int(round(cy)) + sr)
+        roi_hsv = hsv[sy0:sy1, sx0:sx1]
+        roi_person = person_mask[sy0:sy1, sx0:sx1] > 0
+        strobe_px = int(
+            np.count_nonzero((roi_hsv[:, :, 2] >= 242) & (roi_hsv[:, :, 1] <= 115) & (~roi_person))
+        )
+        strobe_detected = bool(2 <= strobe_px <= max(36, bw * bh + 20))
 
         # LZ clearance check via Canny edge density in annulus around marker/survivor
         lz_r = max(28, int(2.2 * max(bw, bh)) + 22)
@@ -557,7 +591,9 @@ class VisionPipeline:
                         cv2.FONT_HERSHEY_SIMPLEX, 0.34, color, 1, cv2.LINE_AA)
         hud = "EO LOCK" if marker_found else "EO SCAN"
         cv2.putText(vis, hud, (4, 11), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (210, 245, 220), 1, cv2.LINE_AA)
-        cv2.putText(vis, readout[:28], (4, h - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.28, (220, 230, 230), 1, cv2.LINE_AA)
+        # OpenCV Hershey fonts are ASCII-only; replace Unicode em-dash so it never renders as '???'
+        ascii_readout = readout.replace("\u2014", "-").encode("ascii", "ignore").decode("ascii")
+        cv2.putText(vis, ascii_readout[:28], (4, h - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.28, (220, 230, 230), 1, cv2.LINE_AA)
         ok, buf = cv2.imencode(".jpg", vis, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
         if not ok:
             return ""

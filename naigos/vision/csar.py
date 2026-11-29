@@ -333,6 +333,14 @@ class CSARMissionController:
         pstate.passengers_aboard = 0
         pstate.circle_back_steps = 0
 
+    def on_retask(self, done_mask: np.ndarray | Sequence[bool]) -> None:
+        """Reset CSAR state for planes that finished a sortie or were shot down and respawned."""
+        mask = np.atleast_1d(np.asarray(done_mask, dtype=bool))
+        for i in range(min(self.n_planes, mask.shape[0])):
+            if mask[i]:
+                self._reset_plane(self.planes[i], release_group=True)
+                self.planes[i].last_detection = None
+
     def step(
         self,
         pos_enu: np.ndarray | Sequence[Sequence[float]],
