@@ -420,7 +420,7 @@ Whether to add the USGS bucket host to the allowlist is an open decision
 Snapshot validation rejects missing bytes, hash
 mismatches, uncited files or components, non-allowlisted sources, an AOI
 mismatch, a stale AOI-scoped copy, and a missing `GUARDRAIL` or blue-evasive
-invariant. `modal_train.py`'s offline image is unchanged.
+invariant. `modal_train.py`'s offline image is unchanged. No Modal image installs the vision stack ([decision 0001](decisions/0001-no-vision-in-modal-images.md)).
 
 ### Default cadence (UTC) and cost controls
 
