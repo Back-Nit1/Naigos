@@ -150,3 +150,19 @@ def test_no_offensive_capability(mod):
     names = [n.lower() for n in dir(mod)] + [c.lower() for c in d.CHOICES]
     names += [n.lower() for cls in (d.MissionCard, d.Facts, d.Scenario) for n in inspect.get_annotations(cls)]
     assert not [n for n in names if any(w in n for w in words)]
+
+
+def test_waiting_at_the_gate_does_not_flip_back_to_continue():
+    _, (c, *_) = fly(APPROVAL, d.Scenario(approval_step=NEVER), worlds=1)
+    for agent in np.asarray(c)[0].T:
+        if (agent == d.HOLD).any():
+            first = int(np.argmax(agent == d.HOLD))
+            assert not (agent[first:] == d.CONTINUE).any()
+
+
+def test_hold_budget_is_cumulative():
+    env = de.DecisionEnv(INNER, CARD, d.Scenario(weather_closed_step=1, weather_reopened_step=4))
+    s = env.reset(jax.random.PRNGKey(0))
+    for _ in range(6):
+        s, *_ = env.step(s, jnp.zeros((4, 3)))
+    assert float(s.hold_s) == 3 * CFG.dt
