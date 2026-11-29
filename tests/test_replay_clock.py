@@ -160,10 +160,14 @@ def test_the_hud_reads_the_nearest_logged_frame():
 def test_the_camera_tracks_the_entity_rather_than_the_frame():
     """viewer.trackedEntity follows the interpolated position continuously; the
     live path's per-frame lookAt would snap to each logged sample."""
-    follow = PAGE[PAGE.index('document.getElementById("t-follow").onclick'):
-                  PAGE.index("  // ------------------------------------------------------- visual modes")]
-    assert "viewer.trackedEntity = follow" in follow
-    assert "c.isAvailable(viewer.clock.currentTime)" in follow
+    pick = PAGE[PAGE.index("  function availableAircraft(time)"):PAGE.index("  const aircraftList =")]
+    assert "selected.isAvailable(time)" in pick
+    assert "c.isAvailable(time)" in pick
+    mode = PAGE[PAGE.index("  function setCameraMode(mode)"):PAGE.index('  document.getElementById("t-follow").onclick')]
+    assert "viewer.trackedEntity = follow && !SAFE_FOLLOW" in mode
+    assert "? availableAircraft(viewer.clock.currentTime) : undefined;" in mode
+    button = PAGE[PAGE.index('document.getElementById("t-follow").onclick'):]
+    assert "setCameraMode(" in button[:button.index("};")]
 
 
 def test_the_track_is_drawn_from_the_sampled_positions():
