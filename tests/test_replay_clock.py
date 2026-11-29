@@ -114,8 +114,8 @@ def test_the_entity_show_flag_does_not_override_availability():
     """`show` is set once and left; availability is what decides, per instant."""
     assert "craft[b].show = true;" in BLOCK
     # ...and the per-frame writer explicitly stands down in replay
-    guard = PAGE[PAGE.index("      if (!isReplay) {"):PAGE.index("      c.point.color =")]
-    assert "c.position = pos;" in guard
+    guard = PAGE[PAGE.index("      if (!isReplay) {"):PAGE.index("      const lockTier =")]
+    assert "c.position = new Cesium.CallbackPositionProperty(" in guard
     assert "c.show = a.alive;" in guard
 
 

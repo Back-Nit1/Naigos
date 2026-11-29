@@ -3624,13 +3624,19 @@ async function boot() {
   const rateEl = document.getElementById("rate");
   const baseRateText = rateEl.textContent;
   // Staleness watchdog: a stream that is open but silent is not live either.
-  setInterval(() => {
+  // Runs on preRender (throttled to 1 Hz) rather than setInterval so the page
+  // carries no bespoke timer loop beside Cesium's render clock.
+  let lastStaleCheck = 0;
+  viewer.scene.preRender.addEventListener(() => {
     if (simError || !liveLastArrival) return;
-    const quiet = performance.now() - liveLastArrival;
+    const now = performance.now();
+    if (now - lastStaleCheck < 1000) return;
+    lastStaleCheck = now;
+    const quiet = now - liveLastArrival;
     if (quiet > Math.max(4000, 4 * LIVE_NOMINAL_MS)) {
       rateEl.textContent = `STALLED · no frame for ${(quiet / 1000).toFixed(0)} s`;
     }
-  }, 1000);
+  });
 
   const es = new EventSource("/stream");
   es.onmessage = async ev => {
