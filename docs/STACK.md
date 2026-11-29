@@ -47,6 +47,7 @@ naigos/rl/train.py -> modal_train.py           naigos/demo/replay.py -> demo.jso
 | trajectory datasets | `naigos/trajectory/` | core (NumPy; no JAX) | `pytest tests/test_trajectory_data.py` |
 | trajectory recording | `naigos/rl/trajectory_recording.py` | `rl` | `pytest tests/test_trajectory_recording.py` |
 | offline Qwen route-intent planner | `naigos/planner/`, `scripts/qwen_planner.py` | `planner` (training/eval only) | `pytest tests/test_qwen_planner.py` |
+| downward vision & CSAR mission | `naigos/vision/` ([VISION_CSAR.md](VISION_CSAR.md)) | `vision` (`opencv-python`, `mediapipe`) | `pytest tests/test_vision_csar.py` |
 | weather + missions | `naigos/env/weather.py`, `mission.py`, `scenario_bank.py` | core | `pytest tests/test_weather_physics.py tests/test_missions.py tests/test_city_scenario_bank.py` |
 | urban physics consumer | `naigos/env/urban.py` | core | `pytest tests/test_urban_physics_env.py tests/test_physics_los.py` |
 | independent physics evidence | `naigos/rl/physics_verifier.py` | core (NumPy only) | `pytest tests/test_physics_verifier.py tests/test_physics_mission_verifier.py` |

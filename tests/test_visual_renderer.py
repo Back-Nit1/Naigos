@@ -192,7 +192,7 @@ def test_a_provider_failure_returns_to_physics_terrain():
     assert "try {" in PHOTO_PATH and "} catch (e) {" in PHOTO_PATH
     catch = PHOTO_PATH[PHOTO_PATH.index("} catch (e) {"):]
     assert "showPhysicsTerrain(" in catch
-    assert "tileset = null;" in catch
+    assert "tileset = null;" in PHYSICS_PATH
 
 
 def test_a_provider_that_fails_mid_session_also_returns_to_physics_terrain():
@@ -210,7 +210,8 @@ def test_returning_to_physics_needs_nothing_from_the_network():
     never torn down -- so the fallback cannot itself fail."""
     assert "fetch(" not in BLOCK
     assert "removeAll" not in BLOCK
-    assert "primitives.remove" not in BLOCK
+    assert re.findall(r"primitives\.remove\(([^)]*)\)", BLOCK) == ["tileset"]
+    assert "primitives.remove(tileset)" in PHYSICS_PATH
 
 
 # --- LOD and request budget -------------------------------------------------------------

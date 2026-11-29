@@ -32,6 +32,10 @@ Each viewer serves on `http://127.0.0.1:8765` by default. Pass `--port 8766`
 means an earlier viewer still holds the port -- stop it (`lsof -ti :8765 | xargs
 kill`) or pick another port.
 
+The [city viewer guide](../city-viewer-refresh.md) covers aircraft and replay
+controls, the optional detailed terrain and aerial imagery, localhost
+verification, and the implementation's Git status.
+
 ## The file layout
 
 One theatre, one set of files. Nothing below is a shared table, so a theatre
