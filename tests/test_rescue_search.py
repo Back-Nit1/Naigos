@@ -271,7 +271,7 @@ def test_consecutive_frames_are_one_look_and_mass_never_reaches_zero():
     assert b.belief[c] < 0.6 * a.belief[c]
     for _ in range(20):
         one(far(b, 20), 5000, 5000)
-    assert b.belief[c] > 0.5 * search.P_UNDETECTABLE * b.belief[cell(b, 1000, 18_000)]
+    assert b.belief[c] > 0.02 * b.belief[cell(b, 1000, 18_000)]
 
 
 def test_detection_concentrates_at_the_estimate():
@@ -304,9 +304,9 @@ def test_a_false_marker_cannot_capture_the_map():
 def test_resolving_one_group_leaves_the_others():
     p = one(SearchPlanner(B, 1), 5000, 5000, det=(5000, 5000, 0.9))
     one(far(p), 15_000, 5000, det=(15_000, 5000, 0.9))
-    p.mark_resolved(5000, 5000, 300)
+    p.mark_resolved(5000, 5000, 400)
     d1, d2 = np.sqrt(p._dist2(5000, 5000)), np.sqrt(p._dist2(15_000, 5000))
-    assert p.belief[d1 < 300].sum() == 0
+    assert (d1 < 400).any() and p.belief[d1 < 400].sum() == 0
     assert p.belief[d1 < 1200].sum() < 0.05  # halo gone too
     assert p.belief[d2 < 1200].sum() > 0.5
     t = p.targets([(10_000, 5000, 900)], [0.0], [True])[0]
@@ -442,7 +442,7 @@ def test_fast_enough_for_the_viewer():
         p.targets(pos, np.zeros(4), np.ones(4), [(5e4, 5e4, 8e3)] * 4)
         times.append(time.perf_counter() - t0)
         pos[:, 0] += 240
-    assert np.median(times) < 0.020  # about 3 ms measured; the slack is for busy machines
+    assert np.median(times) < 0.020  # docs/RESCUE_SEARCH.md has the measurements; the slack is for busy machines
 
 
 def test_belief_search_beats_random_waypoints():
