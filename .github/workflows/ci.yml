@@ -31,8 +31,14 @@ jobs:
       # node-backed JS helper tests (test_urban_layer.py, test_urban_theme_page.py,
       # test_city_page.py) only actually run -- rather than skip -- with node on
       # PATH, which setup-node above provides.
+      # libmediapipe.so links both (ELF NEEDED) and the runner image lacks them.
+      - name: Install MediaPipe system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl1 libgles2
+
       - name: Install dependencies
         run: uv sync --all-extras --frozen
 
       - name: Run the test suite
-        run: uv run pytest -q
+        run: uv run pytest -q --durations=40

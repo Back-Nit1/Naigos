@@ -320,6 +320,7 @@ def to_glb(model: dict) -> bytes:
     Flat-shaded, non-indexed triangles: POSITION and NORMAL only, one primitive
     per material per node. Coordinates are rounded to 0.1 mm before packing so
     the bytes do not depend on the last ulp of numpy's trig on a given machine.
+    Rounding keeps the sign of a tiny value, so `+ 0.0` turns -0.0 into 0.0.
     """
     mat_names = sorted({p.material for n in model["nodes"] for p in n["parts"]})
     materials = [
@@ -340,11 +341,11 @@ def to_glb(model: dict) -> bytes:
             by_mat.setdefault(p.material, []).extend(p.tris)
         prims = []
         for m in sorted(by_mat):
-            tris = np.round(np.asarray(by_mat[m]), 4)                 # (N, 3, 3)
+            tris = np.round(np.asarray(by_mat[m]), 4) + 0.0           # (N, 3, 3)
             pos = tris.reshape(-1, 3).astype("<f4")
             nrm = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
             nrm /= np.linalg.norm(nrm, axis=1, keepdims=True)
-            nrm = np.round(np.repeat(nrm, 3, axis=0), 5).astype("<f4")
+            nrm = (np.round(np.repeat(nrm, 3, axis=0), 5) + 0.0).astype("<f4")
             attrs = {}
             for sem, arr, bounds in (("POSITION", pos, True), ("NORMAL", nrm, False)):
                 off = len(blob)

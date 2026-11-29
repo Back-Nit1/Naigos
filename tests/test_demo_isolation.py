@@ -25,6 +25,7 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 REPO = Path(__file__).resolve().parents[1]
@@ -147,6 +148,33 @@ def test_the_terrain_the_viewer_draws_is_read_not_written():
     simulation, and the renderer's job is to draw the one it used."""
     src = (PKG / "demo" / "live.py").read_text()
     fn = src[src.index("def build_terrain_grid("):src.index("@dataclass\nclass Counters")]
-    assert "sample_height(" in fn
+
+    from naigos.demo import live
+    from naigos.env.config import TerrainConfig
+    from naigos.env.terrain import sample_height
+
+    # It calls the env's sampler, directly or through a jit of it under any name.
+    body = fn[:fn.index("\n\n\n")]
+    called = [getattr(live, n.func.id, None) for n in ast.walk(ast.parse(body))
+              if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)]
+    assert any(getattr(f, "__wrapped__", f) is sample_height for f in called)
+
+    # ... and what it serves IS that sampler's output, skirt included, with the
+    # heightmap handed in left untouched.
+    class Degrees1km:
+        def from_wgs84(self, lon, lat):
+            return lon * 1000.0, lat * 1000.0
+
+    tcfg = TerrainConfig(nx=9, ny=7, cell=500.0)
+    hmap = np.random.default_rng(0).uniform(0.0, 3000.0, (7, 9)).astype(np.float32)
+    before = hmap.copy()
+    bounds = {"west": -0.5, "east": 4.6, "south": -0.4, "north": 3.5}
+    raw, meta = live.build_terrain_grid(hmap, tcfg, Degrees1km(), bounds, n=24)
+    x, y = np.meshgrid(np.linspace(-500.0, 4600.0, 24), np.linspace(-400.0, 3500.0, 24))
+    want = np.asarray(sample_height(hmap, tcfg, x.astype(np.float32), y.astype(np.float32)))
+    got = np.frombuffer(raw, "<i2").reshape(meta["ny"], meta["nx"])
+    assert np.abs(got - want).max() <= 0.51
+    assert np.array_equal(hmap, before)
+
     for mutation in (".at[", "hmap =", "hmap[", "state.hmap ="):
         assert mutation not in fn, f"the terrain endpoint writes to the model: {mutation}"

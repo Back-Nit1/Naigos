@@ -24,8 +24,13 @@ COMPONENT_IDS = [
     "demo.imagery",
 ]
 
+CITED = [a for cid in COMPONENT_IDS for a in spec.load_component(cid)["cached_artifacts"]]
+
+# The specs are committed and the bytes they cite are gitignored, so only the cache itself says
+# whether it was built. ANY trace counts: a half-missing cache must fail, not skip.
+_manifest = load_manifest()
 needs_cache = pytest.mark.skipif(
-    not (spec.COMPONENTS_DIR / "env.aoi.json").exists(),
+    not any(a["key"] in _manifest or (CACHE_DIR / a["path"]).exists() for a in CITED),
     reason="research cache not built; run `naigos-research`",
 )
 
@@ -66,7 +71,6 @@ def test_a_valid_component_round_trips(tmp_path, monkeypatch):
 # --- the emitted specs -----------------------------------------------------------------
 
 
-@needs_cache
 @pytest.mark.parametrize("cid", COMPONENT_IDS)
 def test_every_component_is_complete_and_cited(cid):
     doc = spec.load_component(cid)
@@ -100,7 +104,6 @@ def test_the_manifest_covers_every_referenced_artifact():
             assert art["key"] in manifest
 
 
-@needs_cache
 def test_the_detection_component_never_grants_blue_a_weapon():
     """The hard invariant, asserted in the data layer where threats are described."""
     doc = spec.load_component("model.detection")
@@ -110,14 +113,12 @@ def test_the_detection_component_never_grants_blue_a_weapon():
     assert any("blue never acts on a threat" in inv.lower() for inv in doc["invariants"])
 
 
-@needs_cache
 def test_threat_classes_can_always_see_further_than_they_can_shoot():
     classes = spec.load_component("model.detection")["parameters"]["threat_classes"]
     for name, c in classes.items():
         assert c["derived"]["lethal_range_km"] < c["derived"]["detection_range_km_pd50"], name
 
 
-@needs_cache
 def test_the_guardrail_is_recorded_in_the_shipped_specs():
     for cid in ("model.detection", "research.agent"):
         caveats = " ".join(spec.load_component(cid)["caveats"]).lower()
