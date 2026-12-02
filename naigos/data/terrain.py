@@ -73,14 +73,15 @@ class TerrainGrid:
         fc = col - c0
         fr = row - r0
 
-        c0c, r0c = c0, r0
-        z00 = self.z[r0c, c0c]
-        z01 = self.z[r0c, np.minimum(c0c + 1, cols - 1)]
-        z10 = self.z[np.minimum(r0c + 1, rows - 1), c0c]
-        z11 = self.z[np.minimum(r0c + 1, rows - 1), np.minimum(c0c + 1, cols - 1)]
-        top = z00 * (1 - fc) + z01 * fc
-        bot = z10 * (1 - fc) + z11 * fc
-        out = top * (1 - fr) + bot * fr
+        c1 = np.minimum(c0 + 1, cols - 1)
+        r1 = np.minimum(r0 + 1, rows - 1)
+        z00 = self.z[r0, c0]
+        z01 = self.z[r0, c1]
+        z10 = self.z[r1, c0]
+        z11 = self.z[r1, c1]
+        top = z00 * (1.0 - fc) + z01 * fc
+        bot = z10 * (1.0 - fc) + z11 * fc
+        out = top * (1.0 - fr) + bot * fr
         return np.where(inside, out, np.nan)
 
     # --- serialization ----------------------------------------------------------------
@@ -111,14 +112,14 @@ class TerrainGrid:
 
     @classmethod
     def from_npz(cls, path: str | Path) -> "TerrainGrid":
-        d = np.load(path, allow_pickle=False)
-        return cls(
-            z=d["z"],
-            origin_x=float(d["origin_x"]),
-            origin_y=float(d["origin_y"]),
-            pixel_m=float(d["pixel_m"]),
-            crs=str(d["crs"]),
-        )
+        with np.load(path, allow_pickle=False) as d:
+            return cls(
+                z=d["z"],
+                origin_x=float(d["origin_x"]),
+                origin_y=float(d["origin_y"]),
+                pixel_m=float(d["pixel_m"]),
+                crs=str(d["crs"]),
+            )
 
 
 # --- line of sight --------------------------------------------------------------------
@@ -218,9 +219,37 @@ def masked_fraction(
     ground = grid.elevation(xs, ys)
     ok = np.isfinite(ground)
     xs, ys, ground = xs[ok], ys[ok], ground[ok]
+    if xs.size == 0:
+        return 0.0
+
+    x0, y0, z0 = sensor
+    totals = np.hypot(xs - x0, ys - y0)
+    z1s = ground + target_agl_m
 
     blocked = 0
-    for x, y, g in zip(xs, ys, ground):
-        if los_margin(grid, sensor, (float(x), float(y), float(g) + target_agl_m))[0] <= 0.0:
-            blocked += 1
+    zero = totals <= 0.0
+    if zero.any():
+        g0 = float(np.nan_to_num(grid.elevation(np.array(x0), np.array(y0)), nan=-1e4))
+        blocked += int(zero.sum()) if (z0 - g0) <= 0.0 else 0
+
+    pos = np.flatnonzero(~zero)
+    if pos.size:
+        order = pos[np.argsort(totals[pos])]
+        batch_size = 32
+        inv_2kre = 1.0 / (2.0 * K_EFFECTIVE_EARTH * EARTH_RADIUS_M)
+        for start in range(0, order.size, batch_size):
+            idx = order[start : start + batch_size]
+            n = _sample_count(grid, float(totals[idx[-1]]))
+            t = np.linspace(0.0, 1.0, n)
+            interior = slice(1, -1) if n > 2 else slice(None)
+            ti = t[interior]  # (S,)
+            d_batch = totals[idx][:, None]  # (B, 1)
+            rx = x0 + (xs[idx] - x0)[:, None] * ti[None, :]
+            ry = y0 + (ys[idx] - y0)[:, None] * ti[None, :]
+            rz = z0 + (z1s[idx] - z0)[:, None] * ti[None, :]
+            g_ray = grid.elevation(rx, ry)
+            g_ray = np.where(np.isfinite(g_ray), g_ray, -np.inf)
+            bulge = (ti * (1.0 - ti))[None, :] * (d_batch * d_batch) * inv_2kre
+            min_clr = np.min(rz - (g_ray + bulge), axis=1)
+            blocked += int(np.sum(min_clr <= 0.0))
     return blocked / max(len(xs), 1)

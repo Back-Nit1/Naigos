@@ -394,9 +394,35 @@ class NaigosEnv:
             self.urban_surface, hmap, self.cfg.terrain, self.cfg.detection, p_from, p_to
         )
 
-    def observe(self, state: EnvState) -> obs_mod.Observation:
+    def _append_ego_extras(self, state: EnvState, ego: jax.Array) -> jax.Array:
         cfg = self.cfg
-        tparams, det = self._geometry(state)
+        parts = [ego]
+        if cfg.resource.enabled:
+            parts.append(resource_mod.observation_features(cfg, state.air, state.objective, state.resource))
+        if cfg.weather.enabled:
+            parts.append(weather_mod.observation_features(cfg.weather, state.weather, state.air.psi))
+        if cfg.mission.enabled:
+            recovery_available = jnp.any(state.resource.diversion_active, axis=-1)
+            parts.append(mission_mod.observation_features(
+                cfg.mission, state.mission, state.air.pos, state.air.psi, state.t,
+                recovery_available,
+            ))
+        return parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=-1)
+
+    def _observe_from_geometry(
+        self,
+        state: EnvState,
+        tparams: dict[str, jax.Array],
+        det: dict[str, jax.Array],
+        *,
+        blue_vel: jax.Array | None = None,
+        apply_live_mask: bool = False,
+    ) -> obs_mod.Observation:
+        cfg = self.cfg
+        pd = det["pd"]
+        if apply_live_mask:
+            live = (state.alive & ~state.reached & ~state.resource.diverted).astype(jnp.float32)
+            pd = pd * live[None, :]
         ob = obs_mod.build(
             cfg,
             state.air.pos,
@@ -405,36 +431,44 @@ class NaigosEnv:
             state.air.phi,
             state.air.speed,
             state.air.fuel,
-            af_mod.velocity(state.air),
+            af_mod.velocity(state.air) if blue_vel is None else blue_vel,
             state.alive,
             state.objective,
             det["alt_agl"],
             state.threats,
             tparams,
-            det["pd"],
+            pd,
             state.lock,
             det["slant"],
             det["vis"],
             bounds=state.bounds,
         )
-        if cfg.resource.enabled:
-            extra = resource_mod.observation_features(cfg, state.air, state.objective, state.resource)
-            ob = ob._replace(ego=jnp.concatenate([ob.ego, extra], axis=-1))
-        if cfg.weather.enabled:
-            extra = weather_mod.observation_features(cfg.weather, state.weather, state.air.psi)
-            ob = ob._replace(ego=jnp.concatenate([ob.ego, extra], axis=-1))
-        if cfg.mission.enabled:
-            recovery_available = jnp.any(state.resource.diversion_active, axis=-1)
-            extra = mission_mod.observation_features(
-                cfg.mission, state.mission, state.air.pos, state.air.psi, state.t,
-                recovery_available,
-            )
-            ob = ob._replace(ego=jnp.concatenate([ob.ego, extra], axis=-1))
-        return ob
+        return ob._replace(ego=self._append_ego_extras(state, ob.ego))
+
+    def _retarget_obs(self, state: EnvState, base_obs: obs_mod.Observation, alt_agl: jax.Array) -> obs_mod.Observation:
+        """Rebuild only the objective-dependent ego slice, reusing threats/friends."""
+        ego = obs_mod._build_ego(
+            self.cfg,
+            state.air.pos,
+            state.air.psi,
+            state.air.gamma,
+            state.air.phi,
+            state.air.speed,
+            state.air.fuel,
+            state.objective,
+            alt_agl,
+            state.lock,
+            bounds=state.bounds,
+        )
+        return base_obs._replace(ego=self._append_ego_extras(state, ego))
+
+    def observe(self, state: EnvState) -> obs_mod.Observation:
+        tparams, det = self._geometry(state)
+        return self._observe_from_geometry(state, tparams, det)
 
     # ----------------------------------------------------------------- step --
-    def step(self, state: EnvState, action: jax.Array):
-        """One env step. `action` is (n_blue, 3) in [-1, 1]."""
+    def _step_core(self, state: EnvState, action: jax.Array):
+        """One env step returning `(new_state, terms, done, info, tparams, raw_det, air_vel)`."""
         cfg = self.cfg
         dt = cfg.dt
         key, k_kill, k_red = jax.random.split(state.key, 3)
@@ -507,9 +541,10 @@ class NaigosEnv:
         )
 
         # --- red team moves, using the picture it had at the start of the step -
+        live_mask = state.alive & ~state.reached & ~state.resource.diverted
         psi_cmd, speed_cmd = self.red_policy(
             k_red, cfg, state.threats, state.air.pos, af_mod.velocity(state.air),
-            state.alive & ~state.reached & ~state.resource.diverted,
+            live_mask,
             state.lock, state.red_scales,
         )
         # vertical pursuit runs off the SAME start-of-step track picture the red
@@ -517,7 +552,7 @@ class NaigosEnv:
         # is being chased -- or about whether one has been seen at all.
         vz_cmd = threats_mod.vertical_command(
             cfg, state.threats, state.air.pos,
-            state.alive & ~state.reached & ~state.resource.diverted, state.lock, state.red_scales
+            live_mask, state.lock, state.red_scales
         )
         tstate = threats_mod.step(
             cfg, state.threats, state.hmap, psi_cmd, speed_cmd, vz_cmd, state.red_scales
@@ -531,7 +566,7 @@ class NaigosEnv:
         )
         if cfg.weather.enabled:
             det["pd"] = det["pd"] * weather.sensing_attenuation[None, :]
-        live = (state.alive & ~state.reached & ~state.resource.diverted).astype(jnp.float32)
+        live = live_mask.astype(jnp.float32)
         pd = det["pd"] * live[None, :]
 
         lock = det_mod.update_track(state.lock, pd, tparams, dt)
@@ -544,24 +579,19 @@ class NaigosEnv:
         hazard = hazard * live
 
         # --- outcomes ----------------------------------------------------------
-        shot = ((jax.random.uniform(k_kill, (cfg.n_blue,)) < hazard) & state.alive
-                & ~state.reached & ~state.resource.diverted)
+        shot = (jax.random.uniform(k_kill, (cfg.n_blue,)) < hazard) & live_mask
 
-        ground = terrain_mod.sample_height(state.hmap, cfg.terrain, air.pos[:, 0], air.pos[:, 1])
-        alt_agl = air.pos[:, 2] - ground
+        alt_agl = det["alt_agl"]
         terrain_hit = (alt_agl < cfg.airframe.floor_agl) & ~frozen
         building_hit = jnp.zeros((cfg.n_blue,), dtype=bool)
         obstacle_clearance = alt_agl
         if cfg.urban.enabled:
-            terrain_hit, building_hit, _, _ = urban_mod.swept_collisions(
+            terrain_hit, building_hit, _, _, obstacle_clearance = urban_mod._swept_collisions_with_clearance(
                 self.urban_surface, state.hmap, cfg.terrain, cfg.urban,
                 state.air.pos, air.pos, cfg.airframe.floor_agl,
             )
             terrain_hit = terrain_hit & ~frozen
             building_hit = building_hit & ~frozen
-            obstacle_clearance = urban_mod.clearance(
-                self.urban_surface, state.hmap, cfg.terrain, air.pos
-            )[0]
         ceiling_hit = (air.pos[:, 2] >= cfg.airframe.ceiling - 1e-3) & ~frozen
         stall = (air.speed <= cfg.airframe.v_stall + 1e-3) & ~frozen
         # out of bounds means out of THIS world's play area, not off the DEM grid
@@ -688,6 +718,8 @@ class NaigosEnv:
             agent_done = agent_done | mission.failed | mission.completed | mission.recovered
         episode_done = jnp.all(agent_done) | (t >= cfg.max_steps)
 
+        air_vel = af_mod.velocity(air)
+        ground_vel = air_vel + weather.mean_wind_enu + weather.gust_enu if cfg.weather.enabled else air_vel
         info = {
             "hazard": hazard,
             "firing": firing,
@@ -706,10 +738,8 @@ class NaigosEnv:
             "mechanical_turbulence": weather.mechanical_turbulence_intensity,
             "obstacle_clearance": obstacle_clearance,
             "building_collision": building_hit,
-            "air_velocity": af_mod.velocity(air),
-            "ground_velocity": af_mod.ground_velocity(
-                air, weather.mean_wind_enu, weather.gust_enu
-            ) if cfg.weather.enabled else af_mod.velocity(air),
+            "air_velocity": air_vel,
+            "ground_velocity": ground_vel,
             "pos_before": state.air.pos,
             "speed_before": state.air.speed,
             "psi_before": state.air.psi,
@@ -724,7 +754,15 @@ class NaigosEnv:
             "mission_stage_before": state.mission.current_stage,
             "mission_dwell_before": state.mission.dwell_s,
         }
-        return new_state, self.observe(new_state), terms, episode_done, info
+        return new_state, terms, episode_done, info, tparams, det, air_vel
+
+    def step(self, state: EnvState, action: jax.Array):
+        """One env step. `action` is (n_blue, 3) in [-1, 1]."""
+        new_state, terms, episode_done, info, tparams, raw_det, air_vel = self._step_core(state, action)
+        ob = self._observe_from_geometry(
+            new_state, tparams, raw_det, blue_vel=air_vel, apply_live_mask=True,
+        )
+        return new_state, ob, terms, episode_done, info
 
     # ------------------------------------------------------------- respawn --
     def respawn(self, state: EnvState, key: jax.Array, mask: jax.Array) -> EnvState:

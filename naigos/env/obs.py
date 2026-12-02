@@ -159,7 +159,7 @@ def edge_distances(
     return jnp.where(inside, jnp.clip(dist / POS_SCALE, 0.0, 2.0), 0.0)
 
 
-def build(
+def _build_ego(
     cfg: EnvConfig,
     blue_pos: jax.Array,
     blue_psi: jax.Array,
@@ -167,18 +167,11 @@ def build(
     blue_phi: jax.Array,
     blue_speed: jax.Array,
     blue_fuel: jax.Array,
-    blue_vel: jax.Array,
-    alive: jax.Array,
     objective: jax.Array,  # (B, 3)
     alt_agl: jax.Array,  # (B,)
-    tstate: threats_mod.ThreatState,
-    tparams: dict[str, jax.Array],
-    pd: jax.Array,  # (T, B)
     lock: jax.Array,  # (T, B)
-    slant: jax.Array,  # (T, B)
-    vis: jax.Array,  # (T, B)
-    bounds: jax.Array | None = None,  # (4,) play area x_min, x_max, y_min, y_max; None = full grid
-) -> Observation:
+    bounds: jax.Array | None = None,
+) -> jax.Array:
     af = cfg.airframe
     to_obj = objective - blue_pos
     dist = jnp.linalg.norm(to_obj[:, :2], axis=-1)
@@ -207,6 +200,33 @@ def build(
             bounds = (0.0, cfg.terrain.extent_x, 0.0, cfg.terrain.extent_y)
         edges = edge_distances(blue_pos[:, :2], blue_psi, bounds[0], bounds[1], bounds[2], bounds[3])
         ego = jnp.concatenate([ego, edges], axis=-1)
+    return ego
+
+
+def build(
+    cfg: EnvConfig,
+    blue_pos: jax.Array,
+    blue_psi: jax.Array,
+    blue_gamma: jax.Array,
+    blue_phi: jax.Array,
+    blue_speed: jax.Array,
+    blue_fuel: jax.Array,
+    blue_vel: jax.Array,
+    alive: jax.Array,
+    objective: jax.Array,  # (B, 3)
+    alt_agl: jax.Array,  # (B,)
+    tstate: threats_mod.ThreatState,
+    tparams: dict[str, jax.Array],
+    pd: jax.Array,  # (T, B)
+    lock: jax.Array,  # (T, B)
+    slant: jax.Array,  # (T, B)
+    vis: jax.Array,  # (T, B)
+    bounds: jax.Array | None = None,  # (4,) play area x_min, x_max, y_min, y_max; None = full grid
+) -> Observation:
+    ego = _build_ego(
+        cfg, blue_pos, blue_psi, blue_gamma, blue_phi, blue_speed, blue_fuel,
+        objective, alt_agl, lock, bounds=bounds,
+    )
 
     sensed = sensed_mask(cfg, slant, vis, lock)  # (B, T)
     t_idx, t_mask = sh.topk_neighbours(

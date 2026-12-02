@@ -28,6 +28,11 @@ LOOK_GAP_STEPS = 15  # observe() calls a cell must be out of view before a new l
 SWEEP_SWATHS = 3.0  # how much of the ground on the way counts; tuned on benchmark seeds 1000-1149
 TURN_RADIUS_M = 1500.0  # about 120 m/s at 45 degrees of bank; a faster plane needs more
 
+_OFF_1 = np.zeros(1)
+_OFF_3 = np.array([-1.0, 0.0, 1.0]) / 3.0
+_FOV_HALF_RAD = math.radians(FOV_DEG / 2)
+_SIN_FOV_HALF = math.sin(_FOV_HALF_RAD)
+
 
 def detection_probability(x_img, y_img, slant, alt_agl, phi):
     """ASSUMED Pd of one look. Image coordinates are -1..1 across the frame."""
@@ -55,13 +60,15 @@ def look(dx, dy, psi, phi, alt_agl):
 def path_length(dx, dy, psi, radius):
     """Turn-then-straight distance; inf for a point inside either turning circle."""
     c, s = math.cos(psi), math.sin(psi)
-    fwd, side = dx * c + dy * s, np.abs(-dx * s + dy * c) - radius
-    d2 = fwd**2 + side**2
-    reach = d2 >= radius**2 * (1 - 1e-9)
+    fwd = dx * c + dy * s
+    side = np.abs(-dx * s + dy * c) - radius
+    d2 = fwd * fwd + side * side
+    r2 = radius * radius
+    reach = d2 >= r2 * (1.0 - 1e-9)
     turn = (np.arctan2(side, fwd) - np.arccos(np.minimum(radius / np.sqrt(np.maximum(d2, 1.0)), 1.0))
             + math.pi / 2)
-    turn = np.mod(turn + 1e-6, 2 * math.pi)  # the nudge keeps dead ahead at 0, not a full circle
-    return np.where(reach, radius * turn + np.sqrt(np.maximum(d2 - radius**2, 0.0)), np.inf)
+    turn = np.mod(turn + 1e-6, 2.0 * math.pi)  # the nudge keeps dead ahead at 0, not a full circle
+    return np.where(reach, radius * turn + np.sqrt(np.maximum(d2 - r2, 0.0)), np.inf)
 
 
 class SearchPlanner:
@@ -114,35 +121,50 @@ class SearchPlanner:
         # Equal scores are common on a uniform map; the seed decides between them.
         self._tie = 1.0 + 1e-3 * np.random.default_rng(seed).random(self._cx.size)
         self._goal = [None] * self.n  # (candidate index, gain when chosen)
+        self._cum = np.zeros((self.ny + 1, self.nx + 1), dtype=np.float64)
+        self._n_c_cols = len(range(0, self.nx, st))
+        self._n_c_rows = len(range(0, self.ny, st))
+        self._inv_dx = 1.0 / self.dx
+        self._inv_dy = 1.0 / self.dy
+        self._inv_dx_st = 1.0 / (self.dx * st)
+        self._inv_dy_st = 1.0 / (self.dy * st)
 
     def _dist2(self, x, y):
         return (self.xc[None] - x) ** 2 + (self.yc[:, None] - y) ** 2
 
     # ------------------------------------------------------------- evidence
     def _window(self, x, y, r):
-        j0, j1 = np.clip([(x - r - self.x0) // self.dx, (x + r - self.x0) // self.dx + 1], 0, self.nx)
-        i0, i1 = np.clip([(y - r - self.y0) // self.dy, (y + r - self.y0) // self.dy + 1], 0, self.ny)
-        return slice(int(i0), int(i1)), slice(int(j0), int(j1))
+        j0 = max(0, min(self.nx, int(math.floor((x - r - self.x0) * self._inv_dx))))
+        j1 = max(0, min(self.nx, int(math.floor((x + r - self.x0) * self._inv_dx)) + 1))
+        i0 = max(0, min(self.ny, int(math.floor((y - r - self.y0) * self._inv_dy))))
+        i1 = max(0, min(self.ny, int(math.floor((y + r - self.y0) * self._inv_dy)) + 1))
+        return slice(i0, i1), slice(j0, j1)
 
     def observe(self, pos_enu, psi, phi, alt_agl, alive, detections):
         """One camera frame per plane. detections[i]: None or (est_x, est_y, confidence)."""
         self._step += 1
         self._belief = None
         for i in range(self.n):
-            x, y = float(pos_enu[i][0]), float(pos_enu[i][1])
-            if not alive[i] or not np.isfinite([x, y, psi[i], phi[i], alt_agl[i]]).all():
+            if not alive[i]:
                 continue
-            h, ph, det = max(float(alt_agl[i]), 5.0), float(phi[i]), detections[i]
+            x, y = float(pos_enu[i][0]), float(pos_enu[i][1])
+            psi_i, phi_i, agl_i = float(psi[i]), float(phi[i]), float(alt_agl[i])
+            if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(psi_i)
+                    and math.isfinite(phi_i) and math.isfinite(agl_i)):
+                continue
+            h, det = max(agl_i, 5.0), detections[i]
             self._alt[i] = h
             if h < MAX_RANGE_M:
-                self._miss(i, x, y, float(psi[i]), ph, h, sighting=det is not None)
-                if det is not None and np.isfinite(det).all():
-                    self._hit(i, *map(float, det), ph, h)
+                self._miss(i, x, y, psi_i, phi_i, h, sighting=det is not None)
+                if det is not None:
+                    ex, ey, conf = float(det[0]), float(det[1]), float(det[2])
+                    if math.isfinite(ex) and math.isfinite(ey) and math.isfinite(conf):
+                        self._hit(i, ex, ey, conf, phi_i, h)
 
     def _miss(self, i, x, y, psi, phi, h, sighting):
-        a = min(abs(phi) + math.radians(FOV_DEG / 2), 1.5)
+        a = min(abs(phi) + _FOV_HALF_RAD, 1.5)
         # Farthest corner of the (banked) footprint, so only nearby cells are evaluated.
-        reach = h * math.hypot(math.tan(a), math.sin(math.radians(FOV_DEG / 2)) / math.cos(a))
+        reach = h * math.hypot(math.tan(a), _SIN_FOV_HALF / math.cos(a))
         reach = min(reach, math.sqrt(MAX_RANGE_M**2 - h * h))
         si, sj = self._window(x, y, reach)
         if si.start == si.stop or sj.start == sj.stop:
@@ -150,12 +172,13 @@ class SearchPlanner:
         # 3 x 3 points per cell, so a swath narrower than a cell earns partial credit;
         # one is enough (and nine times cheaper) when the swath spans many cells.
         wide = 2 * h * _TAN > 6 * max(self.dx, self.dy)
-        off = np.zeros(1) if wide else np.array([-1.0, 0.0, 1.0]) / 3.0
+        off = _OFF_1 if wide else _OFF_3
         m = off.size
         gx = (self.xc[sj, None] + off * self.dx).ravel() - x
         gy = (self.yc[si, None] + off * self.dy).ravel() - y
         pd = look(gx[None], gy[:, None], psi, phi, h)
-        pd = pd.reshape(gy.size // m, m, gx.size // m, m).mean(axis=(1, 3))
+        if m > 1:
+            pd = pd.reshape(gy.size // m, m, gx.size // m, m).mean(axis=(1, 3))
         # Consecutive frames are one look: it is worth its best Pd, not the product.
         step, best = self._look_step[i][si, sj], self._look_pd[i][si, sj]
         old = np.where(self._step - step > LOOK_GAP_STEPS, 0.0, best)
@@ -180,7 +203,8 @@ class SearchPlanner:
         if conf <= old:
             return
         si, sj = self._window(ex, ey, 4 * sigma)
-        g = np.exp(-self._dist2(ex, ey)[si, sj] / (2 * sigma**2))
+        dist2_win = (self.xc[sj][None] - ex) ** 2 + (self.yc[si][:, None] - ey) ** 2
+        g = np.exp(-dist2_win / (2 * sigma**2))
         # P(report here | group in this cell) over P(report here | false alarm in the frame).
         lr = (2 * h * _TAN) ** 2 / (2 * math.pi * sigma**2) / P_FALSE
         hit = self._log_hit[si, sj] + np.log1p(lr * conf * g) - np.log1p(lr * old * g)
@@ -242,7 +266,9 @@ class SearchPlanner:
         """
         pos = np.asarray(pos_enu, dtype=float)[:, :2]
         out = np.where(np.isfinite(pos), pos, [(self.x0 + self.x1) / 2, (self.y0 + self.y1) / 2])
-        live = [i for i in range(self.n) if alive[i] and np.isfinite([*pos[i], psi[i]]).all()]
+        live = [i for i in range(self.n)
+                if alive[i] and math.isfinite(float(pos[i, 0]))
+                and math.isfinite(float(pos[i, 1])) and math.isfinite(float(psi[i]))]
         self._goal = [g if i in live else None for i, g in enumerate(self._goal)]
         self._update()
         b, rg, safe = self._findable, None, True
@@ -250,43 +276,55 @@ class SearchPlanner:
             rg = self._risk_grid(risk)
             b = np.where(rg >= 0.5, 0.0, b)
             safe = rg[self._ci, self._cj] < 0.5
-        cum = np.zeros((self.ny + 1, self.nx + 1))
-        np.cumsum(np.cumsum(b, 0), 1, out=cum[1:, 1:])
+        cum = self._cum
+        np.cumsum(b, 0, out=cum[1:, 1:])
+        np.cumsum(cum[1:, 1:], 1, out=cum[1:, 1:])
+        n_rows_m1 = self._n_c_rows - 1
+        n_cols_m1 = self._n_c_cols - 1
         for i in live:
-            x, y = pos[i]
+            x, y = float(pos[i, 0]), float(pos[i, 1])
             swath = 2 * min(self._alt[i], 4500.0) * _TAN
             hi, hj = (max(self._stride, round(swath / d)) // 2 for d in (self.dy, self.dx))
             i0, i1 = np.maximum(self._ci - hi, 0), np.minimum(self._ci + hi + 1, self.ny)
             j0, j1 = np.maximum(self._cj - hj, 0), np.minimum(self._cj + hj + 1, self.nx)
             gain = np.maximum(cum[i1, j1] - cum[i0, j1] - cum[i1, j0] + cum[i0, j0], 1e-15)
             dx, dy = self._cx - x, self._cy - y
+            d2 = dx * dx + dy * dy
             path = path_length(dx, dy, float(psi[i]), self.R)
             # Already under the camera: nothing to fly to.
-            path = np.where(dx * dx + dy * dy < (swath / 2) ** 2, np.inf, path)
+            half_swath = swath * 0.5
+            path = np.where(d2 < half_swath * half_swath, np.inf, path)
             # Constant speed, so distance stands in for time.
             # A long straight leg also earns what it sweeps on the way, which is what
             # stops a fixed-wing plane turning for every nearby scrap.
-            shape = (-1, len(range(0, self.nx, self._stride)))
-            field, swept = gain.reshape(shape), 0.0
+            field = gain.reshape(self._n_c_rows, self._n_c_cols)
+            y_off = (y - self.y0) * self._inv_dy_st
+            x_off = (x - self.x0) * self._inv_dx_st
+            dy_st = dy * self._inv_dy_st
+            dx_st = dx * self._inv_dx_st
+            swept = 0.0
             for t in (0.25, 0.5, 0.75):
-                ii = np.clip((y + t * dy - self.y0) / (self.dy * self._stride), 0, field.shape[0] - 1)
-                jj = np.clip((x + t * dx - self.x0) / (self.dx * self._stride), 0, field.shape[1] - 1)
-                swept = swept + field[ii.astype(int), jj.astype(int)] / 3
+                ii = np.clip((y_off + t * dy_st).astype(np.intp), 0, n_rows_m1)
+                jj = np.clip((x_off + t * dx_st).astype(np.intp), 0, n_cols_m1)
+                swept = swept + field[ii, jj]
+            swept *= (1.0 / 3.0)
             # Never more per swath than the end point, so a sighting is flown to, not past.
-            straight = np.minimum(np.hypot(dx, dy) / swath, SWEEP_SWATHS)
-            score = (gain + np.minimum(swept, gain) * straight) / (path + swath / 2) * self._tie
+            straight = np.minimum(np.sqrt(d2) / swath, SWEEP_SWATHS)
+            score = (gain + np.minimum(swept, gain) * straight) / (path + half_swath) * self._tie
             if rg is not None:
                 exposure = 0.0
                 for t in (0.2, 0.4, 0.6, 0.8, 1.0):
-                    ii = np.clip((y + t * dy - self.y0) // self.dy, 0, self.ny - 1).astype(int)
-                    jj = np.clip((x + t * dx - self.x0) // self.dx, 0, self.nx - 1).astype(int)
+                    ii = np.clip(((y + t * dy - self.y0) * self._inv_dy).astype(np.intp), 0, self.ny - 1)
+                    jj = np.clip(((x + t * dx - self.x0) * self._inv_dx).astype(np.intp), 0, self.nx - 1)
                     exposure = exposure + rg[ii, jj]
                 score = np.where(safe, 1.0, 1e-12) * score * np.exp(-3.0 * exposure)
             for k in live:  # leave alone what another plane is already going to
                 if k != i and self._goal[k] is not None:
                     g = self._goal[k][0]
-                    near = np.hypot(self._cx - self._cx[g], self._cy - self._cy[g]) < 1.5 * swath
-                    score = np.where(near, score * 1e-9, score)
+                    gx_d = self._cx - self._cx[g]
+                    gy_d = self._cy - self._cy[g]
+                    lim2 = (1.5 * swath) ** 2
+                    score = np.where(gx_d * gx_d + gy_d * gy_d < lim2, score * 1e-9, score)
             best, keep = int(np.argmax(score)), self._goal[i]
             # Stay with a goal unless it is spent, unreachable or clearly beaten.
             if (keep is None or not np.isfinite(path[keep[0]]) or gain[keep[0]] < 0.5 * keep[1]

@@ -72,6 +72,32 @@ def fuel_facts(cfg, state) -> Callable | None:
     return facts
 
 
+def _classify_np(prev, alive, reached, diverted, timed_out, applied, safety, justified):
+    """Host NumPy equivalent of `naigos.env.decision.classify` (avoids eager JAX dispatch)."""
+    new = np.full(prev.shape, d.ONGOING, dtype=np.int32)
+    new = np.where(timed_out, d.TIMEOUT, new)
+    abort = np.where(justified, d.JUSTIFIED_ABORT, d.UNJUSTIFIED_ABORT)
+    new = np.where(diverted, np.where(safety, d.SAFE_DIVERT, abort), new)
+    new = np.where(reached, np.where(applied == d.COMMIT, d.PRIMARY, d.UNAUTHORIZED), new)
+    new = np.where(~alive, d.LOSS, new)
+    return np.where(prev == d.ONGOING, new, prev).astype(np.int32)
+
+
+def _external_facts_np(sc: d.Scenario, t: int, dt: float, b: int) -> dict[str, np.ndarray]:
+    """Host NumPy equivalent of `naigos.env.decision.external_facts`, broadcast to `(b,)`."""
+    comms = t < sc.comms_lost_step
+    got_report = (t >= sc.report_step) and (sc.report_step < sc.comms_lost_step)
+    approved = (t >= sc.approval_step) and (sc.approval_step < sc.comms_lost_step)
+    return {
+        "support": np.full(b, t < sc.support_lost_step, dtype=bool),
+        "comms": np.full(b, comms, dtype=bool),
+        "weather": np.full(b, (t < sc.weather_closed_step) or (t >= sc.weather_reopened_step), dtype=bool),
+        "report_age_s": np.full(b, (t - sc.report_step) * dt if got_report else np.inf, dtype=np.float32),
+        "report_confidence": np.full(b, sc.report_confidence if got_report else 0.0, dtype=np.float32),
+        "approved": np.full(b, approved, dtype=bool),
+    }
+
+
 @functools.lru_cache(maxsize=16)
 def _compiled(card: d.MissionCard, decider: Callable):
     """The decision functions over stacked Facts, compiled once per card and decider."""
@@ -224,9 +250,9 @@ class RescueMissionController(CSARMissionController):
         applied = np.where(self.env_ended, d.CONTINUE, d.COMMIT)
         prev = np.where(self.lost, d.ONGOING, self.outcome)
         over = np.full(self.n_planes, timed_out)
-        self.outcome = np.asarray(d.classify(*map(jnp.asarray, (
+        self.outcome = _classify_np(
             prev, ~self.lost, completed | self.env_ended, self.exited, over, applied,
-            self.safety, self.justified))))
+            self.safety, self.justified)
 
     # ------------------------------------------------------- environment in
     def note_step(self, *, alive, lock, tracked, in_envelope, recovered=None, track_bearing=None) -> None:
@@ -381,8 +407,7 @@ class RescueMissionController(CSARMissionController):
         self._at_gate = at
         age = [t - c.report_t if c and c.report_t is not None else np.inf for c in self.contacts]
         conf = [c.report_conf if c and c.report_t is not None else 0.0 for c in self.contacts]
-        ext = {k: np.full(b, np.asarray(v)) for k, v in
-               d.external_facts(self.scenario, jnp.int32(self._steps), 1.0).items()}
+        ext = _external_facts_np(self.scenario, self._steps, 1.0, b)
         ext |= {"report_age_s": np.array(age, float), "report_confidence": np.array(conf)}
         tile = lambda x: np.tile(np.asarray(x), (b, 1))  # noqa: E731
         finished = self.exited & (self.outcome == d.PRIMARY)

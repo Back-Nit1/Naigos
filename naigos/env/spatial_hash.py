@@ -107,6 +107,13 @@ def topk_neighbours(
     bool. Padded entries point at index 0 with mask False so downstream gathers
     stay in bounds.
     """
+    # When total points <= cell_capacity, cell overflow is impossible, so the
+    # exact radius-restricted direct search is identical to the 3x3 hash lookup
+    # while avoiding scattering into and sorting 9*cell_capacity candidates.
+    if k <= point_xy.shape[0] <= hcfg.cell_capacity:
+        return topk_bruteforce(
+            query_xy, point_xy, valid, k, radius=hcfg.query_radius, pair_valid=pair_valid
+        )
     table, _ = build(hcfg, tcfg, point_xy, valid)
     n_cells = grid_dims(hcfg, tcfg)[0] * grid_dims(hcfg, tcfg)[1]
     cells = cell_of(hcfg, tcfg, query_xy)  # (B,)

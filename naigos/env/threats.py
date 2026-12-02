@@ -15,10 +15,12 @@ See docs/interceptor-3d-dynamics.md for the modelling assumptions.
 from __future__ import annotations
 
 import dataclasses
+import functools
 from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from .config import EnvConfig, ThreatKindConfig
 from . import terrain as terrain_mod
@@ -72,6 +74,17 @@ def red_scales_from_cfg(cfg: EnvConfig) -> RedScales:
     )
 
 
+@functools.lru_cache(maxsize=64)
+def _base_kind_table_np(threat_kinds: tuple[ThreatKindConfig, ...]) -> dict[str, np.ndarray]:
+    """Cached unscaled float32 NumPy table per static `cfg.threat_kinds` tuple."""
+    out = {}
+    for f in KIND_FIELDS:
+        arr = np.array([float(getattr(k, f)) for k in threat_kinds], dtype=np.float32)
+        arr.setflags(write=False)
+        out[f] = arr
+    return out
+
+
 def kind_param_table(cfg: EnvConfig, scales: RedScales | None = None) -> dict[str, jax.Array]:
     """(N_THREAT_KINDS,) arrays, one per ThreatKindConfig field, with the red
     curriculum scales already applied.
@@ -86,7 +99,8 @@ def kind_param_table(cfg: EnvConfig, scales: RedScales | None = None) -> dict[st
     """
     if scales is None:
         scales = red_scales_from_cfg(cfg)
-    table = {f: jnp.array([float(getattr(k, f)) for k in cfg.threat_kinds], dtype=jnp.float32) for f in KIND_FIELDS}
+    base = _base_kind_table_np(cfg.threat_kinds)
+    table = {f: jnp.asarray(arr) for f, arr in base.items()}
     table["detect_range"] = table["detect_range"] * scales.detect
     table["lethal_range"] = table["lethal_range"] * scales.lethal
     table["reaction_latency"] = table["reaction_latency"] * scales.latency

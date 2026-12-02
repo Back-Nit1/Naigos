@@ -18,6 +18,7 @@ import jax.numpy as jnp
 from . import decision as d
 from . import obs as obs_mod
 from . import resource as resource_mod
+from . import terrain as terrain_mod
 from .flight_env import EnvState, NaigosEnv
 
 LOCK_FEATURE = 8  # index of track quality in obs.threat_features
@@ -62,7 +63,10 @@ class DecisionEnv:
         false, zero = jnp.zeros((b,), bool), jnp.zeros((b,), jnp.int32)
         s = DecisionState(env, jnp.int32(0), false, false, false, false, jnp.zeros((b,)), jnp.float32(0.0),
                           jnp.zeros((b, 3)), false, false, zero, zero, zero, ob)
-        return self._decide(s, ob)
+        alt_agl = env.air.pos[:, 2] - terrain_mod.sample_height(
+            env.hmap, self.cfg.terrain, env.air.pos[:, 0], env.air.pos[:, 1]
+        )
+        return self._decide(s, ob, alt_agl=alt_agl)
 
     def facts(self, s: DecisionState, ob: obs_mod.Observation) -> d.Facts:
         cfg, e = self.cfg, s.env
@@ -92,7 +96,7 @@ class DecisionEnv:
     def _own_lock(ob):
         return jnp.max(jnp.where(ob.threat_mask, ob.threats[..., LOCK_FEATURE], 0.0), axis=-1)
 
-    def _decide(self, s: DecisionState, ob: obs_mod.Observation) -> DecisionState:
+    def _decide(self, s: DecisionState, ob: obs_mod.Observation, alt_agl: jax.Array | None = None) -> DecisionState:
         """Choose, apply the hard limits, and build the actor's observation."""
         card, e, b = self.card, s.env, self.cfg.n_blue
         f = self.facts(s, ob)
@@ -136,6 +140,8 @@ class DecisionEnv:
                          hold_center=center, holding=holding, at_gate=f.at_commit, choice=applied.astype(jnp.int32),
                          violations=s.violations + (bad & flying))
         shown = e._replace(objective=self.target(out, ob))
+        if alt_agl is not None:
+            return out._replace(obs=self.inner._retarget_obs(shown, ob, alt_agl))
         return out._replace(obs=self.inner.observe(shown))
 
     def target(self, s: DecisionState, ob: obs_mod.Observation) -> jax.Array:
@@ -176,10 +182,12 @@ class DecisionEnv:
         away = jnp.where(s.leaving[:, None], jnp.full_like(e0.objective, 1e9), e0.objective)
         masked = e0._replace(objective=away, resource=e0.resource._replace(
             diversion_active=e0.resource.diversion_active & s.leaving[:, None]))
-        e, _, terms, done, info = self.inner.step(masked, action)
+        e, terms, done, info, tparams, raw_det, air_vel = self.inner._step_core(masked, action)
         e = e._replace(objective=e0.objective, prev_dist=jnp.linalg.norm((e0.objective - e.air.pos)[:, :2], axis=-1),
                        resource=e.resource._replace(diversion_active=e0.resource.diversion_active))
-        ob = self.inner.observe(e)
+        ob = self.inner._observe_from_geometry(
+            e, tparams, raw_det, blue_vel=air_vel, apply_live_mask=True,
+        )
         flying = e.alive & ~e.reached & ~e.resource.diverted
         timed_out = (e.t >= self.cfg.max_steps) & flying
         outcome = d.classify(s.outcome, e.alive, e.reached, e.resource.diverted, timed_out,
@@ -187,7 +195,7 @@ class DecisionEnv:
         risk_s = jnp.where(self._own_lock(ob) > card.risk_limit, s.risk_s + self.cfg.dt, 0.0)
         nxt = s._replace(env=e, outcome=outcome, risk_s=risk_s)
         hold_s = jnp.where(d.blocked(card, self.facts(nxt, ob)), s.hold_s + self.cfg.dt, s.hold_s)
-        nxt = self._decide(nxt._replace(hold_s=hold_s), ob)
+        nxt = self._decide(nxt._replace(hold_s=hold_s), ob, alt_agl=raw_det["alt_agl"])
         # ended aircraft keep their last choice as the record of how they ended
         nxt = nxt._replace(choice=jnp.where(flying, nxt.choice, s.choice))
         info = info | {"decision": nxt.choice, "decision_outcome": outcome, "lead": nxt.lead,

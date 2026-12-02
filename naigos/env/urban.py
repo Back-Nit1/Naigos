@@ -49,8 +49,8 @@ def from_artifact(grid, env_origin_utm_m) -> UrbanSurface:
     )
 
 
-def sample(surface: UrbanSurface, hmap, tcfg: TerrainConfig, x, y):
-    """Return combined top, building bit and coverage using containing cells."""
+def _sample_with_terrain(surface: UrbanSurface, hmap, tcfg: TerrainConfig, x, y):
+    """Return combined top, building bit, coverage, and bare-earth terrain height."""
     fx = jnp.floor((x - surface.origin_x_m) / surface.cell_m).astype(jnp.int32)
     fy = jnp.floor((y - surface.origin_y_m) / surface.cell_m).astype(jnp.int32)
     inside = (fx >= 0) & (fx < surface.nx) & (fy >= 0) & (fy < surface.ny)
@@ -60,12 +60,41 @@ def sample(surface: UrbanSurface, hmap, tcfg: TerrainConfig, x, y):
     building = covered & surface.building[iy, ix]
     terrain = terrain_mod.sample_height(hmap, tcfg, x, y)
     top = jnp.where(covered, surface.top_amsl_m[iy, ix], terrain)
+    return top, building, covered, terrain
+
+
+def sample(surface: UrbanSurface, hmap, tcfg: TerrainConfig, x, y):
+    """Return combined top, building bit and coverage using containing cells."""
+    top, building, covered, _ = _sample_with_terrain(surface, hmap, tcfg, x, y)
     return top, building, covered
 
 
 def clearance(surface: UrbanSurface, hmap, tcfg: TerrainConfig, pos):
     top, building, covered = sample(surface, hmap, tcfg, pos[..., 0], pos[..., 1])
     return pos[..., 2] - top, building, covered
+
+
+def _swept_collisions_with_clearance(
+    surface: UrbanSurface,
+    hmap,
+    tcfg: TerrainConfig,
+    ucfg: UrbanPhysicsConfig,
+    p0,
+    p1,
+    terrain_floor_m: float,
+):
+    s = jnp.linspace(0.0, 1.0, ucfg.collision_samples + 1, dtype=jnp.float32)
+    points = p0[:, None, :] + s[None, :, None] * (p1 - p0)[:, None, :]
+    top, building, _, ground = _sample_with_terrain(surface, hmap, tcfg, points[..., 0], points[..., 1])
+    building_hit_samples = building & (points[..., 2] - ucfg.capsule_radius_m <= top)
+    terrain_hit_samples = points[..., 2] - ucfg.capsule_radius_m < ground + terrain_floor_m
+    building_hit = jnp.any(building_hit_samples, axis=-1)
+    terrain_only = terrain_hit_samples & ~building_hit_samples
+    terrain_hit = jnp.any(terrain_only, axis=-1)
+    first_building = jnp.argmax(building_hit_samples, axis=-1)
+    first_terrain = jnp.argmax(terrain_only, axis=-1)
+    end_clearance = points[:, -1, 2] - top[:, -1]
+    return terrain_hit, building_hit, first_terrain, first_building, end_clearance
 
 
 def swept_collisions(
@@ -83,16 +112,9 @@ def swept_collisions(
     count must keep spacing below the evidence grid's cell width for the chosen
     decision interval; construction refuses configurations that cannot do so.
     """
-    s = jnp.linspace(0.0, 1.0, ucfg.collision_samples + 1, dtype=jnp.float32)
-    points = p0[:, None, :] + s[None, :, None] * (p1 - p0)[:, None, :]
-    top, building, _ = sample(surface, hmap, tcfg, points[..., 0], points[..., 1])
-    ground = terrain_mod.sample_height(hmap, tcfg, points[..., 0], points[..., 1])
-    building_hit_samples = building & (points[..., 2] - ucfg.capsule_radius_m <= top)
-    terrain_hit_samples = points[..., 2] - ucfg.capsule_radius_m < ground + terrain_floor_m
-    building_hit = jnp.any(building_hit_samples, axis=-1)
-    terrain_hit = jnp.any(terrain_hit_samples & ~building_hit_samples, axis=-1)
-    first_building = jnp.argmax(building_hit_samples, axis=-1)
-    first_terrain = jnp.argmax(terrain_hit_samples & ~building_hit_samples, axis=-1)
+    terrain_hit, building_hit, first_terrain, first_building, _ = _swept_collisions_with_clearance(
+        surface, hmap, tcfg, ucfg, p0, p1, terrain_floor_m
+    )
     return terrain_hit, building_hit, first_terrain, first_building
 
 
@@ -135,8 +157,7 @@ def mechanical_wake_intensity(surface: UrbanSurface, hmap, tcfg: TerrainConfig, 
     multiples = jnp.asarray([1.0, 2.0, 4.0, 8.0], dtype=jnp.float32)
     dist = multiples[None, :] * surface.cell_m
     upstream = pos[:, None, :2] - dist[..., None] * direction[:, None, :]
-    top, building, _ = sample(surface, hmap, tcfg, upstream[..., 0], upstream[..., 1])
-    ground = terrain_mod.sample_height(hmap, tcfg, upstream[..., 0], upstream[..., 1])
+    top, building, _, ground = _sample_with_terrain(surface, hmap, tcfg, upstream[..., 0], upstream[..., 1])
     height = jnp.maximum(top - ground, 1.0)
     above = jnp.maximum(pos[:, None, 2] - top, 0.0)
     decay = jnp.exp(-dist / jnp.maximum(10.0 * height, surface.cell_m))

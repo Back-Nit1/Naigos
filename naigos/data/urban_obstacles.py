@@ -323,6 +323,25 @@ def _payload_bytes(arrays: Mapping[str, np.ndarray], with_uncertainty: bool) -> 
     return b"".join(parts)
 
 
+def _payload_sha256(arrays: Mapping[str, np.ndarray], with_uncertainty: bool) -> str:
+    """Stream-hash payload arrays without materializing a concatenated bytes copy."""
+    h = hashlib.sha256()
+    for name, dt in _ARRAYS:
+        if name == "uncertainty_m" and not with_uncertainty:
+            continue
+        h.update(memoryview(np.ascontiguousarray(arrays[name], dtype=dt)).cast("B"))
+    return h.hexdigest()
+
+
+def _write_payload(path: Path, arrays: Mapping[str, np.ndarray], with_uncertainty: bool) -> None:
+    """Write payload arrays directly to disk without concatenating in RAM."""
+    with path.open("wb") as fh:
+        for name, dt in _ARRAYS:
+            if name == "uncertainty_m" and not with_uncertainty:
+                continue
+            fh.write(memoryview(np.ascontiguousarray(arrays[name], dtype=dt)).cast("B"))
+
+
 # --- validation -------------------------------------------------------------------------
 
 
@@ -395,36 +414,54 @@ def _validate_arrays(m: UrbanObstacleMeta, a: Mapping[str, np.ndarray | None]) -
         if arr.dtype != np.dtype(want[n]):
             raise UrbanObstacleError(f"{n}: dtype {arr.dtype} != {np.dtype(want[n])}")
     cov, bld = a["coverage"], a["building"]
-    if not (np.isin(cov, (0, 1)).all() and np.isin(bld, (0, 1)).all()):
+    if not (bool((cov <= 1).all()) and bool((bld <= 1).all())):
         raise UrbanObstacleError("coverage and building must be 0/1")
-    if (bld.astype(bool) & ~cov.astype(bool)).any():
+    if (bld > cov).any():
         raise UrbanObstacleError("building cell without coverage")
-    covered = cov.astype(bool)
-    if not covered.any():
+
+    float_names = [n for n in _FLOAT_FIELDS if n in names]
+    g_arr, t_arr, h_arr = a["ground_amsl_m"], a["top_amsl_m"], a["height_agl_m"]
+    unc_arr = a["uncertainty_m"] if m.uncertainty_present else None
+    any_covered = False
+    n_uncovered = 0
+    # Validate in row chunks to bound peak temporary RAM (especially float64 checks).
+    chunk_rows = 256
+    for r0 in range(0, m.ny, chunk_rows):
+        r1 = min(r0 + chunk_rows, m.ny)
+        cov_c = cov[r0:r1].astype(bool)
+        uncov_c = ~cov_c
+        has_cov = bool(cov_c.any())
+        if has_cov:
+            any_covered = True
+        n_uncovered += int(uncov_c.sum())
+        for n in float_names:
+            arr_c = a[n][r0:r1]
+            if np.isinf(arr_c).any():
+                raise UrbanObstacleError(f"{n}: infinite value")
+            if has_cov and not np.isfinite(arr_c[cov_c]).all():
+                raise UrbanObstacleError(f"{n}: non-finite value in a covered cell")
+            if uncov_c.any() and not np.isnan(arr_c[uncov_c]).all():
+                raise UrbanObstacleError(f"{n}: no-data cells must be NaN, found a number")
+        if has_cov:
+            g = g_arr[r0:r1][cov_c].astype(np.float64)
+            t = t_arr[r0:r1][cov_c].astype(np.float64)
+            h = h_arr[r0:r1][cov_c].astype(np.float64)
+            if (t < g).any():
+                raise UrbanObstacleError("obstacle top below ground")
+            if (h < 0).any() or (h > MAX_HEIGHT_M).any():
+                raise UrbanObstacleError(f"height_agl_m outside [0, {MAX_HEIGHT_M}] m")
+            if (np.abs((t - g) - h) > HEIGHT_CONSISTENCY_TOL_M).any():
+                raise UrbanObstacleError("height_agl_m disagrees with top - ground")
+            isb = bld[r0:r1][cov_c].astype(bool)
+            if (h[isb] <= 0).any():
+                raise UrbanObstacleError("building cell with non-positive height")
+            if (h[~isb] > HEIGHT_CONSISTENCY_TOL_M).any():
+                raise UrbanObstacleError("non-building covered cell carries height")
+            if unc_arr is not None and (unc_arr[r0:r1][cov_c] < 0).any():
+                raise UrbanObstacleError("negative uncertainty")
+    if not any_covered:
         raise UrbanObstacleError("artifact has no covered cell")
-    for n in [n for n in _FLOAT_FIELDS if n in names]:
-        arr = a[n]
-        if np.isinf(arr).any():
-            raise UrbanObstacleError(f"{n}: infinite value")
-        if not np.isfinite(arr[covered]).all():
-            raise UrbanObstacleError(f"{n}: non-finite value in a covered cell")
-        if not np.isnan(arr[~covered]).all():
-            raise UrbanObstacleError(f"{n}: no-data cells must be NaN, found a number")
-    g, t, h = (a[n][covered].astype(np.float64) for n in ("ground_amsl_m", "top_amsl_m", "height_agl_m"))
-    if (t < g).any():
-        raise UrbanObstacleError("obstacle top below ground")
-    if (h < 0).any() or (h > MAX_HEIGHT_M).any():
-        raise UrbanObstacleError(f"height_agl_m outside [0, {MAX_HEIGHT_M}] m")
-    if (np.abs((t - g) - h) > HEIGHT_CONSISTENCY_TOL_M).any():
-        raise UrbanObstacleError("height_agl_m disagrees with top - ground")
-    isb = bld[covered].astype(bool)
-    if (h[isb] <= 0).any():
-        raise UrbanObstacleError("building cell with non-positive height")
-    if (h[~isb] > HEIGHT_CONSISTENCY_TOL_M).any():
-        raise UrbanObstacleError("non-building covered cell carries height")
-    if m.uncertainty_present and (a["uncertainty_m"][covered] < 0).any():
-        raise UrbanObstacleError("negative uncertainty")
-    if sum(e.cells for e in m.exclusions) > int((~covered).sum()):
+    if sum(e.cells for e in m.exclusions) > n_uncovered:
         raise UrbanObstacleError("exclusions claim more no-data cells than exist")
 
 
@@ -444,23 +481,28 @@ def build_urban_obstacle_grid(meta: UrbanObstacleMeta, *, ground_amsl_m: np.ndar
     ``top - ground`` in float32 so the stored value is exactly reproducible.
     """
     _validate_meta(meta)
-    cov = np.asarray(coverage).astype("|u1")
-    g = np.asarray(ground_amsl_m).astype("<f4")
-    t = np.asarray(top_amsl_m).astype("<f4")
+    cov = np.array(coverage, dtype="|u1", copy=True, order="C")
+    g = np.array(ground_amsl_m, dtype="<f4", copy=True, order="C")
+    t = np.array(top_amsl_m, dtype="<f4", copy=True, order="C")
+    h = np.empty(t.shape, dtype="<f4", order="C")
     with np.errstate(invalid="ignore"):
-        h = (t.astype("<f8") - g.astype("<f8")).astype("<f4")
+        for r0 in range(0, t.shape[0], 256):
+            r1 = min(r0 + 256, t.shape[0])
+            h[r0:r1] = (t[r0:r1].astype("<f8") - g[r0:r1].astype("<f8")).astype("<f4")
+    bld = np.array(building, dtype="|u1", copy=True, order="C")
+    unc = None if uncertainty_m is None else np.array(uncertainty_m, dtype="<f4", copy=True, order="C")
     arrays: dict[str, np.ndarray | None] = {
         "ground_amsl_m": g, "top_amsl_m": t, "height_agl_m": h, "coverage": cov,
-        "building": np.asarray(building).astype("|u1"),
-        "uncertainty_m": None if uncertainty_m is None else np.asarray(uncertainty_m).astype("<f4"),
+        "building": bld, "uncertainty_m": unc,
     }
     _validate_arrays(meta, arrays)
     meta_sha = _sha(canonical_json(meta.as_dict()))
-    payload_sha = _sha(_payload_bytes(arrays, meta.uncertainty_present))
+    payload_sha = _payload_sha256(arrays, meta.uncertainty_present)
     hashes = ArtifactHashes(meta_sha, payload_sha, _content_sha(meta_sha, payload_sha))
-    return UrbanObstacleGrid(
-        meta=meta, **{k: (None if v is None else _frozen(v)) for k, v in arrays.items()},
-        hashes=hashes)
+    for v in arrays.values():
+        if v is not None:
+            v.setflags(write=False)
+    return UrbanObstacleGrid(meta=meta, **arrays, hashes=hashes)
 
 
 # --- on-disk artifact -------------------------------------------------------------------
@@ -489,7 +531,7 @@ def write_urban_obstacles(grid: UrbanObstacleGrid, cache_root: str | os.PathLike
     for stale in dest.iterdir():
         stale.unlink()  # only ever an unfinished write: COMPLETE is absent
     arrays = {n: getattr(grid, n) for n, _ in _ARRAYS}
-    (dest / PAYLOAD_FILE).write_bytes(_payload_bytes(arrays, m.uncertainty_present))
+    _write_payload(dest / PAYLOAD_FILE, arrays, m.uncertainty_present)
     (dest / METADATA_FILE).write_bytes(canonical_json(m.as_dict()))
     descriptor = {
         "schema": SCHEMA_ID, "schema_version": SCHEMA_VERSION,
@@ -595,15 +637,17 @@ def load_urban_obstacles(path: str | os.PathLike,
     if len(payload) != _layout_bytes(meta):
         raise UrbanObstacleError(f"{d}: payload is {len(payload)} bytes, expected {_layout_bytes(meta)}")
     arrays: dict[str, np.ndarray | None] = {"uncertainty_m": None}
+    mv = memoryview(payload)
     for item in _payload_layout(meta.nx, meta.ny, meta.uncertainty_present):
-        raw = payload[item["offset"]: item["offset"] + item["nbytes"]]
+        raw = mv[item["offset"]: item["offset"] + item["nbytes"]]
         arrays[item["name"]] = np.frombuffer(raw, dtype=item["dtype"]).reshape(item["shape"])
     _validate_meta(meta)
     _validate_arrays(meta, arrays)
     if expected is not None:
         _check_expected(meta, content, expected)
+    # Arrays are already read-only C-contiguous views backed by immutable `payload` bytes.
     return UrbanObstacleGrid(
-        meta=meta, **{k: (None if v is None else _frozen(v)) for k, v in arrays.items()},
+        meta=meta, **arrays,
         hashes=ArtifactHashes(meta_sha, payload_sha, content))
 
 
