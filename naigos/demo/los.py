@@ -49,6 +49,20 @@ CLEARANCE_MASKED = -60.0
 CLEARANCE_GRAZING = 60.0
 
 
+_FRACTIONS_CACHE: dict[int, np.ndarray] = {}
+_DRAW_BASE_CACHE: dict[tuple[int, int], np.ndarray] = {}
+
+
+def _sample_fractions_cached(los_samples: int) -> np.ndarray:
+    arr = _FRACTIONS_CACHE.get(los_samples)
+    if arr is None:
+        arr = (np.arange(los_samples, dtype=np.float64) + 0.5) / los_samples
+        arr.setflags(write=False)
+        if len(_FRACTIONS_CACHE) < 32:
+            _FRACTIONS_CACHE[los_samples] = arr
+    return arr
+
+
 def sample_fractions(los_samples: int) -> np.ndarray:
     """The interior sample positions along the segment, in [0, 1].
 
@@ -59,7 +73,7 @@ def sample_fractions(los_samples: int) -> np.ndarray:
     """
     if los_samples < 1:
         raise ValueError(f"los_samples must be >= 1, got {los_samples}")
-    return (np.arange(los_samples, dtype=np.float64) + 0.5) / los_samples
+    return _sample_fractions_cached(los_samples).copy()
 
 
 def curvature_drop(s: np.ndarray, d_horiz: np.ndarray, earth_radius_eff: float) -> np.ndarray:
@@ -115,7 +129,9 @@ def profile(
     p_to = np.asarray(p_to, dtype=np.float64)
     ground = np.asarray(ground, dtype=np.float64)
 
-    s = sample_fractions(los_samples)
+    if los_samples < 1:
+        raise ValueError(f"los_samples must be >= 1, got {los_samples}")
+    s = _sample_fractions_cached(los_samples)
     s = s.reshape((1,) * (p_from.ndim - 1) + (los_samples,))  # (..., S)
 
     seg = p_to - p_from
@@ -123,7 +139,7 @@ def profile(
     y = p_from[..., None, 1] + s * seg[..., None, 1]
     z = p_from[..., None, 2] + s * seg[..., None, 2]
 
-    d_horiz = np.sqrt(np.sum(seg[..., :2] ** 2, axis=-1))[..., None]
+    d_horiz = np.hypot(seg[..., 0], seg[..., 1])[..., None]
     drop = curvature_drop(s, d_horiz, earth_radius_eff)
 
     z_ray = z - drop
@@ -134,12 +150,26 @@ def profile(
         "x": x,
         "y": y,
         "z": z_ray,
-        "drop": drop * np.ones_like(z),
+        "drop": drop if drop.shape == z.shape else np.broadcast_to(drop, z.shape).copy(),
         "ground": ground,
         "clearance": clearance,
         "pinch": pinch,
         "min_clearance": np.min(clearance, axis=-1),
     }
+
+
+def _base_draw_indices(los_samples: int, draw_samples: int) -> np.ndarray:
+    key = (los_samples, draw_samples)
+    arr = _DRAW_BASE_CACHE.get(key)
+    if arr is None:
+        if draw_samples >= los_samples:
+            arr = np.arange(los_samples, dtype=int)
+        else:
+            arr = np.unique(np.linspace(0, los_samples - 1, draw_samples).round().astype(int))
+        arr.setflags(write=False)
+        if len(_DRAW_BASE_CACHE) < 32:
+            _DRAW_BASE_CACHE[key] = arr
+    return arr
 
 
 def draw_indices(los_samples: int, pinch: int, draw_samples: int = DRAW_SAMPLES) -> np.ndarray:
@@ -154,11 +184,12 @@ def draw_indices(los_samples: int, pinch: int, draw_samples: int = DRAW_SAMPLES)
     """
     if draw_samples < 2:
         raise ValueError(f"draw_samples must be >= 2, got {draw_samples}")
-    if draw_samples >= los_samples:
-        idx = np.arange(los_samples)
-    else:
-        idx = np.unique(np.linspace(0, los_samples - 1, draw_samples).round().astype(int))
-    return np.unique(np.concatenate([idx, [int(pinch)]]))
+    base = _base_draw_indices(los_samples, draw_samples)
+    p = int(pinch)
+    pos = int(np.searchsorted(base, p))
+    if pos < base.size and base[pos] == p:
+        return base.copy()
+    return np.insert(base, pos, p)
 
 
 def band(min_clearance: float) -> str:

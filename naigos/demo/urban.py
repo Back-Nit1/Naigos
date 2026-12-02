@@ -106,6 +106,7 @@ ROAD_CLASSES = {
 #: (``UrbanBounds.include_minor_roads``). Where building footprints are sparsely
 #: mapped the street grid still is, and it is what makes the fabric legible.
 MINOR_ROAD_CLASSES = {"residential": 3, "unclassified": 3, "living_street": 3}
+_ALL_ROAD_CLASSES = {**ROAD_CLASSES, **MINOR_ROAD_CLASSES}
 
 #: Fallback storeys by building tag, for footprints with neither a height nor
 #: a level count. ``None`` means "scale with footprint area" (see
@@ -317,46 +318,71 @@ def _local_xy(ring, lat0: float) -> list[tuple[float, float]]:
     return [((lon - lon0) * kx, (lat - ring[0][1]) * ky) for lon, lat in ring]
 
 
+def _ring_area_pts(pts: list[tuple[float, float]]) -> float:
+    s = 0.0
+    x1, y1 = pts[-1]
+    for x2, y2 in pts:
+        s += x1 * y2 - x2 * y1
+        x1, y1 = x2, y2
+    return abs(s) * 0.5
+
+
 def ring_area_m2(ring) -> float:
     """Unsigned planar area of an OPEN ring of (lon, lat), in square metres."""
-    pts = _local_xy(ring, ring[0][1])
-    s = 0.0
-    for i in range(len(pts)):
-        x1, y1 = pts[i]
-        x2, y2 = pts[(i + 1) % len(pts)]
-        s += x1 * y2 - x2 * y1
-    return abs(s) / 2.0
+    return _ring_area_pts(_local_xy(ring, ring[0][1]))
+
+
+def _orient(a, b, c) -> int:
+    v = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    return 0 if abs(v) < 1e-9 else (1 if v > 0 else -1)
+
+
+def _on_seg(a, b, c) -> bool:
+    return (min(a[0], b[0]) - 1e-9 <= c[0] <= max(a[0], b[0]) + 1e-9
+            and min(a[1], b[1]) - 1e-9 <= c[1] <= max(a[1], b[1]) + 1e-9)
 
 
 def _segments_cross(p1, p2, p3, p4) -> bool:
     """True if segments p1-p2 and p3-p4 intersect (including touching/collinear overlap)."""
-    def orient(a, b, c):
-        v = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
-        return 0 if abs(v) < 1e-9 else (1 if v > 0 else -1)
-
-    def on_seg(a, b, c):
-        return (min(a[0], b[0]) - 1e-9 <= c[0] <= max(a[0], b[0]) + 1e-9
-                and min(a[1], b[1]) - 1e-9 <= c[1] <= max(a[1], b[1]) + 1e-9)
-
-    o1, o2, o3, o4 = orient(p1, p2, p3), orient(p1, p2, p4), orient(p3, p4, p1), orient(p3, p4, p2)
+    x1, y1 = p1
+    x2, y2 = p2
+    x3, y3 = p3
+    x4, y4 = p4
+    # Fast AABB rejection before orientation math (no min/max builtin overhead)
+    if ((x1 if x1 > x2 else x2) + 1e-9 < (x3 if x3 < x4 else x4)
+            or (x3 if x3 > x4 else x4) + 1e-9 < (x1 if x1 < x2 else x2)
+            or (y1 if y1 > y2 else y2) + 1e-9 < (y3 if y3 < y4 else y4)
+            or (y3 if y3 > y4 else y4) + 1e-9 < (y1 if y1 < y2 else y2)):
+        return False
+    o1 = _orient(p1, p2, p3)
+    o2 = _orient(p1, p2, p4)
+    o3 = _orient(p3, p4, p1)
+    o4 = _orient(p3, p4, p2)
     if o1 != o2 and o3 != o4:
         return True
-    return ((o1 == 0 and on_seg(p1, p2, p3)) or (o2 == 0 and on_seg(p1, p2, p4))
-            or (o3 == 0 and on_seg(p3, p4, p1)) or (o4 == 0 and on_seg(p3, p4, p2)))
+    return ((o1 == 0 and _on_seg(p1, p2, p3)) or (o2 == 0 and _on_seg(p1, p2, p4))
+            or (o3 == 0 and _on_seg(p3, p4, p1)) or (o4 == 0 and _on_seg(p3, p4, p2)))
+
+
+def _self_intersects_pts(pts: list[tuple[float, float]]) -> bool:
+    n = len(pts)
+    if n < 4:
+        return False
+    edges = [(pts[i], pts[(i + 1) % n]) for i in range(n)]
+    for i in range(n):
+        p1, p2 = edges[i]
+        for j in range(i + 2, n):
+            if i == 0 and j == n - 1:
+                continue  # adjacent edges share a vertex by construction
+            p3, p4 = edges[j]
+            if _segments_cross(p1, p2, p3, p4):
+                return True
+    return False
 
 
 def self_intersects(ring) -> bool:
     """Whether an OPEN ring's edges cross anywhere other than at shared vertices."""
-    pts = _local_xy(ring, ring[0][1])
-    n = len(pts)
-    edges = [(pts[i], pts[(i + 1) % n]) for i in range(n)]
-    for i in range(n):
-        for j in range(i + 1, n):
-            if j == i + 1 or (i == 0 and j == n - 1):
-                continue  # adjacent edges share a vertex by construction
-            if _segments_cross(*edges[i], *edges[j]):
-                return True
-    return False
+    return _self_intersects_pts(_local_xy(ring, ring[0][1]))
 
 
 def _coords(geometry) -> list[tuple[float, float]] | None:
@@ -375,13 +401,13 @@ def _coords(geometry) -> list[tuple[float, float]] | None:
     return out
 
 
-def clean_ring(geometry, bounds: UrbanBounds) -> tuple[list | None, str | None]:
-    """A validated OPEN exterior ring, or (None, reason)."""
+def _clean_ring_with_area(geometry, bounds: UrbanBounds) -> tuple[list | None, float, str | None]:
+    """Validate an OPEN exterior ring and return ``(ring, area_m2, reason)``."""
     pts = _coords(geometry)
     if pts is None:
-        return None, "malformed"
+        return None, 0.0, "malformed"
     if len(pts) < 4 or pts[0] != pts[-1]:
-        return None, "open_ring"
+        return None, 0.0, "open_ring"
     ring = [pts[0]]
     for p in pts[1:-1]:
         if p != ring[-1]:
@@ -389,23 +415,30 @@ def clean_ring(geometry, bounds: UrbanBounds) -> tuple[list | None, str | None]:
     if len(ring) > 1 and ring[-1] == ring[0]:
         ring.pop()
     if len(ring) < 3:
-        return None, "degenerate"
+        return None, 0.0, "degenerate"
     if len(ring) > MAX_RING_VERTICES:
-        return None, "too_complex"
+        return None, 0.0, "too_complex"
     if not all(bounds.contains(lon, lat) for lon, lat in ring):
-        return None, "out_of_bounds"
+        return None, 0.0, "out_of_bounds"
     if any(bounds.excluded(lon, lat) for lon, lat in ring):
-        return None, "protected_zone"
+        return None, 0.0, "protected_zone"
+    local = _local_xy(ring, ring[0][1])
     # before the area test: a bow tie's shoelace area cancels to ~0, and it
     # should be reported as what it is
-    if self_intersects(ring):
-        return None, "self_intersecting"
-    area = ring_area_m2(ring)
+    if _self_intersects_pts(local):
+        return None, 0.0, "self_intersecting"
+    area = _ring_area_pts(local)
     if area < MIN_AREA_M2:
-        return None, "degenerate"
+        return None, 0.0, "degenerate"
     if area > MAX_AREA_M2:
-        return None, "implausible_area"
-    return ring, None
+        return None, 0.0, "implausible_area"
+    return ring, area, None
+
+
+def clean_ring(geometry, bounds: UrbanBounds) -> tuple[list | None, str | None]:
+    """A validated OPEN exterior ring, or (None, reason)."""
+    ring, _, reason = _clean_ring_with_area(geometry, bounds)
+    return ring, reason
 
 
 def clip_road(geometry, bounds: UrbanBounds) -> tuple[list[list], str | None]:
@@ -441,14 +474,19 @@ def clip_road(geometry, bounds: UrbanBounds) -> tuple[list[list], str | None]:
 
 def encode_coords(pts, origin: tuple[float, float]) -> list[int]:
     """[(lon, lat)] -> [x0, y0, dx1, dy1, ...] in QUANTUM_DEG steps from `origin`."""
-    out, px, py = [], 0, 0
+    out: list[int] = []
+    ox, oy = origin
+    inv_q = 1.0 / QUANTUM_DEG
+    px = py = 0
     for i, (lon, lat) in enumerate(pts):
-        x = round((lon - origin[0]) / QUANTUM_DEG)
-        y = round((lat - origin[1]) / QUANTUM_DEG)
+        x = round((lon - ox) * inv_q)
+        y = round((lat - oy) * inv_q)
         if i == 0:
-            out += [x, y]
+            out.append(x)
+            out.append(y)
         else:
-            out += [x - px, y - py]
+            out.append(x - px)
+            out.append(y - py)
         px, py = x, y
     return out
 
@@ -525,11 +563,10 @@ def derive(raw: dict, bounds: UrbanBounds, source: dict) -> dict:
                     or tags.get("amenity") == "place_of_worship"):
                 rep.reject("excluded_tag")
                 continue
-            ring, why = clean_ring(el.get("geometry"), bounds)
+            ring, area, why = _clean_ring_with_area(el.get("geometry"), bounds)
             if ring is None:
                 rep.reject(why)
                 continue
-            area = ring_area_m2(ring)
             h, rule = building_height(tags, area, bounds.max_height_m)
             rep.height_rule[rule] += 1
             cx = sum(p[0] for p in ring) / len(ring)
@@ -545,7 +582,7 @@ def derive(raw: dict, bounds: UrbanBounds, source: dict) -> dict:
                 rep.reject(f"road_{why}")
                 continue
             rep.road_ways += 1
-            cls = {**ROAD_CLASSES, **MINOR_ROAD_CLASSES}[tags["highway"]]
+            cls = _ALL_ROAD_CLASSES[tags["highway"]]
             for piece in pieces:
                 ch = chunk(_chunk_key(*piece[0], bounds))
                 ch["r"].append([cls] + encode_coords(piece, origin))

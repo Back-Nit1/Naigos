@@ -1542,23 +1542,29 @@ async function boot() {
   const AC_KEY = scene.models.aircraft;
   const acSpec = MODELS[AC_KEY];
   const acFailed = !!modelFailed[AC_KEY];
-  const craft = [], trails = [], trailPts = [], objMarks = [];
+  const craft = [], trails = [], trailPts = [], trailDrawBuf = [], trailTip = [], objMarks = [];
   const losLines = [], losPts = [], losBlocks = [], dropLines = [], dropPts = [];
   // Live smoothing state, one record per aircraft (see "live smoothing" below).
   const liveTrack = [];
   // The trail ends on the aircraft as DRAWN, not on the newest sample: the
   // model is gliding toward that sample, and a line running ahead of it would
-  // show track the aircraft has not flown yet.
+  // show track the aircraft has not flown yet. Reuse a per-aircraft buffer and
+  // tip Cartesian3 to avoid per-frame array/object allocations.
   const trailLive = i => {
     const pts = trailPts[i], tr = liveTrack[i];
     if (REPLAY || !tr || !tr.alive || pts.length < 2) return pts;
-    const out = pts.slice();
-    out[out.length - 1] = Cesium.Cartesian3.clone(liveEval(tr).pos);
+    const out = trailDrawBuf[i];
+    const n = pts.length;
+    if (out.length !== n) out.length = n;
+    for (let k = 0; k < n - 1; k++) out[k] = pts[k];
+    out[n - 1] = Cesium.Cartesian3.clone(liveEval(tr).pos, trailTip[i]);
     return out;
   };
   for (let i = 0; i < scene.n_blue; i++) {
     const col = AC_COLORS[i % AC_COLORS.length];
     trailPts.push([]);
+    trailDrawBuf.push([]);
+    trailTip.push(new Cesium.Cartesian3());
     trails.push(viewer.entities.add({
       polyline: {
         positions: new Cesium.CallbackProperty(() => trailLive(i), false),
@@ -2808,15 +2814,16 @@ async function boot() {
   }
   // The chase camera follows the DRAWN aircraft every render frame. It used to
   // be moved once per stream message, so it stepped at the stream rate too.
+  const followHpr = new Cesium.HeadingPitchRange(0, 0, 0);
   viewer.scene.preRender.addEventListener(() => {
     if (REPLAY || !follow || liveFollowId === null) return;
     const tr = liveTrack[liveFollowId];
     if (!tr || !tr.alive) return;
     liveEval(tr);
-    viewer.camera.lookAt(
-      tr.pos,
-      new Cesium.HeadingPitchRange(Cesium.Math.toRadians(chaseHeading(tr.lon, tr.lat, tr.h)),
-                                   Cesium.Math.toRadians(FOLLOW.pitch_deg), FOLLOW.range_m));
+    followHpr.heading = Cesium.Math.toRadians(chaseHeading(tr.lon, tr.lat, tr.h));
+    followHpr.pitch = Cesium.Math.toRadians(FOLLOW.pitch_deg);
+    followHpr.range = FOLLOW.range_m;
+    viewer.camera.lookAt(tr.pos, followHpr);
   });
 
   const LOCK_COL_HIGH = Cesium.Color.fromCssColorString("#ff5a5a");
@@ -2920,9 +2927,13 @@ async function boot() {
         losLines[a.id].show = false;
         losBlocks[a.id].show = false;
       }
-      dropPts[a.id] = a.alive
-        ? [pos, c3(a.lon, a.lat, a.alt - a.agl)] : [];
-      dropLines[a.id].show = xray && a.alive;
+      if (xray && a.alive) {
+        dropPts[a.id] = [pos, c3(a.lon, a.lat, a.alt - a.agl)];
+        dropLines[a.id].show = true;
+      } else {
+        if (dropPts[a.id].length) dropPts[a.id] = [];
+        dropLines[a.id].show = false;
+      }
 
       const display = aircraftRows[a.id];
       display.height.textContent = `${Math.round(a.alt).toLocaleString()} m`;
@@ -3441,6 +3452,13 @@ async function boot() {
   // id. Whatever is already in the buffer when the page connects happened
   // before anyone was watching: it goes in the log, not on the globe.
   const seenEvents = new Set();
+  const SEEN_CAP = 512;
+  const trimSet = (s, keep) => {
+    if (s.size <= SEEN_CAP) return;
+    const drop = s.size - keep;
+    let n = 0;
+    for (const k of s) { s.delete(k); if (++n >= drop) break; }
+  };
   const liveLog = [];
   let primed = false;
   function takeEvents(list) {
@@ -3462,6 +3480,7 @@ async function boot() {
       if (fx) setTimeout(() => viewer.entities.remove(fx), (TRACER_WALL_S + IMPACT_WALL_S + 0.5) * 1000);
     }
     primed = true;
+    trimSet(seenEvents, 256);
     if (liveLog.length > 64) liveLog.splice(0, liveLog.length - 64);
     renderEventLog(liveLog);
   }
@@ -3477,6 +3496,7 @@ async function boot() {
       ambLive.seen.add(ev.id);
       ambLive.list.push(ev);
     }
+    trimSet(ambLive.seen, 256);
     const horizon = f.t - 200;
     if (ambLive.list.length > 96) ambLive.list = ambLive.list.filter(ev => ev.t_s + ev.duration_s > horizon);
   }
@@ -3514,6 +3534,11 @@ async function boot() {
     boarding: makeSoldierSprite("boarding"),
     extracted: makeSoldierSprite("extracted"),
   };
+  const CSAR_LBL_COL = {
+    boarding: Cesium.Color.fromCssColorString("#45d17a"),
+    extracted: Cesium.Color.fromCssColorString("#8b9cb3"),
+    other: Cesium.Color.fromCssColorString("#ffb648"),
+  };
   const csarEntities = new Map();
 
   function drawVisionMission(vm) {
@@ -3531,21 +3556,22 @@ async function boot() {
     const seenIds = new Set();
     for (const g of vm.groups || []) {
       seenIds.add(g.group_id);
-      const pos = c3(g.lon, g.lat, (g.alt || 0) + 14);
-      const sprite = CSAR_SPRITES[g.state] || CSAR_SPRITES.hidden;
       const pct = Math.round((g.boarding_progress || 0) * 100);
-      const lbl = g.state === "boarding"
-        ? `BOARDING ${pct}% (${g.count} SOLDIERS)`
-        : g.state === "extracted"
-        ? `EXTRACTED (${g.count})`
-        : g.state === "spotted" || g.state === "verifying"
-        ? `${g.count} SOLDIERS · VS-17 SPOTTED`
-        : `${g.count} SOLDIERS · DISTRESS`;
-      const lblCol = g.state === "boarding" ? "#45d17a"
-                   : g.state === "extracted" ? "#8b9cb3" : "#ffb648";
-      let ent = csarEntities.get(g.group_id);
-      if (!ent) {
-        ent = viewer.entities.add({
+      const key = `${g.state}:${pct}:${g.count}`;
+      let rec = csarEntities.get(g.group_id);
+      if (!rec) {
+        const pos = c3(g.lon, g.lat, (g.alt || 0) + 14);
+        const sprite = CSAR_SPRITES[g.state] || CSAR_SPRITES.hidden;
+        const lbl = g.state === "boarding"
+          ? `BOARDING ${pct}% (${g.count} SOLDIERS)`
+          : g.state === "extracted"
+          ? `EXTRACTED (${g.count})`
+          : g.state === "spotted" || g.state === "verifying"
+          ? `${g.count} SOLDIERS · VS-17 SPOTTED`
+          : `${g.count} SOLDIERS · DISTRESS`;
+        const lblCol = g.state === "boarding" ? CSAR_LBL_COL.boarding
+                     : g.state === "extracted" ? CSAR_LBL_COL.extracted : CSAR_LBL_COL.other;
+        const ent = viewer.entities.add({
           position: pos,
           billboard: {
             image: sprite,
@@ -3557,7 +3583,7 @@ async function boot() {
           label: {
             text: lbl,
             font: "bold 11px monospace",
-            fillColor: Cesium.Color.fromCssColorString(lblCol),
+            fillColor: lblCol,
             outlineColor: Cesium.Color.BLACK,
             outlineWidth: 2,
             style: Cesium.LabelStyle.FILL_AND_OUTLINE,
@@ -3565,18 +3591,31 @@ async function boot() {
             disableDepthTestDistance: Number.POSITIVE_INFINITY,
           },
         });
-        csarEntities.set(g.group_id, ent);
+        csarEntities.set(g.group_id, { ent, key, lon: g.lon, lat: g.lat, alt: g.alt });
       } else {
-        ent.position = pos;
-        ent.billboard.image = sprite;
-        ent.billboard.scale = g.state === "boarding" ? 1.2 : g.state === "extracted" ? 0.75 : 1.0;
-        ent.label.text = lbl;
-        ent.label.fillColor = Cesium.Color.fromCssColorString(lblCol);
+        if (rec.lon !== g.lon || rec.lat !== g.lat || rec.alt !== g.alt) {
+          rec.ent.position = c3(g.lon, g.lat, (g.alt || 0) + 14);
+          rec.lon = g.lon; rec.lat = g.lat; rec.alt = g.alt;
+        }
+        if (rec.key !== key) {
+          rec.key = key;
+          rec.ent.billboard.image = CSAR_SPRITES[g.state] || CSAR_SPRITES.hidden;
+          rec.ent.billboard.scale = g.state === "boarding" ? 1.2 : g.state === "extracted" ? 0.75 : 1.0;
+          rec.ent.label.text = g.state === "boarding"
+            ? `BOARDING ${pct}% (${g.count} SOLDIERS)`
+            : g.state === "extracted"
+            ? `EXTRACTED (${g.count})`
+            : g.state === "spotted" || g.state === "verifying"
+            ? `${g.count} SOLDIERS · VS-17 SPOTTED`
+            : `${g.count} SOLDIERS · DISTRESS`;
+          rec.ent.label.fillColor = g.state === "boarding" ? CSAR_LBL_COL.boarding
+                                  : g.state === "extracted" ? CSAR_LBL_COL.extracted : CSAR_LBL_COL.other;
+        }
       }
     }
-    for (const [gid, ent] of csarEntities.entries()) {
+    for (const [gid, rec] of csarEntities.entries()) {
       if (!seenIds.has(gid)) {
-        viewer.entities.remove(ent);
+        viewer.entities.remove(rec.ent);
         csarEntities.delete(gid);
       }
     }

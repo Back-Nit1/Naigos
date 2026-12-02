@@ -140,6 +140,10 @@ def _wrap_pi(angle: float) -> float:
     return math.atan2(math.sin(angle), math.cos(angle))
 
 
+def _clamp(val: float, lo: float, hi: float) -> float:
+    return lo if val < lo else (hi if val > hi else val)
+
+
 class CSARMissionController:
     """Stateful downward-vision CSAR mission orchestrator and evasive-friendly guide."""
 
@@ -206,14 +210,15 @@ class CSARMissionController:
         self.planes = [PlaneMissionState(plane_id=i) for i in range(self.n_planes)]
         self._patrol_idx = [i % max(1, len(self.groups)) for i in range(self.n_planes)]
         self._patrol_waypoints = self._build_patrol_waypoints()
+        self._wgs84_cache: dict[tuple[int, int, tuple[float, float, float]], tuple[float, float]] = {}
 
     def _sample_ground(self, x: float, y: float) -> float:
         """Pure-NumPy bilinear heightmap lookup matching `naigos.env.terrain`."""
         if self.hmap is None or self.hmap.size == 0:
             return 0.0
         ny, nx = self.hmap.shape
-        fx = float(np.clip(x / self.cell_m, 0.0, max(nx - 1.0, 0.0)))
-        fy = float(np.clip(y / self.cell_m, 0.0, max(ny - 1.0, 0.0)))
+        fx = _clamp(x / self.cell_m, 0.0, max(nx - 1.0, 0.0))
+        fy = _clamp(y / self.cell_m, 0.0, max(ny - 1.0, 0.0))
         x0 = int(math.floor(fx))
         y0 = int(math.floor(fy))
         x1 = min(x0 + 1, nx - 1)
@@ -487,8 +492,13 @@ class CSARMissionController:
                     pstate.estimated_target_enu = None
                     pstate.circle_back_steps = 0
 
-        # Keep live demos active once every group has been extracted
+        # Keep live demos active once every group has been extracted, while
+        # bounding total retained extracted history in long-running sessions.
         if self.groups and all(g.state == "extracted" for g in self.groups):
+            max_retained = max(self.n_groups * 2, 6)
+            if len(self.groups) > max_retained:
+                self.groups = self.groups[-max_retained:]
+                self._wgs84_cache.clear()
             self._spawn_groups(self.n_groups)
 
         return {
@@ -569,10 +579,9 @@ class CSARMissionController:
                 alt_target = 900.0
                 throttle_cmd = -0.15
                 mission_w = 0.75
-                dist = math.hypot(tx - px, ty - py)
                 psi_target = math.atan2(ty - py, tx - px)
                 err_psi = _wrap_pi(psi_target - psi_i)
-                bank_cmd = float(np.clip(err_psi / 0.85, -0.85, 0.85))
+                bank_cmd = _clamp(err_psi / 0.85, -0.85, 0.85)
 
             elif pstate.phase == "CIRCLE_BACK":
                 g = self._get_group(pstate.target_group_id)
@@ -585,9 +594,9 @@ class CSARMissionController:
                     # Smooth teardrop turn so the aircraft levels wings coming back over the marker
                     bank_cmd = 0.78 if err_psi >= 0.0 else -0.78
                 elif dist < 1_500.0 and abs(err_psi) <= 0.45:
-                    bank_cmd = float(np.clip(err_psi / 1.5, -0.28, 0.28))
+                    bank_cmd = _clamp(err_psi / 1.5, -0.28, 0.28)
                 else:
-                    bank_cmd = float(np.clip(err_psi / 0.80, -0.90, 0.90))
+                    bank_cmd = _clamp(err_psi / 0.80, -0.90, 0.90)
                 alt_target = 700.0
                 throttle_cmd = -0.65
                 mission_w = 0.92
@@ -601,9 +610,9 @@ class CSARMissionController:
                 err_psi = _wrap_pi(psi_target - psi_i)
                 if dist < 900.0 and abs(err_psi) <= 0.50:
                     # Level wings for sharp, non-blurry EO pose verification
-                    bank_cmd = float(np.clip(err_psi / 1.8, -0.22, 0.22))
+                    bank_cmd = _clamp(err_psi / 1.8, -0.22, 0.22)
                 else:
-                    bank_cmd = float(np.clip(err_psi / 0.80, -0.85, 0.85))
+                    bank_cmd = _clamp(err_psi / 0.80, -0.85, 0.85)
                 alt_target = 680.0
                 throttle_cmd = -0.75
                 mission_w = 0.95
@@ -623,7 +632,7 @@ class CSARMissionController:
                 else:
                     psi_target = math.atan2(ty - py, tx - px)
                 err_psi = _wrap_pi(psi_target - psi_i)
-                bank_cmd = float(np.clip(err_psi / 0.70, -0.92, 0.92))
+                bank_cmd = _clamp(err_psi / 0.70, -0.92, 0.92)
                 alt_target = min(550.0, 0.65 * self.pickup_alt_agl_m)
                 throttle_cmd = -0.85
                 mission_w = 0.95
@@ -633,14 +642,14 @@ class CSARMissionController:
                 tx, ty = float(ex_pt[0]), float(ex_pt[1])
                 psi_target = math.atan2(ty - py, tx - px)
                 err_psi = _wrap_pi(psi_target - psi_i)
-                bank_cmd = float(np.clip(err_psi / 0.80, -0.85, 0.85))
+                bank_cmd = _clamp(err_psi / 0.80, -0.85, 0.85)
                 alt_target = 1_500.0
                 throttle_cmd = 0.95
                 mission_w = 0.90
 
             # Altitude hold with safe terrain floor guard
             alt_err = alt_target - alt_i
-            gamma_cmd = float(np.clip(alt_err / 350.0 - 0.55 * gamma_i, -0.85, 0.85))
+            gamma_cmd = _clamp(alt_err / 350.0 - 0.55 * gamma_i, -0.85, 0.85)
             if alt_i < 220.0:
                 gamma_cmd = max(gamma_cmd, 0.45)
 
@@ -650,31 +659,52 @@ class CSARMissionController:
             if px < x0 + margin or px > x1 - margin or py < y0 + margin or py > y1 - margin:
                 cx, cy = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
                 center_err = _wrap_pi(math.atan2(cy - py, cx - px) - psi_i)
-                bank_cmd = float(np.clip(center_err / 0.75, -0.95, 0.95))
+                bank_cmd = _clamp(center_err / 0.75, -0.95, 0.95)
 
             if lock_val > 0.15:
                 mission_w *= max(0.0, (0.35 - lock_val) / 0.20)
 
-            guidance = np.array([bank_cmd, gamma_cmd, throttle_cmd], dtype=np.float32)
-            out[i] = np.clip((1.0 - mission_w) * base[i] + mission_w * guidance, -1.0, 1.0)
+            inv_w = 1.0 - mission_w
+            out[i, 0] = _clamp(inv_w * float(base[i, 0]) + mission_w * bank_cmd, -1.0, 1.0)
+            out[i, 1] = _clamp(inv_w * float(base[i, 1]) + mission_w * gamma_cmd, -1.0, 1.0)
+            out[i, 2] = _clamp(inv_w * float(base[i, 2]) + mission_w * throttle_cmd, -1.0, 1.0)
 
         return out[:, :3]
 
     def to_frame_payload(self, georef: Any) -> dict[str, Any]:
         """Serialize CSAR ground groups and aircraft vision telemetry for CesiumJS."""
-        if self.groups:
-            xs = np.array([g.pos_enu[0] for g in self.groups], dtype=np.float64)
-            ys = np.array([g.pos_enu[1] for g in self.groups], dtype=np.float64)
-            lons, lats = georef.to_wgs84(xs, ys)
-        else:
-            lons, lats = np.array([]), np.array([])
+        georef_id = id(georef)
+        cache = self._wgs84_cache
+        missing_idx = []
+        missing_x = []
+        missing_y = []
+        coords: list[tuple[float, float] | None] = [None] * len(self.groups)
+        for idx, g in enumerate(self.groups):
+            key = (georef_id, g.group_id, g.pos_enu)
+            cached = cache.get(key)
+            if cached is not None:
+                coords[idx] = cached
+            else:
+                missing_idx.append((idx, key))
+                missing_x.append(g.pos_enu[0])
+                missing_y.append(g.pos_enu[1])
+        if missing_idx:
+            lons, lats = georef.to_wgs84(
+                np.asarray(missing_x, dtype=np.float64),
+                np.asarray(missing_y, dtype=np.float64),
+            )
+            for k, (idx, key) in enumerate(missing_idx):
+                val = (round(float(lons[k]), 6), round(float(lats[k]), 6))
+                cache[key] = val
+                coords[idx] = val
 
         groups_out = []
         for idx, g in enumerate(self.groups):
+            lon_g, lat_g = coords[idx]  # type: ignore[misc]
             groups_out.append({
                 "group_id": int(g.group_id),
-                "lon": round(float(lons[idx]), 6),
-                "lat": round(float(lats[idx]), 6),
+                "lon": lon_g,
+                "lat": lat_g,
                 "alt": round(float(g.pos_enu[2]), 1),
                 "count": int(g.count),
                 "signal": str(g.signal),

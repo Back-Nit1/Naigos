@@ -72,7 +72,7 @@ class PhysicsUrban:
         ground = np.where(covered, np.rint(g.ground_amsl_m * 10.0), NODATA_DM).astype("<i2")
         top = np.where(covered, np.rint(g.top_amsl_m * 10.0), NODATA_DM).astype("<i2")
         flags = (g.coverage * FLAG_COVERED + g.building * FLAG_BUILDING).astype("|u1")
-        b64 = lambda a: base64.b64encode(np.ascontiguousarray(a).tobytes()).decode("ascii")  # noqa: E731
+        b64 = lambda a: base64.b64encode(np.ascontiguousarray(a)).decode("ascii")  # noqa: E731
         return {
             "schema": PAGE_SCHEMA, "artifact_schema": uo.SCHEMA_ID, "artifact_version": uo.SCHEMA_VERSION,
             "evidence": g.evidence(), "nx": m.nx, "ny": m.ny, "cell_m": m.cell_m,

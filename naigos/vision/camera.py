@@ -17,10 +17,35 @@ from typing import Any, Sequence
 import numpy as np
 
 
-def _cv2():
-    import cv2
+_CV2_MOD: Any = None
+_HAZE_BGR = np.array([128.0, 134.0, 130.0], dtype=np.float32)
+_HEX_ANGLES = tuple(2.0 * math.pi * j / 6 for j in range(6))
+_HEX_COS = tuple(math.cos(a) for a in _HEX_ANGLES)
+_HEX_SIN = tuple(math.sin(a) for a in _HEX_ANGLES)
+_BLUR_KERNELS: dict[int, np.ndarray] = {}
 
-    return cv2
+
+def _cv2():
+    global _CV2_MOD
+    if _CV2_MOD is None:
+        import cv2
+
+        _CV2_MOD = cv2
+    return _CV2_MOD
+
+
+def _blur_kernel(k: int) -> np.ndarray:
+    ker = _BLUR_KERNELS.get(k)
+    if ker is None:
+        ker = np.zeros((k, k), dtype=np.float32)
+        mid = k // 2
+        ker[mid, :] = 1.0
+        if k >= 5:
+            ker[mid - 1, :] = 0.55
+            ker[mid + 1, :] = 0.55
+        ker /= float(ker.sum())
+        _BLUR_KERNELS[k] = ker
+    return ker
 
 
 @dataclass(frozen=True)
@@ -42,6 +67,54 @@ class DownwardCamera:
 
     def __init__(self, config: CameraConfig | None = None):
         self.config = config or CameraConfig()
+        self._grid_cfg: CameraConfig | None = None
+        self._xn: np.ndarray | None = None
+        self._yn: np.ndarray | None = None
+        self._f_px: float = 0.0
+        self._tan_half_fov: float = 0.0
+        self._buf_a: np.ndarray | None = None
+        self._buf_b: np.ndarray | None = None
+        self._buf_wx: np.ndarray | None = None
+        self._buf_wy: np.ndarray | None = None
+        self._buf_acc: np.ndarray | None = None
+        self._buf_tmp: np.ndarray | None = None
+        self._buf_cx: np.ndarray | None = None
+        self._buf_cy: np.ndarray | None = None
+        self._buf_bch: np.ndarray | None = None
+        self._buf_gch: np.ndarray | None = None
+        self._buf_rch: np.ndarray | None = None
+        self._buf_img: np.ndarray | None = None
+        self._buf_noise: np.ndarray | None = None
+        self._ensure_grid()
+
+    def _ensure_grid(self) -> None:
+        cfg = self.config
+        if self._grid_cfg == cfg:
+            return
+        self._grid_cfg = cfg
+        f = cfg.focal_length_px()
+        self._f_px = f
+        self._tan_half_fov = math.tan(math.radians(cfg.fov_deg * 0.5))
+        inv_f = np.float32(1.0 / f)
+        u = (np.arange(cfg.width, dtype=np.float32) - np.float32(cfg.width * 0.5)) * inv_f
+        v = (np.arange(cfg.height, dtype=np.float32) - np.float32(cfg.height * 0.5)) * inv_f
+        self._xn, self._yn = np.meshgrid(u, v)
+        shape = (cfg.height, cfg.width)
+        self._buf_a = np.empty(shape, dtype=np.float32)
+        self._buf_b = np.empty(shape, dtype=np.float32)
+        self._buf_wx = np.empty(shape, dtype=np.float32)
+        self._buf_wy = np.empty(shape, dtype=np.float32)
+        self._buf_acc = np.empty(shape, dtype=np.float32)
+        self._buf_tmp = np.empty(shape, dtype=np.float32)
+        # int64, not int32: under NumPy 2 a Python int that does not fit the array
+        # dtype raises OverflowError (seed * 83492791 exceeds int32 for any seed >= 26).
+        self._buf_cx = np.empty(shape, dtype=np.int64)
+        self._buf_cy = np.empty(shape, dtype=np.int64)
+        self._buf_bch = np.empty(shape, dtype=np.float32)
+        self._buf_gch = np.empty(shape, dtype=np.float32)
+        self._buf_rch = np.empty(shape, dtype=np.float32)
+        self._buf_img = np.empty((cfg.height, cfg.width, 3), dtype=np.float32)
+        self._buf_noise = np.empty((cfg.height, cfg.width, 3), dtype=np.float32)
 
     def project_point(
         self,
@@ -92,34 +165,55 @@ class DownwardCamera:
         seed: int = 0,
     ) -> np.ndarray:
         """Vectorized ENU-locked procedural earth/olive/sand ground backdrop."""
+        self._ensure_grid()
         cfg = self.config
         h = max(float(alt_agl), 5.0)
-        f = cfg.focal_length_px()
+        xn = self._xn
+        yn = self._yn
+        buf_a = self._buf_a
+        buf_b = self._buf_b
+        wx = self._buf_wx
+        wy = self._buf_wy
+        acc = self._buf_acc
+        tmp = self._buf_tmp
+        cx = self._buf_cx
+        cy = self._buf_cy
+        img = self._buf_img
 
-        u = np.arange(cfg.width, dtype=np.float32) - (cfg.width * 0.5)
-        v = np.arange(cfg.height, dtype=np.float32) - (cfg.height * 0.5)
-        uu, vv = np.meshgrid(u, v)
+        c_phi = np.float32(math.cos(phi))
+        s_phi = np.float32(math.sin(phi))
+        # ray_d = max(-xn * s_phi + c_phi, 0.2), t = h / ray_d  (stored in buf_a)
+        np.multiply(xn, -s_phi, out=buf_a)
+        buf_a += c_phi
+        np.maximum(buf_a, np.float32(0.2), out=buf_a)
+        np.divide(np.float32(h), buf_a, out=buf_a)
 
-        xn = uu / f
-        yn = vv / f
-        c_phi, s_phi = math.cos(phi), math.sin(phi)
-        ray_r = xn * c_phi + s_phi
-        ray_f = -yn
-        ray_d = np.maximum(-xn * s_phi + c_phi, 0.2)
+        # fwd = -t * yn (stored in buf_b), left = -t * (xn * c_phi + s_phi) (stored in acc)
+        np.multiply(buf_a, yn, out=buf_b)
+        np.negative(buf_b, out=buf_b)
+        np.multiply(xn, c_phi, out=acc)
+        acc += s_phi
+        acc *= buf_a
+        np.negative(acc, out=acc)
 
-        t = h / ray_d
-        fwd = t * ray_f
-        left = -t * ray_r
-
-        c_psi, s_psi = math.cos(psi), math.sin(psi)
-        wx = np.float32(pos_enu[0]) + fwd * np.float32(c_psi) - left * np.float32(s_psi)
-        wy = np.float32(pos_enu[1]) + fwd * np.float32(s_psi) + left * np.float32(c_psi)
+        c_psi = np.float32(math.cos(psi))
+        s_psi = np.float32(math.sin(psi))
+        # wx = pos_enu[0] + fwd * c_psi - left * s_psi
+        np.multiply(buf_b, c_psi, out=wx)
+        np.multiply(acc, s_psi, out=tmp)
+        wx -= tmp
+        wx += np.float32(pos_enu[0])
+        # wy = pos_enu[1] + fwd * s_psi + left * c_psi
+        np.multiply(buf_b, s_psi, out=wy)
+        np.multiply(acc, c_psi, out=tmp)
+        wy += tmp
+        wy += np.float32(pos_enu[1])
 
         # Multi-scale continuous terrain patterns locked to world ENU coordinates.
         # Scale the fine ridge frequency by ground pixel pitch so edge gradients
         # remain sharp enough for blur gating while staying low-saturation and
         # smooth enough not to trigger false Canny LZ clutter.
-        m_per_px = max(1.0, 2.0 * h * math.tan(math.radians(cfg.fov_deg * 0.5)) / cfg.width)
+        m_per_px = max(1.0, 2.0 * h * self._tan_half_fov / cfg.width)
         fine_wavelength = max(14.0, 6.0 * m_per_px)
         med_wavelength = max(95.0, 18.0 * m_per_px)
         macro_wavelength = max(420.0, 45.0 * m_per_px)
@@ -127,46 +221,107 @@ class DownwardCamera:
         k_med = np.float32(2.0 * math.pi / med_wavelength)
         k_macro = np.float32(2.0 * math.pi / macro_wavelength)
 
-        macro = (
-            0.55 * np.sin(wx * (k_macro * np.float32(0.45)) + np.float32(0.4))
-            * np.cos(wy * (k_macro * np.float32(0.50)) - np.float32(0.3))
-            + 0.45 * np.sin((wx * 0.7 - wy * 0.7) * k_macro)
-        )
-        medium = (
-            0.5 * np.sin(wx * (k_med * np.float32(0.73)) + wy * (k_med * np.float32(0.56)))
-            + 0.5 * np.cos((wx * 0.8 + wy * 0.6) * k_med)
-        )
-        detail = (
-            0.55 * np.sin(wx * k_fine + np.float32(0.7)) * np.cos(wy * k_fine)
-            + 0.45 * np.sin((wx - wy) * (k_fine * np.float32(0.83)))
-        )
+        # Initialize base BGR palette in contiguous per-channel scratch buffers
+        bch = self._buf_bch
+        gch = self._buf_gch
+        rch = self._buf_rch
+        bch.fill(np.float32(58.0))
+        gch.fill(np.float32(86.0))
+        rch.fill(np.float32(78.0))
+
+        # macro -> buf_a
+        np.multiply(wx, k_macro * np.float32(0.45), out=buf_a)
+        buf_a += np.float32(0.4)
+        np.sin(buf_a, out=buf_a)
+        np.multiply(wy, k_macro * np.float32(0.50), out=buf_b)
+        buf_b -= np.float32(0.3)
+        np.cos(buf_b, out=buf_b)
+        buf_a *= buf_b
+        buf_a *= np.float32(0.55)
+        np.subtract(wx, wy, out=tmp)
+        tmp *= k_macro * np.float32(0.7)
+        np.sin(tmp, out=tmp)
+        tmp *= np.float32(0.45)
+        buf_a += tmp
+        np.multiply(buf_a, np.float32(13.0), out=tmp); bch += tmp
+        np.multiply(buf_a, np.float32(15.0), out=tmp); gch += tmp
+        np.multiply(buf_a, np.float32(18.0), out=tmp); rch += tmp
+
+        # medium -> buf_a
+        np.multiply(wx, k_med * np.float32(0.73), out=buf_a)
+        np.multiply(wy, k_med * np.float32(0.56), out=tmp)
+        buf_a += tmp
+        np.sin(buf_a, out=buf_a)
+        np.multiply(wx, k_med * np.float32(0.8), out=buf_b)
+        np.multiply(wy, k_med * np.float32(0.6), out=tmp)
+        buf_b += tmp
+        np.cos(buf_b, out=buf_b)
+        buf_a += buf_b
+        buf_a *= np.float32(0.5)
+        np.multiply(buf_a, np.float32(7.0), out=tmp); bch += tmp
+        np.multiply(buf_a, np.float32(8.0), out=tmp); gch += tmp
+        np.multiply(buf_a, np.float32(9.0), out=tmp); rch += tmp
+
+        # detail -> buf_a
+        np.multiply(wx, k_fine, out=buf_a)
+        buf_a += np.float32(0.7)
+        np.sin(buf_a, out=buf_a)
+        np.multiply(wy, k_fine, out=buf_b)
+        np.cos(buf_b, out=buf_b)
+        buf_a *= buf_b
+        buf_a *= np.float32(0.55)
+        np.subtract(wx, wy, out=tmp)
+        tmp *= k_fine * np.float32(0.83)
+        np.sin(tmp, out=tmp)
+        tmp *= np.float32(0.45)
+        buf_a += tmp
+        np.multiply(buf_a, np.float32(7.0), out=tmp)
+        bch += tmp
+        rch += tmp
+        np.multiply(buf_a, np.float32(8.0), out=tmp)
+        gch += tmp
 
         # World-cell hash texture (smoothly modulated so ground scrolls realistically)
-        cell_scale = np.float32(max(2.0, 3.0 * m_per_px))
+        inv_cell_scale = np.float32(1.0 / max(2.0, 3.0 * m_per_px))
         # int64, not int32: under NumPy 2 a Python int that does not fit the array
         # dtype raises OverflowError (seed * 83492791 exceeds int32 for any seed >= 26),
         # which killed the live sim thread on the first CSAR step for plane 1.
-        cx = np.floor(wx / cell_scale).astype(np.int64)
-        cy = np.floor(wy / cell_scale).astype(np.int64)
-        hashed = ((cx * 73856093) ^ (cy * 19349663) ^ np.int64(seed * 83492791)) & 0xFF
-        cell_tex = (hashed.astype(np.float32) / 255.0 - 0.5) * 10.0
+        np.multiply(wx, inv_cell_scale, out=buf_a)
+        np.floor(buf_a, out=buf_a)
+        np.copyto(cx, buf_a, casting="unsafe")
+        np.multiply(wy, inv_cell_scale, out=buf_b)
+        np.floor(buf_b, out=buf_b)
+        np.copyto(cy, buf_b, casting="unsafe")
+        cx *= np.int64(73856093)
+        cy *= np.int64(19349663)
+        cx ^= cy
+        cx ^= np.int64(seed * 83492791)
+        cx &= np.int64(0xFF)
+        np.copyto(buf_a, cx, casting="unsafe")
+        buf_a *= np.float32(10.0 / 255.0)
+        buf_a -= np.float32(5.0)
+        np.multiply(buf_a, np.float32(0.7), out=tmp); bch += tmp
+        np.multiply(buf_a, np.float32(0.8), out=tmp)
+        gch += tmp
+        rch += tmp
+
+        # Pack contiguous channels into img buffer once
+        img[:, :, 0] = bch
+        img[:, :, 1] = gch
+        img[:, :, 2] = rch
 
         # Atmospheric haze blend with altitude (keeps low saturation, earth/olive/sand)
         haze = np.float32(min(0.18, max(0.0, (h - 300.0) / 18000.0)))
-
-        # Base muted earth/olive/sand palette in BGR (low saturation, realistic nadir EO)
-        base_b = 58.0 + 13.0 * macro + 7.0 * medium + 7.0 * detail + cell_tex * 0.7
-        base_g = 86.0 + 15.0 * macro + 8.0 * medium + 8.0 * detail + cell_tex * 0.8
-        base_r = 78.0 + 18.0 * macro + 9.0 * medium + 7.0 * detail + cell_tex * 0.8
-
-        haze_bgr = np.array([128.0, 134.0, 130.0], dtype=np.float32)
-        img = np.stack([base_b, base_g, base_r], axis=-1)
-        img = img * (1.0 - haze) + haze_bgr * haze
+        if haze > 0.0:
+            img *= np.float32(1.0) - haze
+            img += _HAZE_BGR * haze
 
         rng = np.random.default_rng(seed + int(abs(pos_enu[0]) * 0.1 + abs(pos_enu[1]) * 0.1) % 10007)
-        sensor_noise = rng.normal(0.0, 1.5, size=img.shape).astype(np.float32)
-        img = np.clip(img + sensor_noise, 12.0, 235.0).astype(np.uint8)
-        return img
+        rng.standard_normal(size=img.shape, dtype=np.float32, out=self._buf_noise)
+        self._buf_noise *= np.float32(1.5)
+        img += self._buf_noise
+        np.clip(img, np.float32(12.0), np.float32(235.0), out=img)
+        return img.astype(np.uint8)
 
     @staticmethod
     def _draw_soldier(
@@ -247,9 +402,15 @@ class DownwardCamera:
         rng = np.random.default_rng(seed)
         h_img, w_img = img.shape[:2]
         n_rocks = 42
+        ang_jitter = rng.uniform(-0.20, 0.20, size=n_rocks)
+        rads = rng.uniform(marker_r + 6, max(marker_r + 22, outer_r), size=n_rocks)
+        rock_rs = rng.integers(3, 7, size=n_rocks)
+        scales = rng.uniform(0.65, 1.35, size=(n_rocks, 6))
+        poly = np.empty((6, 1, 2), dtype=np.int32)
+        step_ang = (2.0 * math.pi) / n_rocks
         for i in range(n_rocks):
-            ang = (2.0 * math.pi * i) / n_rocks + float(rng.uniform(-0.20, 0.20))
-            rad = float(rng.uniform(marker_r + 6, max(marker_r + 22, outer_r)))
+            ang = step_ang * i + float(ang_jitter[i])
+            rad = float(rads[i])
             rx = int(round(ux + rad * math.cos(ang)))
             ry = int(round(uy + rad * math.sin(ang)))
             if not (3 <= rx < w_img - 3 and 3 <= ry < h_img - 3):
@@ -257,14 +418,12 @@ class DownwardCamera:
             # Keep clear of soldier bounding boxes so pose verification stays clean
             if any(x0 - 9 <= rx <= x1 + 9 and y0 - 9 <= ry <= y1 + 9 for x0, y0, x1, y1 in soldier_boxes):
                 continue
-            rock_r = int(rng.integers(3, 7))
-            pts = []
-            n_v = 6
-            for j in range(n_v):
-                a = 2.0 * math.pi * j / n_v
-                rr = rock_r * float(rng.uniform(0.65, 1.35))
-                pts.append([int(round(rx + rr * math.cos(a))), int(round(ry + rr * math.sin(a)))])
-            poly = np.array(pts, dtype=np.int32).reshape((-1, 1, 2))
+            rock_r = int(rock_rs[i])
+            sc_row = scales[i]
+            for j in range(6):
+                rr = rock_r * float(sc_row[j])
+                poly[j, 0, 0] = int(round(rx + rr * _HEX_COS[j]))
+                poly[j, 0, 1] = int(round(ry + rr * _HEX_SIN[j]))
             rock_col = (28, 32, 34) if (i % 2 == 0) else (118, 124, 126)
             edge_col = (12, 14, 16) if (i % 2 == 0) else (138, 142, 144)
             cv2.fillPoly(img, [poly], rock_col)
@@ -387,14 +546,7 @@ class DownwardCamera:
         if abs_phi > 0.18:
             strength = min(1.0, (abs_phi - 0.18) / 0.35)
             k = 3 + 2 * int(round(strength * 4.0))
-            kernel = np.zeros((k, k), dtype=np.float32)
-            # Tilted smear across roll/wing axis
-            mid = k // 2
-            kernel[mid, :] = 1.0
-            if k >= 5:
-                kernel[mid - 1, :] = 0.55
-                kernel[mid + 1, :] = 0.55
-            kernel /= float(kernel.sum())
+            kernel = _blur_kernel(k)
             blurred = cv2.filter2D(img, -1, kernel)
             blurred = cv2.GaussianBlur(blurred, (k | 1, k | 1), sigmaX=1.0 + 1.8 * strength)
             alpha = 0.65 + 0.35 * strength

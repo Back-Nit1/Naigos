@@ -25,16 +25,32 @@ import numpy as np
 from .camera import CameraConfig
 
 
-def _cv2():
-    import cv2
+_CV2_MOD = None
+_MP_MOD = None
+_ORANGE_LO = np.array([3, 125, 130], dtype=np.uint8)
+_ORANGE_HI = np.array([23, 255, 255], dtype=np.uint8)
+_K3 = np.ones((3, 3), dtype=np.uint8)
+_K5 = np.ones((5, 5), dtype=np.uint8)
+_K7 = np.ones((7, 7), dtype=np.uint8)
+_K9 = np.ones((9, 9), dtype=np.uint8)
 
-    return cv2
+
+def _cv2():
+    global _CV2_MOD
+    if _CV2_MOD is None:
+        import cv2
+
+        _CV2_MOD = cv2
+    return _CV2_MOD
 
 
 def _mp():
-    import mediapipe as mp
+    global _MP_MOD
+    if _MP_MOD is None:
+        import mediapipe as mp
 
-    return mp
+        _MP_MOD = mp
+    return _MP_MOD
 
 
 @dataclass
@@ -263,9 +279,9 @@ class VisionPipeline:
 
         patch_gray = gray[py0:py1, px0:px1]
         patch_hsv = hsv[py0:py1, px0:px1]
-        patch_orange = cv2.dilate(orange_mask[py0:py1, px0:px1], np.ones((5, 5), np.uint8))
+        patch_orange = cv2.dilate(orange_mask[py0:py1, px0:px1], _K5)
         strobe_patch = ((patch_hsv[:, :, 2] >= 242) & (patch_hsv[:, :, 1] <= 115)).astype(np.uint8) * 255
-        strobe_patch = cv2.dilate(strobe_patch, np.ones((3, 3), np.uint8))
+        strobe_patch = cv2.dilate(strobe_patch, _K3)
 
         bg_pixels = patch_gray[(patch_orange == 0) & (strobe_patch == 0)]
         bg_med = float(np.median(bg_pixels)) if bg_pixels.size > 0 else float(np.median(patch_gray))
@@ -281,7 +297,7 @@ class VisionPipeline:
         all_person_contours = []
 
         for cand in (cand_bright,):
-            cleaned = cv2.morphologyEx(cand, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+            cleaned = cv2.morphologyEx(cand, cv2.MORPH_CLOSE, _K3)
             contours, _ = cv2.findContours(cleaned, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             for cnt in contours:
                 area = cv2.contourArea(cnt)
@@ -310,7 +326,7 @@ class VisionPipeline:
             cand_dark = ((int(round(bg_med)) - patch_gray.astype(np.int16)) > 78).astype(np.uint8) * 255
             cand_dark[patch_orange > 0] = 0
             cand_dark[strobe_patch > 0] = 0
-            cleaned = cv2.morphologyEx(cand_dark, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+            cleaned = cv2.morphologyEx(cand_dark, cv2.MORPH_CLOSE, _K3)
             contours, _ = cv2.findContours(cleaned, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             for cnt in contours:
                 area = cv2.contourArea(cnt)
@@ -353,6 +369,8 @@ class VisionPipeline:
         rgb_crop = np.ascontiguousarray(cv2.cvtColor(frame_bgr[cy0:cy1, cx0:cx1], cv2.COLOR_BGR2RGB))
 
         # Always construct a real MediaPipe Image on the survivor ROI
+        if mp is None:
+            mp = _mp()
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_crop)
         landmarker = self._get_landmarker(mp)
         if landmarker is not None:
@@ -386,21 +404,16 @@ class VisionPipeline:
         frame_bgr = np.ascontiguousarray(frame)
 
         cv2 = _cv2()
-        mp = _mp()
 
         h_img, w_img = frame_bgr.shape[:2]
         gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
-        sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+        sharpness = float(cv2.Laplacian(gray, cv2.CV_32F).var())
         is_blurry = bool(sharpness < self.blur_threshold)
 
         hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
         # Fluorescent orange VS-17 marker: BGR (0, 95, 255) -> OpenCV HSV ~(11, 255, 255)
-        orange_mask = cv2.inRange(
-            hsv,
-            np.array([3, 125, 130], dtype=np.uint8),
-            np.array([23, 255, 255], dtype=np.uint8),
-        )
-        orange_mask = cv2.morphologyEx(orange_mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+        orange_mask = cv2.inRange(hsv, _ORANGE_LO, _ORANGE_HI)
+        orange_mask = cv2.morphologyEx(orange_mask, cv2.MORPH_CLOSE, _K3)
 
         contours, _ = cv2.findContours(orange_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         best_cnt = None
@@ -487,7 +500,7 @@ class VisionPipeline:
         # Survivor pose verification (only when EO frame is sharp)
         if not is_blurry:
             pose_signal, pose_backend, person_mask = self._detect_person_and_pose(
-                cv2, mp, frame_bgr, gray, hsv, orange_mask, bbox, cx, cy
+                cv2, None, frame_bgr, gray, hsv, orange_mask, bbox, cx, cy
             )
         else:
             pose_signal, pose_backend = "NONE", "none"
@@ -514,11 +527,11 @@ class VisionPipeline:
         ly1 = min(h_img, int(round(cy)) + lz_r)
         edges = cv2.Canny(gray[ly0:ly1, lx0:lx1], 55, 135)
 
-        excl_orange = cv2.dilate(orange_mask[ly0:ly1, lx0:lx1], np.ones((7, 7), np.uint8)) > 0
-        excl_person = cv2.dilate(person_mask[ly0:ly1, lx0:lx1], np.ones((9, 9), np.uint8)) > 0
+        excl_orange = cv2.dilate(orange_mask[ly0:ly1, lx0:lx1], _K7) > 0
+        excl_person = cv2.dilate(person_mask[ly0:ly1, lx0:lx1], _K9) > 0
         # Exclude strobe pixels inside marker area as well
         excl_strobe = (hsv[ly0:ly1, lx0:lx1, 2] >= 242) & (hsv[ly0:ly1, lx0:lx1, 1] <= 115)
-        excl_strobe = cv2.dilate(excl_strobe.astype(np.uint8) * 255, np.ones((5, 5), np.uint8)) > 0
+        excl_strobe = cv2.dilate(excl_strobe.astype(np.uint8) * 255, _K5) > 0
         lz_eval_mask = ~(excl_orange | excl_person | excl_strobe)
         if np.any(lz_eval_mask):
             edge_density = float((edges[lz_eval_mask] > 0).mean())
@@ -597,4 +610,4 @@ class VisionPipeline:
         ok, buf = cv2.imencode(".jpg", vis, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
         if not ok:
             return ""
-        return base64.b64encode(buf.tobytes()).decode("ascii")
+        return base64.b64encode(buf).decode("ascii")

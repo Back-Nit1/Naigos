@@ -120,6 +120,26 @@ MAX_CATCHUP_S = 0.5
 _ground_m = jax.jit(sample_height, static_argnums=1)
 
 
+def _sample_ground_np(hmap, tcfg, x, y) -> np.ndarray:
+    """Pure-NumPy bilinear DEM lookup matching ``naigos.env.terrain.sample_height``.
+
+    Avoids copying ``hmap`` back to JAX and dispatching XLA for small per-step
+    queries (aircraft/threat positions).
+    """
+    hm = np.asarray(hmap, dtype=np.float32)
+    fx = np.clip(np.asarray(x, dtype=np.float32) / np.float32(tcfg.cell), np.float32(0.0), np.float32(tcfg.nx - 1))
+    fy = np.clip(np.asarray(y, dtype=np.float32) / np.float32(tcfg.cell), np.float32(0.0), np.float32(tcfg.ny - 1))
+    x0 = np.floor(fx).astype(np.int32)
+    y0 = np.floor(fy).astype(np.int32)
+    x1 = np.minimum(x0 + 1, tcfg.nx - 1)
+    y1 = np.minimum(y0 + 1, tcfg.ny - 1)
+    tx = fx - x0
+    ty = fy - y0
+    top = hm[y0, x0] * (np.float32(1.0) - tx) + hm[y0, x1] * tx
+    bot = hm[y1, x0] * (np.float32(1.0) - tx) + hm[y1, x1] * tx
+    return top * (np.float32(1.0) - ty) + bot * ty
+
+
 def build_terrain_grid(hmap, tcfg, georef: GeoRef, geo_bounds: dict, n: int = 512):
     """Resample the env's OWN heightmap onto a regular lat/lon grid.
 
@@ -206,8 +226,7 @@ def threat_state_series(georef: GeoRef, hmap, tcfg, tpos, tpsi, active, track, b
     S, T = tpos.shape[:2]
     idx = (np.arange(T) if active is None
            else np.flatnonzero(np.asarray(active, dtype=bool)))
-    ground = np.asarray(_ground_m(jnp.asarray(hmap), tcfg,
-                                  jnp.asarray(tpos[..., 0]), jnp.asarray(tpos[..., 1])))
+    ground = _sample_ground_np(hmap, tcfg, tpos[..., 0], tpos[..., 1])
     lon, lat = (np.asarray(v).reshape(S, T) for v in georef.to_wgs84(tpos[..., 0], tpos[..., 1]))
     heading = np.asarray(att_mod.true_heading_deg(
         georef.to_wgs84, tpos[..., 0], tpos[..., 1], tpsi)).reshape(S, T)
@@ -281,7 +300,7 @@ def grid_height(terrain_bytes: bytes, meta: dict, lon: float, lat: float) -> flo
     The city camera aims at the ground under the densest urban chunk; this is
     the height of the surface the globe actually draws there.
     """
-    h = np.frombuffer(terrain_bytes, dtype="<i2").reshape(meta["ny"], meta["nx"]).astype(np.float64)
+    h = np.frombuffer(terrain_bytes, dtype="<i2").reshape(meta["ny"], meta["nx"])
     u = (lon - meta["west"]) / (meta["east"] - meta["west"])
     v = (lat - meta["south"]) / (meta["north"] - meta["south"])
     fx = min(max(u, 0.0), 1.0) * (meta["nx"] - 1)
@@ -289,8 +308,8 @@ def grid_height(terrain_bytes: bytes, meta: dict, lon: float, lat: float) -> flo
     x0, y0 = int(fx), int(fy)
     x1, y1 = min(x0 + 1, meta["nx"] - 1), min(y0 + 1, meta["ny"] - 1)
     tx, ty = fx - x0, fy - y0
-    return float((h[y0, x0] * (1 - tx) + h[y0, x1] * tx) * (1 - ty)
-                 + (h[y1, x0] * (1 - tx) + h[y1, x1] * tx) * ty)
+    return ((float(h[y0, x0]) * (1.0 - tx) + float(h[y0, x1]) * tx) * (1.0 - ty)
+            + (float(h[y1, x0]) * (1.0 - tx) + float(h[y1, x1]) * tx) * ty)
 
 
 def view_fields(bounds: dict, terrain_meta: dict, terrain_bytes: bytes | None,
@@ -575,6 +594,13 @@ class Simulation:
                                                lock_threshold=cfg.detection.lock_threshold)
         self._event_log: deque = deque(maxlen=LIVE_EVENT_BUFFER)
         self._ambience_log: deque = deque(maxlen=LIVE_EVENT_BUFFER)
+        self._cond = threading.Condition(self._lock)
+        self._sse_frame_id: int = 0
+        self._sse_bytes: bytes = b""
+        # Single-step cache linking _derive_events -> CSAR -> _publish when self.state is unchanged
+        self._step_cache_state = None
+        self._step_cache_st = None
+        self._step_cache_trk = None
         self._publish(np.ones(cfg.n_blue, dtype=bool), np.zeros(cfg.n_blue))
 
     def _raw_step(self, state, obs, key):
@@ -636,8 +662,10 @@ class Simulation:
             self.error = f"{type(exc).__name__}: {exc}"
             print(f"\n*** simulation worker stopped at sim t={self.sim_t:.0f} s: {self.error}\n"
                   f"{traceback.format_exc()}", file=sys.stderr, flush=True)
-            with self._lock:
+            with self._cond:
                 self.snapshot = {**self.snapshot, "sim_error": self.error}
+                self._sse_frame_id = 0
+                self._cond.notify_all()
             if not isinstance(exc, Exception):
                 raise
 
@@ -656,12 +684,13 @@ class Simulation:
                     base_act, self.policy_memory = self._policy_act(
                         self.obs, k, self.policy_memory
                     )
-                st_cur = jax.device_get(self.state)
-                pos_cur = np.asarray(st_cur.air.pos)
-                g_cur = np.asarray(
-                    _ground_m(self.state.hmap, cfg.terrain,
-                              self.state.air.pos[:, 0], self.state.air.pos[:, 1])
+                st_cur = (
+                    self._step_cache_st
+                    if self.state is self._step_cache_state and self._step_cache_st is not None
+                    else jax.device_get(self.state)
                 )
+                pos_cur = np.asarray(st_cur.air.pos)
+                g_cur = _sample_ground_np(st_cur.hmap, cfg.terrain, pos_cur[:, 0], pos_cur[:, 1])
                 agl_cur = pos_cur[:, 2] - g_cur
                 max_lock = np.max(np.asarray(st_cur.lock), axis=0)
                 steered = self.vision_mission.steer_actions(
@@ -737,12 +766,17 @@ class Simulation:
             # Measured, not scheduled: read after the step's work, before the
             # sleep toward the requested pace. Nothing reads it back.
             if self.vision_mission is not None:
-                st_v = jax.device_get(self.state)
-                pos_v = np.asarray(st_v.air.pos)
-                g_v = np.asarray(
-                    _ground_m(self.state.hmap, cfg.terrain,
-                              self.state.air.pos[:, 0], self.state.air.pos[:, 1])
+                st_v = (
+                    self._step_cache_st
+                    if self.state is self._step_cache_state and self._step_cache_st is not None
+                    else jax.device_get(self.state)
                 )
+                if self.state is not self._step_cache_state:
+                    self._step_cache_state = self.state
+                    self._step_cache_st = st_v
+                    self._step_cache_trk = None
+                pos_v = np.asarray(st_v.air.pos)
+                g_v = _sample_ground_np(st_v.hmap, cfg.terrain, pos_v[:, 0], pos_v[:, 1])
                 self.vision_mission.step(
                     pos_v,
                     np.asarray(st_v.air.psi),
@@ -782,9 +816,16 @@ class Simulation:
         """
         cfg = self.env.cfg
         self.tick += 1
-        b = jax.device_get(before)
+        b = (
+            self._step_cache_st
+            if before is self._step_cache_state and self._step_cache_st is not None
+            else jax.device_get(before)
+        )
         a = jax.device_get(after)
         trk = self._tracking(a)
+        self._step_cache_state = after
+        self._step_cache_st = a
+        self._step_cache_trk = trk
         p_kill = trk["p_kill"].astype(np.float64)
         evs = self.events.step(
             step=self.tick, t_s=self.sim_t,
@@ -848,17 +889,24 @@ class Simulation:
     # --------------------------------------------------------------- publish
     def _publish(self, feasible, exposure, retasked=None):
         cfg = self.env.cfg
-        st = jax.device_get(self.state)
+        if self.state is self._step_cache_state and self._step_cache_st is not None:
+            st = self._step_cache_st
+            trk = self._step_cache_trk if self._step_cache_trk is not None else self._tracking(st)
+        else:
+            st = jax.device_get(self.state)
+            trk = self._tracking(st)
+            self._step_cache_state = self.state
+            self._step_cache_st = st
+            self._step_cache_trk = trk
         pos = np.asarray(st.air.pos)
         lon, lat = self.georef.to_wgs84(pos[:, 0], pos[:, 1])
         lock = np.asarray(st.lock).max(axis=0)
         att = aircraft_attitude(self.georef, pos, np.asarray(st.air.psi),
                                 np.asarray(st.air.gamma), np.asarray(st.air.phi))
 
-        ground = np.asarray(_ground_m(jnp.asarray(st.hmap), cfg.terrain, pos[:, 0], pos[:, 1]))
+        ground = _sample_ground_np(st.hmap, cfg.terrain, pos[:, 0], pos[:, 1])
 
         tpos = np.asarray(st.threats.pos)
-        trk = self._tracking(st)
         tracker, emitter_enu, clearance, pd_arr = (
             trk["tracker"], trk["emitter_enu"], trk["clearance"], trk["pd"])
         trk_lon, trk_lat = self.georef.to_wgs84(tpos[tracker, 0], tpos[tracker, 1])
@@ -926,8 +974,10 @@ class Simulation:
         }
         if self._vision_payload is not None:
             frame["vision_mission"] = self._vision_payload
-        with self._lock:
+        with self._cond:
             self.snapshot = frame
+            self._sse_frame_id = 0
+            self._cond.notify_all()
 
     def _ambience_events(self, lon, lat, tpos, st) -> list:
         """Advance the presentation-only ambience stream. Reads copies; writes nothing back."""
@@ -944,6 +994,22 @@ class Simulation:
     def latest(self) -> dict:
         with self._lock:
             return self.snapshot
+
+    def latest_sse(self) -> tuple[dict, bytes]:
+        """Return ``(snapshot, serialized_sse_bytes)``, caching JSON across clients."""
+        with self._lock:
+            frame = self.snapshot
+            fid = id(frame)
+            if frame and self._sse_frame_id == fid:
+                return frame, self._sse_bytes
+        if not frame:
+            return frame, b""
+        payload = b"data: " + json.dumps(frame, separators=(",", ":")).encode() + b"\n\n"
+        with self._lock:
+            if id(self.snapshot) == fid:
+                self._sse_frame_id = fid
+                self._sse_bytes = payload
+        return frame, payload
 
     # ------------------------------------------------------------- LOS rays
     def _los_rays(self, emitter_enu, pos, ground) -> list[dict]:
@@ -972,23 +1038,45 @@ class Simulation:
             los_samples=dcfg.los_samples, earth_radius_eff=dcfg.earth_radius_eff,
         )
 
+        # Batch all n_blue rays into a single vectorized WGS84 transform;
+        # pinch is guaranteed to be inside each ray's draw_indices, so its
+        # coordinates are read directly from the transformed ray array.
+        pinches = [int(prof["pinch"][i]) for i in range(n)]
+        idxs = [los_mod.draw_indices(dcfg.los_samples, pinches[i]) for i in range(n)]
+        counts = [len(idx) for idx in idxs]
+        total = sum(counts)
+        all_x = np.empty(total, dtype=np.float64)
+        all_y = np.empty(total, dtype=np.float64)
+        off = 0
+        for i, idx in enumerate(idxs):
+            c = counts[i]
+            all_x[off:off + c] = prof["x"][i, idx]
+            all_y[off:off + c] = prof["y"][i, idx]
+            off += c
+        all_lon, all_lat = self.georef.to_wgs84(all_x, all_y)
+
         out = []
+        off = 0
         for i in range(n):
-            pinch = int(prof["pinch"][i])
-            idx = los_mod.draw_indices(dcfg.los_samples, pinch)
-            lon, lat = self.georef.to_wgs84(prof["x"][i, idx], prof["y"][i, idx])
+            idx = idxs[i]
+            c = counts[i]
+            lon = all_lon[off:off + c]
+            lat = all_lat[off:off + c]
+            off += c
             alt = prof["z"][i, idx]
-            plon, plat = self.georef.to_wgs84(
-                float(prof["x"][i, pinch]), float(prof["y"][i, pinch]))
+            pinch = pinches[i]
+            p_pos = int(np.searchsorted(idx, pinch))
+            plon = float(lon[p_pos])
+            plat = float(lat[p_pos])
             cl = float(prof["min_clearance"][i])
             out.append({
                 # the ray itself, refracted, in draw order
-                "pts": [[round(float(a), 6), round(float(b), 6), round(float(c), 1)]
-                        for a, b, c in zip(lon, lat, alt)],
+                "pts": [[round(float(a), 6), round(float(b), 6), round(float(alt_v), 1)]
+                        for a, b, alt_v in zip(lon, lat, alt)],
                 # where it is pinched: the sample the minimum came from. Its
                 # third element is the RAY's height there, so the marker sits on
                 # the line; `ground` is the surface it is being measured against.
-                "pinch": [round(float(plon), 6), round(float(plat), 6),
+                "pinch": [round(plon, 6), round(plat, 6),
                           round(float(prof["z"][i, pinch]), 1)],
                 "pinch_ground": round(float(prof["ground"][i, pinch]), 1),
                 "clearance": round(cl, 1),
@@ -1067,7 +1155,7 @@ def recording_positions(rp: dict):
 
 
 def replay_payload(path: Path, georef: GeoRef, cfg=None, aoi: str | None = None,
-                   presentation=None) -> dict:
+                   presentation=None, *, _parsed: dict | None = None) -> dict:
     """Convert a recorded demo.json into the same geodetic shape the live stream
     emits, so one page renders both.
 
@@ -1075,7 +1163,7 @@ def replay_payload(path: Path, georef: GeoRef, cfg=None, aoi: str | None = None,
     terrain grid does: keeping projections server-side is what lets the Cesium page
     stay at exactly one external script.
     """
-    d = json.loads(path.read_text())
+    d = _parsed if _parsed is not None else json.loads(path.read_text())
 
     # A recording is positions in a LOCAL ENU frame. Rendering it against the
     # wrong theatre's georef puts the whole sortie on the wrong continent, and
@@ -1262,7 +1350,7 @@ def static_payload(path: Path, aoi: str | None = None, urban_status=None,
             f"{path} carries no georef and cannot be placed on the globe.\n"
             f"Regenerate it: python -m naigos.demo.replay --checkpoint <ckpt>"
         )
-    rp = replay_payload(path, georef, None, aoi=aoi, presentation=presentation)
+    rp = replay_payload(path, georef, None, aoi=aoi, presentation=presentation, _parsed=d)
     if not rp.get("_terrain"):
         raise SystemExit(
             f"{path} carries no terrain grid, so the globe would draw a surface "
@@ -1505,13 +1593,21 @@ def make_handler(sim: Simulation, notes: dict, ion_token: str | None,
             last_t = None
             last_err = None
             last_write = time.monotonic()
+            cond = getattr(sim, "_cond", None)
+            has_sse = hasattr(sim, "latest_sse")
             try:
                 while True:
-                    frame = sim.latest()
+                    if has_sse:
+                        frame, payload = sim.latest_sse()
+                    else:
+                        frame = sim.latest()
+                        payload = None
                     err = frame.get("sim_error") if frame else None
                     if frame and (frame.get("t") != last_t or err != last_err):
                         last_t, last_err = frame.get("t"), err
-                        self.wfile.write(f"data: {json.dumps(frame)}\n\n".encode())
+                        if payload is None:
+                            payload = b"data: " + json.dumps(frame, separators=(",", ":")).encode() + b"\n\n"
+                        self.wfile.write(payload)
                         self.wfile.flush()
                         last_write = time.monotonic()
                     elif time.monotonic() - last_write > 5.0:
@@ -1520,7 +1616,15 @@ def make_handler(sim: Simulation, notes: dict, ion_token: str | None,
                         self.wfile.write(b": keepalive\n\n")
                         self.wfile.flush()
                         last_write = time.monotonic()
-                    time.sleep(0.01)
+                    if cond is not None:
+                        remaining = max(0.05, 5.0 - (time.monotonic() - last_write))
+                        with cond:
+                            cur = sim.snapshot
+                            cur_err = cur.get("sim_error") if cur else None
+                            if not cur or (cur.get("t") == last_t and cur_err == last_err):
+                                cond.wait(timeout=remaining)
+                    else:
+                        time.sleep(0.01)
             except (BrokenPipeError, ConnectionResetError):
                 pass  # the tab closed; not an error
 
