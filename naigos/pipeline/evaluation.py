@@ -256,8 +256,12 @@ def run_evaluation(env, plan: dict, candidate_params, champion_params=None, *,
         }
 
     reports, mismatches = [], []
-    for i in range(min(plan["verifier_episodes"], n)):
-        final, traj = env.rollout(keys[i], cand_pol, action_filter=afilter)
+    n_verify = min(plan["verifier_episodes"], n)
+    if n_verify > 0:
+        rollout_one = jax.jit(lambda k: env.rollout(k, cand_pol, action_filter=afilter))
+        reset_one = jax.jit(env.reset) if l1 else None
+    for i in range(n_verify):
+        final, traj = rollout_one(keys[i])
         trace = _to_numpy_trace(traj)
         rep = verifier.verify_trace(env.cfg, np.asarray(final.hmap), trace,
                                     np.asarray(final.threats.kind), np.asarray(final.threats.active))
@@ -270,7 +274,7 @@ def run_evaluation(env, plan: dict, candidate_params, champion_params=None, *,
             from ..rl.reward import RewardWeights, compute, constraint_cost
 
             weights = RewardWeights()
-            start = np.asarray(env.reset(jax.random.split(keys[i])[0])[0].air.pos)
+            start = np.asarray(reset_one(jax.random.split(keys[i])[0])[0].air.pos)
             rres = verifier.verify_resource_trace(
                 env.cfg, trace, start=start, weights=dataclasses.asdict(weights),
                 reward=np.asarray(compute(traj["terms"], weights)),

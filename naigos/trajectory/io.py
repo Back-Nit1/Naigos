@@ -390,17 +390,9 @@ def _validate_core_semantics(arrays: Mapping[str, np.ndarray]) -> None:
         raise SchemaError("constraint_cost/aircraft_loss does not match the terminal raw reward terms")
 
 
-def _advance_sequence(
+def _advance_sequence_slow(
     state: _SequenceState, arrays: Mapping[str, np.ndarray], *, where: str
 ) -> _SequenceState:
-    """Validate record order and return the advanced streaming state.
-
-    Chunks are storage boundaries only.  Episode identity, consecutive step
-    indices, reset markers, and one-shot terminal causes therefore carry across
-    them.  The input state is copied so a failed writer append cannot advance
-    the committed prefix's state.
-    """
-
     next_state = state.copy()
     episodes = arrays["episode/id"]
     steps = arrays["step/index"]
@@ -452,6 +444,76 @@ def _advance_sequence(
         next_state.next_step += 1
 
     return next_state
+
+
+def _advance_sequence(
+    state: _SequenceState, arrays: Mapping[str, np.ndarray], *, where: str
+) -> _SequenceState:
+    """Validate record order and return the advanced streaming state.
+
+    Chunks are storage boundaries only.  Episode identity, consecutive step
+    indices, reset markers, and one-shot terminal causes therefore carry across
+    them.  The input state is copied so a failed writer append cannot advance
+    the committed prefix's state.
+    """
+    episodes = np.asarray(arrays["episode/id"])
+    n = len(episodes)
+    if n == 0:
+        return state.copy()
+
+    steps = np.asarray(arrays["step/index"])
+    resets = np.asarray(arrays["status/reset"], dtype=bool)
+    causes = np.asarray(arrays["status/termination_cause"])
+    no_cause = TERMINATION_CAUSES["none"]
+    n_agents = causes.shape[1]
+
+    ep_change = np.empty(n, dtype=bool)
+    ep_change[0] = (state.current_episode is None) or (int(episodes[0]) != state.current_episode)
+    if n > 1:
+        ep_change[1:] = episodes[1:] != episodes[:-1]
+    starts = np.flatnonzero(ep_change)
+
+    seen = set(state.seen_episodes)
+    if starts.size:
+        new_eps = [int(e) for e in episodes[starts]]
+        if len(set(new_eps)) != len(new_eps) or any(e in seen for e in new_eps):
+            return _advance_sequence_slow(state, arrays, where=where)
+        if np.any(steps[starts] != 0) or not np.all(resets[starts]):
+            return _advance_sequence_slow(state, arrays, where=where)
+        seen.update(new_eps)
+
+    idx = np.arange(n, dtype=np.int64)
+    anchor = np.maximum.accumulate(np.where(ep_change, idx, -1))
+    expected_steps = np.where(anchor >= 0, idx - anchor, state.next_step + idx)
+    if not np.array_equal(steps, expected_steps) or not np.array_equal(resets, expected_steps == 0):
+        return _advance_sequence_slow(state, arrays, where=where)
+
+    has_cause = causes != no_cause
+    seg_bounds = np.append(starts, n)
+    if starts.size == 0 or starts[0] > 0:
+        end0 = int(starts[0]) if starts.size else n
+        prev_term = np.asarray(state.terminated_agents, dtype=np.int64)
+        counts0 = prev_term + has_cause[:end0].sum(axis=0)
+        if np.any(counts0 > 1):
+            return _advance_sequence_slow(state, arrays, where=where)
+        last_term = counts0 > 0
+    else:
+        last_term = np.zeros(n_agents, dtype=bool)
+
+    for k in range(len(starts)):
+        s0 = int(starts[k])
+        s1 = int(seg_bounds[k + 1])
+        counts = has_cause[s0:s1].sum(axis=0)
+        if np.any(counts > 1):
+            return _advance_sequence_slow(state, arrays, where=where)
+        last_term = counts > 0
+
+    return _SequenceState(
+        current_episode=int(episodes[-1]),
+        next_step=int(expected_steps[-1]) + 1,
+        seen_episodes=seen,
+        terminated_agents=tuple(bool(x) for x in last_term),
+    )
 
 
 def _advance_sequence_or_integrity(
@@ -622,31 +684,29 @@ def _validate_manifest(
         raise IntegrityError(f"{MANIFEST_FILE} does not match committed dataset content")
 
 
-def validate_dataset(
+def _validate_dataset_internal(
     root: str | os.PathLike[str], *, allow_partial: bool = False, verify_arrays: bool = True
-) -> ValidationReport:
-    """Validate structure, hashes, schema, and optionally every chunk array.
-
-    ``allow_partial`` only relaxes finalization.  Corrupt committed chunks still
-    fail: incomplete and corrupt are intentionally different states.
-    """
+) -> tuple[ValidationReport, DatasetMetadata, dict[str, Any], list[dict[str, Any]], _SequenceState]:
     root = Path(root)
     metadata = load_metadata(root)
     metadata_record = _read_json(root / METADATA_COMMIT_FILE)
     descriptors, scan_reasons = _scan_chunks(root)
     sequence = _SequenceState()
     for descriptor in descriptors:
-        path = root / descriptor["file"]
-        _validate_file_record(
-            {"file": descriptor["file"], "bytes": descriptor["bytes"], "sha256": descriptor["sha256"]},
-            path,
-            descriptor["file"],
-            f"chunk {descriptor['index']}",
-        )
         if verify_arrays:
+            # `_load_chunk` validates the chunk's file record (bytes + sha256)
+            # before opening the NPZ, so we avoid hashing each chunk file twice.
             arrays = _load_chunk(root, metadata.schema, descriptor)
             sequence = _advance_sequence_or_integrity(
                 sequence, arrays, chunk_index=descriptor["index"]
+            )
+        else:
+            path = root / descriptor["file"]
+            _validate_file_record(
+                {"file": descriptor["file"], "bytes": descriptor["bytes"], "sha256": descriptor["sha256"]},
+                path,
+                descriptor["file"],
+                f"chunk {descriptor['index']}",
             )
 
     manifest_path = root / MANIFEST_FILE
@@ -672,7 +732,18 @@ def validate_dataset(
         raise PartialDatasetError(
             f"{root} is an incomplete trajectory dataset: {'; '.join(report.partial_reasons)}"
         )
-    return report
+    return report, metadata, metadata_record, descriptors, sequence
+
+
+def validate_dataset(
+    root: str | os.PathLike[str], *, allow_partial: bool = False, verify_arrays: bool = True
+) -> ValidationReport:
+    """Validate structure, hashes, schema, and optionally every chunk array.
+
+    ``allow_partial`` only relaxes finalization.  Corrupt committed chunks still
+    fail: incomplete and corrupt are intentionally different states.
+    """
+    return _validate_dataset_internal(root, allow_partial=allow_partial, verify_arrays=verify_arrays)[0]
 
 
 class TrajectoryWriter:
@@ -705,12 +776,13 @@ class TrajectoryWriter:
     ) -> "TrajectoryWriter":
         """Continue a clean partial dataset without changing its metadata."""
         root = Path(root)
-        metadata = load_metadata(root)
+        report, metadata, _, _, sequence = _validate_dataset_internal(
+            root, allow_partial=True, verify_arrays=True
+        )
         if expected_metadata is not None and canonical_json_bytes(metadata.to_dict()) != canonical_json_bytes(
             expected_metadata.to_dict()
         ):
             raise ImmutableDatasetError("partial dataset metadata differs from expected metadata")
-        report = validate_dataset(root, allow_partial=True)
         if report.complete:
             raise ImmutableDatasetError(f"{root} is finalized and cannot be appended")
         blockers = tuple(reason for reason in report.partial_reasons if reason != f"{MANIFEST_FILE} is absent")
@@ -723,8 +795,7 @@ class TrajectoryWriter:
         writer.metadata = metadata
         writer._next_index = report.chunks
         writer._finalized = False
-        descriptors, _ = _scan_chunks(root)
-        writer._sequence = _replay_sequence(root, metadata.schema, descriptors)
+        writer._sequence = sequence
         return writer
 
     def append(self, arrays: Mapping[str, Any]) -> dict[str, Any]:
@@ -772,17 +843,26 @@ class TrajectoryWriter:
         """Write the final manifest last; its presence is the completion marker."""
         if self._finalized or (self.root / MANIFEST_FILE).exists():
             raise ImmutableDatasetError("trajectory dataset is already finalized")
-        report = validate_dataset(self.root, allow_partial=True)
+        report, _, metadata_record, descriptors, _ = _validate_dataset_internal(
+            self.root, allow_partial=True, verify_arrays=True
+        )
         blockers = tuple(reason for reason in report.partial_reasons if reason != f"{MANIFEST_FILE} is absent")
         if blockers:
             raise PartialDatasetError(f"cannot finalize while partial artifacts exist: {'; '.join(blockers)}")
         if report.chunks == 0:
             raise PartialDatasetError("cannot finalize a trajectory dataset with no chunks")
-        metadata_record = _read_json(self.root / METADATA_COMMIT_FILE)
-        descriptors, _ = _scan_chunks(self.root)
-        _write_once_json(self.root / MANIFEST_FILE, _manifest(metadata_record, descriptors))
+        manifest = _manifest(metadata_record, descriptors)
+        _write_once_json(self.root / MANIFEST_FILE, manifest)
+        _validate_manifest(_read_json(self.root / MANIFEST_FILE), metadata_record, descriptors)
         self._finalized = True
-        return validate_dataset(self.root)
+        return ValidationReport(
+            path=self.root,
+            complete=True,
+            records=report.records,
+            chunks=report.chunks,
+            content_sha256=manifest["content_sha256"],
+            partial_reasons=(),
+        )
 
     def __enter__(self) -> "TrajectoryWriter":
         return self
@@ -798,10 +878,10 @@ class TrajectoryReader:
 
     def __init__(self, root: str | os.PathLike[str], *, allow_partial: bool = False):
         self.root = Path(root)
-        self.metadata = load_metadata(self.root)
-        # Verify hashes and structure now; arrays are validated lazily per chunk.
-        self.report = validate_dataset(self.root, allow_partial=allow_partial, verify_arrays=False)
-        self._descriptors, _ = _scan_chunks(self.root)
+        # Verify hashes and structure once; arrays are validated lazily per chunk.
+        self.report, self.metadata, _, self._descriptors, _ = _validate_dataset_internal(
+            self.root, allow_partial=allow_partial, verify_arrays=False
+        )
 
     def iter_chunks(self) -> Iterator[dict[str, np.ndarray]]:
         sequence = _SequenceState()

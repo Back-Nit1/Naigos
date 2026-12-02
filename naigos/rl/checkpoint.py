@@ -220,7 +220,7 @@ def _graft(fresh, saved, what: str):
 
 def _to_host(tree):
     """Pull a pytree back to numpy so the checkpoint holds no device handles."""
-    return jax.tree.map(lambda x: np.asarray(jax.device_get(x)), tree)
+    return jax.tree.map(np.asarray, jax.device_get(tree))
 
 
 # --- write ------------------------------------------------------------------
@@ -273,12 +273,15 @@ def save(
         cbf_contract_id=cbf_contract_id, code_commit=code_commit, code_dirty=code_dirty,
     )
     identity["policy_family"] = f"{policy_spec.family.value}@{policy_spec.version}"
+    actor_host = _to_host(learner.actor.params)
+    critic_host = _to_host(learner.critic.params)
+    lam_raw_host = np.asarray(jax.device_get(learner.lam_raw))
     blob = {
         # --- unchanged policy-export surface: the demo reads these ---
         "schema": CHECKPOINT_SCHEMA,
-        "actor": _to_host(learner.actor.params),
-        "critic": _to_host(learner.critic.params),
-        "lam_raw": float(learner.lam_raw),
+        "actor": actor_host,
+        "critic": critic_host,
+        "lam_raw": float(lam_raw_host),
         "red_level": float(red_level),
         "iter": int(iteration),
         "env_cfg": dataclasses.asdict(env_cfg),
@@ -303,13 +306,13 @@ def save(
         "recovery": {
             "iteration": int(iteration),
             "rng_key": _key_to_record(key),
-            "actor_params": _to_host(learner.actor.params),
+            "actor_params": actor_host,
             "actor_opt_state": _to_host(learner.actor.opt_state),
             "actor_step": int(learner.actor.step),
-            "critic_params": _to_host(learner.critic.params),
+            "critic_params": critic_host,
             "critic_opt_state": _to_host(learner.critic.opt_state),
             "critic_step": int(learner.critic.step),
-            "lam_raw": np.asarray(jax.device_get(learner.lam_raw)),
+            "lam_raw": lam_raw_host,
             "lam_opt_state": _to_host(learner.lam_opt),
             "cost_accum": np.asarray(jax.device_get(learner.cost_accum)),
             "episode_accum": np.asarray(jax.device_get(learner.episode_accum)),

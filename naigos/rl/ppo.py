@@ -99,6 +99,20 @@ def lam_value(lam_raw):
     return jax.nn.softplus(lam_raw)
 
 
+_WEIGHT_FIELDS = tuple(f.name for f in dataclasses.fields(RewardWeights))
+
+
+def weights_to_array(weights: RewardWeights) -> jnp.ndarray:
+    """Pack `RewardWeights` into a 1-D float32 array for traced jit passing."""
+    return jnp.array([getattr(weights, f) for f in _WEIGHT_FIELDS], dtype=jnp.float32)
+
+
+def _resolve_weights(default_w: RewardWeights, weights_arr: jnp.ndarray | None) -> RewardWeights:
+    if weights_arr is None:
+        return default_w
+    return RewardWeights(**{f: weights_arr[i] for i, f in enumerate(_WEIGHT_FIELDS)})
+
+
 def critic_inputs(obs: Observation) -> jnp.ndarray:
     """Per-aircraft critic input, `(n_blue, G + ego_dim + n_blue)`.
 
@@ -226,9 +240,10 @@ def _make_feedforward_train(env: NaigosEnv, ppo: PPOConfig, weights: RewardWeigh
         act, raw = nets.sample_action(mean, log_std, key)
         return act, raw, nets.log_prob(mean, log_std, raw)
 
-    def collect(learner: Learner, rollout, key):
+    def _collect(learner: Learner, rollout, key, *, weights_arr=None, include_gs: bool = False):
         """One vectorised rollout segment across `n_envs` worlds, continuing
         from `rollout`. A world whose episode ends is reset in place."""
+        w = _resolve_weights(weights, weights_arr)
 
         def one_world(state, obs, k):
             def body(carry, _):
@@ -243,7 +258,7 @@ def _make_feedforward_train(env: NaigosEnv, ppo: PPOConfig, weights: RewardWeigh
                 st2, ob2, terms, done, info = env.step(st, act)
                 # The first terminal step remains live. Frozen samples after a
                 # per-agent terminal state carry no reward, cost, or gradient.
-                r = compute_reward(terms, weights, alive_mask=live)
+                r = compute_reward(terms, w, alive_mask=live)
                 c = constraint_cost(terms) * live.astype(jnp.float32)
                 # The max_steps timeout is treated as terminal (not bootstrapped).
                 agent_done_bool = info["agent_done"] | done
@@ -265,11 +280,13 @@ def _make_feedforward_train(env: NaigosEnv, ppo: PPOConfig, weights: RewardWeigh
                 out = dict(
                     ego=ob.ego, threats=ob.threats, threat_mask=ob.threat_mask,
                     friends=ob.friends, friend_mask=ob.friend_mask,
-                    gs=gs, raw=raw, logp=lp, v=v, vc=vc, r=r, c=c, d=agent_done,
+                    raw=raw, logp=lp, v=v, vc=vc, r=r, c=c, d=agent_done,
                     live=live, completed=completed,
                     shot=terms.shotdown, arrived=terms.arrived, exposure=terms.exposure,
                     progress=terms.progress, reset=done.astype(jnp.float32),
                 )
+                if include_gs:
+                    out["gs"] = gs
                 if record:
                     out["evidence"] = evidence
                 return (st2, ob2, kk), out
@@ -284,6 +301,9 @@ def _make_feedforward_train(env: NaigosEnv, ppo: PPOConfig, weights: RewardWeigh
         # vmap puts env on axis 0; scan put time on axis 1 -> move time first
         traj = jax.tree.map(lambda x: jnp.swapaxes(x, 0, 1), traj)
         return traj, v_last, vc_last, rollout
+
+    def collect(learner: Learner, rollout, key):
+        return _collect(learner, rollout, key, include_gs=True)
 
     def loss_fn(actor_params, critic_params, lam, batch):
         mean, log_std = actor_apply(
@@ -311,9 +331,11 @@ def _make_feedforward_train(env: NaigosEnv, ppo: PPOConfig, weights: RewardWeigh
         total = pg_loss + ppo.vf_coef * v_loss - ppo.ent_coef * ent
         return total, {"pg_loss": pg_loss, "v_loss": v_loss, "entropy": ent, "ratio": jnp.mean(ratio)}
 
-    def train_step(learner: Learner, rollout, key):
+    def train_step(learner: Learner, rollout, key, weights_arr=None):
         k_roll, k_shuf = jax.random.split(key)
-        traj, v_last, vc_last, rollout = collect(learner, rollout, k_roll)
+        traj, v_last, vc_last, rollout = _collect(
+            learner, rollout, k_roll, weights_arr=weights_arr, include_gs=False
+        )
 
         # advantages, computed per (env, agent) stream against per-agent values
         adv, ret = gae(traj["r"], traj["v"], traj["d"], v_last, ppo.gamma, ppo.gae_lambda)
@@ -346,9 +368,19 @@ def _make_feedforward_train(env: NaigosEnv, ppo: PPOConfig, weights: RewardWeigh
             lam_value(learner.lam_raw) + ppo.lambda_kp * jnp.maximum(violation, 0.0), 0.0, ppo.lambda_max
         )
 
+        # Avoid materialising the (n_steps, n_envs, n_blue, G+ego+n_blue) critic
+        # input buffer across the whole rollout; reconstruct `gs` per minibatch
+        # from the world-step observation views instead.
+        n_blue = cfg.n_blue
+        n_ws = ppo.n_steps * ppo.n_envs
+        ws_ego = traj["ego"].reshape((n_ws, -1))
+        ws_threats = traj["threats"].reshape((n_ws, -1))
+        ws_tmask = traj["threat_mask"].reshape((n_ws, -1))
+        eye_blue = jnp.eye(n_blue, dtype=ws_ego.dtype)
+
         flat = jax.tree.map(lambda x: x.reshape((-1,) + x.shape[3:]) if x.ndim >= 3 else x.reshape(-1), {
             **{k: traj[k] for k in ("ego", "threats", "threat_mask", "friends", "friend_mask", "raw", "logp",
-                                    "gs", "live")},
+                                    "live")},
             "adv": adv, "ret": ret, "adv_c": adv_c, "ret_c": ret_c,
         })
 
@@ -363,6 +395,18 @@ def _make_feedforward_train(env: NaigosEnv, ppo: PPOConfig, weights: RewardWeigh
                 actor, critic = carry2
                 idx = jax.lax.dynamic_slice(perm, (i * mb,), (mb,))
                 batch = jax.tree.map(lambda x: x[idx], flat)
+                ws_idx = idx // n_blue
+                ag_idx = idx % n_blue
+                batch["gs"] = jnp.concatenate(
+                    [
+                        ws_ego[ws_idx],
+                        ws_threats[ws_idx],
+                        ws_tmask[ws_idx].astype(ws_ego.dtype),
+                        batch["ego"],
+                        eye_blue[ag_idx],
+                    ],
+                    axis=-1,
+                )
                 grads, aux = jax.grad(
                     lambda ap, cp: loss_fn(ap, cp, lam_eff, batch),
                     argnums=(0, 1), has_aux=True,
@@ -453,8 +497,9 @@ def _make_recurrent_train(env: NaigosEnv, ppo: PPOConfig, weights: RewardWeights
         act, raw = nets.sample_action(mean, log_std, key)
         return act, raw, nets.log_prob(mean, log_std, raw), next_memory
 
-    def collect(learner: Learner, rollout, key):
+    def _collect(learner: Learner, rollout, key, *, weights_arr=None, include_gs: bool = False):
         """Collect one segment while carrying one GRU state per aircraft."""
+        w = _resolve_weights(weights, weights_arr)
 
         def one_world(state, obs, memory, k):
             def body(carry, _):
@@ -469,7 +514,7 @@ def _make_recurrent_train(env: NaigosEnv, ppo: PPOConfig, weights: RewardWeights
                 # arrival, diversion, loss and timeout each end an aircraft once.
                 live = active_agent_mask(st)
                 st2, ob2, terms, done, info = env.step(st, act)
-                r = compute_reward(terms, weights, alive_mask=live)
+                r = compute_reward(terms, w, alive_mask=live)
                 c = constraint_cost(terms) * live.astype(jnp.float32)
                 agent_done_bool = info["agent_done"] | done
                 agent_done = agent_done_bool.astype(jnp.float32)
@@ -491,11 +536,13 @@ def _make_recurrent_train(env: NaigosEnv, ppo: PPOConfig, weights: RewardWeights
                     ego=ob.ego, threats=ob.threats,
                     threat_mask=ob.threat_mask, friends=ob.friends,
                     friend_mask=ob.friend_mask, memory=mem,
-                    gs=gs, raw=raw, logp=lp, v=v, vc=vc, r=r, c=c,
+                    raw=raw, logp=lp, v=v, vc=vc, r=r, c=c,
                     d=agent_done, live=live, completed=completed, shot=terms.shotdown,
                     arrived=terms.arrived, exposure=terms.exposure,
                     progress=terms.progress, reset=done.astype(jnp.float32),
                 )
+                if include_gs:
+                    out["gs"] = gs
                 if record:
                     out["evidence"] = evidence
                 return (st2, ob2, mem2, kk), out
@@ -515,6 +562,9 @@ def _make_recurrent_train(env: NaigosEnv, ppo: PPOConfig, weights: RewardWeights
         )
         traj = jax.tree.map(lambda x: jnp.swapaxes(x, 0, 1), traj)
         return traj, v_last, vc_last, rollout
+
+    def collect(learner: Learner, rollout, key):
+        return _collect(learner, rollout, key, include_gs=True)
 
     def loss_fn(actor_params, critic_params, lam, batch):
         # Each item is a chronological sequence. Recompute recurrent outputs
@@ -571,9 +621,11 @@ def _make_recurrent_train(env: NaigosEnv, ppo: PPOConfig, weights: RewardWeights
 
         return jax.tree.map(one, tree)
 
-    def train_step(learner: Learner, rollout, key):
+    def train_step(learner: Learner, rollout, key, weights_arr=None):
         k_roll, k_shuf = jax.random.split(key)
-        traj, v_last, vc_last, rollout = collect(learner, rollout, k_roll)
+        traj, v_last, vc_last, rollout = _collect(
+            learner, rollout, k_roll, weights_arr=weights_arr, include_gs=False
+        )
         adv, ret = gae(
             traj["r"], traj["v"], traj["d"], v_last,
             ppo.gamma, ppo.gae_lambda,
@@ -597,18 +649,32 @@ def _make_recurrent_train(env: NaigosEnv, ppo: PPOConfig, weights: RewardWeights
             0.0, ppo.lambda_max,
         )
 
+        chunks = ppo.n_steps // seq_len
+        n_blue = cfg.n_blue
+
+        def world_sequences(x):
+            x = x.reshape((chunks, seq_len, ppo.n_envs, -1))
+            return jnp.transpose(x, (0, 2, 1, 3)).reshape((-1, seq_len, x.shape[-1]))
+
+        ws_ego = world_sequences(traj["ego"])
+        ws_threats = world_sequences(traj["threats"])
+        ws_tmask = world_sequences(traj["threat_mask"])
+        eye_blue = jnp.eye(n_blue, dtype=ws_ego.dtype)
+
         sequences = sequence_batch({
             **{
                 k: traj[k]
                 for k in (
                     "ego", "threats", "threat_mask", "friends", "friend_mask",
-                    "raw", "logp", "gs", "live", "d",
+                    "raw", "logp", "live", "d",
                 )
             },
             "adv": adv, "ret": ret, "adv_c": adv_c, "ret_c": ret_c,
         })
-        # Only the chunk-entry state is an input to truncated BPTT.
-        sequences["memory"] = sequence_batch(traj["memory"])[:, 0]
+        # Only the chunk-entry state is an input to truncated BPTT; slice before
+        # reshaping instead of transposing all n_steps of memory.
+        mem_starts = traj["memory"][::seq_len]
+        sequences["memory"] = mem_starts.reshape((-1,) + mem_starts.shape[3:])
         n = sequences["adv"].shape[0]
         mb = n // ppo.n_minibatches
 
@@ -620,6 +686,19 @@ def _make_recurrent_train(env: NaigosEnv, ppo: PPOConfig, weights: RewardWeights
                 actor, critic = carry2
                 idx = jax.lax.dynamic_slice(perm, (i * mb,), (mb,))
                 batch = jax.tree.map(lambda x: x[idx], sequences)
+                ce_idx = idx // n_blue
+                ag_idx = idx % n_blue
+                oh = jnp.broadcast_to(eye_blue[ag_idx][:, None, :], (mb, seq_len, n_blue))
+                batch["gs"] = jnp.concatenate(
+                    [
+                        ws_ego[ce_idx],
+                        ws_threats[ce_idx],
+                        ws_tmask[ce_idx].astype(ws_ego.dtype),
+                        batch["ego"],
+                        oh,
+                    ],
+                    axis=-1,
+                )
                 grads, aux = jax.grad(
                     lambda ap, cp: loss_fn(ap, cp, lam_eff, batch),
                     argnums=(0, 1), has_aux=True,
@@ -721,10 +800,18 @@ def greedy_policy(
 
         # `NaigosEnv.rollout` detects this explicit deployment lifecycle.
         recurrent_pol.initial_memory = memory
+        recurrent_pol._actor_params = actor_params
+        recurrent_pol._policy_family = family
+        recurrent_pol._policy_version = version
+        recurrent_pol._policy_cfg = cfg
         return recurrent_pol
 
     def pol(obs: Observation, key):
         mean, _ = apply(actor_params, obs.ego, obs.threats, obs.threat_mask, obs.friends, obs.friend_mask)
         return jnp.tanh(mean)
 
+    pol._actor_params = actor_params
+    pol._policy_family = family
+    pol._policy_version = version
+    pol._policy_cfg = cfg
     return pol

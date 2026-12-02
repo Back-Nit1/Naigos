@@ -27,6 +27,7 @@ import json
 import platform
 import sys
 import time
+import weakref
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
@@ -44,7 +45,7 @@ from . import checkpoint as ckpt
 from . import policies
 from . import runmeta
 from . import trajectory_recording as trec
-from .ppo import PPOConfig, greedy_policy, init_learner, init_rollout, make_train
+from .ppo import PPOConfig, greedy_policy, init_learner, init_rollout, make_train, weights_to_array
 from .protocol_v2 import plateau_reason
 from .red_team import CurriculumDecision, CurriculumError, CurriculumState, RedCurriculum
 from .reward import RewardCurriculum, RewardWeights
@@ -161,7 +162,7 @@ def _live_mask(traj, final) -> np.ndarray:
     return (~before).astype(np.float32)
 
 
-def _exposure_metrics(traj, final, n_worlds: int, n_blue: int) -> dict:
+def _exposure_metrics(traj, final, n_worlds: int, n_blue: int, *, live: np.ndarray | None = None) -> dict:
     """Exposure statistics that are not biased by how early a policy dies.
 
     `mean_exposure` conditioned on being alive FLATTERS a policy that gets shot
@@ -179,7 +180,8 @@ def _exposure_metrics(traj, final, n_worlds: int, n_blue: int) -> dict:
     """
     # vmap puts the world axis first, then scan's time axis: (W, S, B).
     pd = np.asarray(traj["terms"].exposure)
-    live = _live_mask(traj, final)
+    if live is None:
+        live = _live_mask(traj, final)
     reached = np.asarray(final.reached).astype(np.float32)  # (W, B)
 
     win = min(100, pd.shape[1])
@@ -304,6 +306,7 @@ def rollout_metrics(final, traj, n_worlds: int, n_blue: int) -> dict:
     # (JAX float32 reductions), so a history produced before this split and one
     # produced after it are bit-identical.
     live = _live_mask(traj, final)
+    live_sum = max(live.sum(), 1)
     l1 = _is_l1(final)
     outcome = _outcome_metrics(final, traj, n_worlds, n_blue)
     resource = {}
@@ -315,14 +318,15 @@ def rollout_metrics(final, traj, n_worlds: int, n_blue: int) -> dict:
         resource["mean_terminal_reserve"] = float(
             np.where(terminal, final_fuel - reserve, 0.0).sum() / max(terminal.sum(), 1)
         )
+    alt_agl = np.asarray(traj["alt_agl"])
     return {
         **outcome,
         **resource,
         **_physics_mission_diagnostics(final, traj, n_worlds, n_blue),
-        **_exposure_metrics(traj, final, n_worlds, n_blue),
-        "mean_lock": float((np.asarray(traj["terms"].lock_level) * live).sum() / max(live.sum(), 1)),
-        "mean_min_agl": float(np.asarray(traj["alt_agl"]).min(axis=0).mean()),
-        "mean_agl_live": float((np.asarray(traj["alt_agl"]) * live).sum() / max(live.sum(), 1)),
+        **_exposure_metrics(traj, final, n_worlds, n_blue, live=live),
+        "mean_lock": float((np.asarray(traj["terms"].lock_level) * live).sum() / live_sum),
+        "mean_min_agl": float(alt_agl.min(axis=0).mean()),
+        "mean_agl_live": float((alt_agl * live).sum() / live_sum),
         # death-cause breakdown. Without this a falling shootdown rate reads as
         # progress even when the policy has merely swapped being shot down for
         # flying into a hill.
@@ -334,7 +338,7 @@ def rollout_metrics(final, traj, n_worlds: int, n_blue: int) -> dict:
         # A filter that is infeasible most of the time is not a backstop. Report
         # it either way; see next-steps.md S-2.
         "cbf_infeasible_rate": float(
-            ((~np.asarray(traj["cbf_feasible"])) * live).sum() / max(live.sum(), 1)
+            ((~np.asarray(traj["cbf_feasible"])) * live).sum() / live_sum
         ),
     }
 
@@ -412,6 +416,53 @@ def _resume_curriculum_state(
     )
 
 
+_EVAL_JIT_CACHE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def _get_eval_fn(env: NaigosEnv, *, use_cbf: bool, policy_family, policy_version: str, record: bool):
+    """Cache a jitted evaluator per env so repeated evaluations don't recompile."""
+    cache = _EVAL_JIT_CACHE.setdefault(env, {})
+    cache_key = ("eval", bool(use_cbf), str(policy_family), str(policy_version), bool(record))
+    fn = cache.get(cache_key)
+    if fn is None:
+        afilter = None
+        if use_cbf:
+            from .cbf import CBFConfig, make_policy_filter
+
+            afilter = make_policy_filter(CBFConfig(), env.cfg, urban_surface=env.urban_surface)
+
+        @jax.jit
+        def fn(actor_params, keys):
+            pol = greedy_policy(actor_params, env.cfg, family=policy_family, version=policy_version)
+            return jax.vmap(lambda k: env.rollout(k, pol, action_filter=afilter, record=record))(keys)
+
+        cache[cache_key] = fn
+    return fn
+
+
+def _get_route_eval_fn(env: NaigosEnv, *, use_cbf: bool, policy_family, policy_version: str, record: bool):
+    """Cache a jitted route-bank evaluator for greedy actors."""
+    cache = _EVAL_JIT_CACHE.setdefault(env, {})
+    cache_key = ("route_greedy", bool(use_cbf), str(policy_family), str(policy_version), bool(record))
+    fn = cache.get(cache_key)
+    if fn is None:
+        afilter = None
+        if use_cbf:
+            from .cbf import CBFConfig, make_policy_filter
+
+            afilter = make_policy_filter(CBFConfig(), env.cfg, urban_surface=env.urban_surface)
+
+        @jax.jit
+        def fn(actor_params, keys, routes):
+            pol = greedy_policy(actor_params, env.cfg, family=policy_family, version=policy_version)
+            return jax.vmap(
+                lambda k, r: env.rollout(k, pol, action_filter=afilter, route=r, record=record)
+            )(keys, routes)
+
+        cache[cache_key] = fn
+    return fn
+
+
 def evaluate(
     env: NaigosEnv,
     actor_params,
@@ -432,18 +483,11 @@ def evaluate(
     `recording` (opt-in) also writes the rollouts as one trajectory dataset; the
     returned metrics are the same either way.
     """
-    pol = greedy_policy(
-        actor_params, env.cfg, family=policy_family, version=policy_version
-    )
-    afilter = None
-    if use_cbf:
-        from .cbf import CBFConfig, make_policy_filter
-
-        afilter = make_policy_filter(CBFConfig(), env.cfg, urban_surface=env.urban_surface)
     record = trec.is_recording(recording)
-    final, traj = jax.jit(jax.vmap(lambda k: env.rollout(k, pol, action_filter=afilter, record=record)))(
-        jax.random.split(key, n_worlds)
+    eval_fn = _get_eval_fn(
+        env, use_cbf=use_cbf, policy_family=policy_family, policy_version=policy_version, record=record
     )
+    final, traj = eval_fn(actor_params, jax.random.split(key, n_worlds))
     if record:
         from .cbf import CBFConfig
 
@@ -697,18 +741,28 @@ def evaluate_route_bank(
     rows_all = env_config.route_bank()
     assert_route_bank_disjoint(training_seeds, rows_all)
     rows = [r for r in rows_all if r.split in splits]
-    afilter = None
-    if use_cbf:
-        from .cbf import CBFConfig, make_policy_filter
-
-        afilter = make_policy_filter(CBFConfig(), env.cfg, urban_surface=env.urban_surface)
     keys, routes = _route_bank_inputs(rows)
     record = trec.is_recording(recording)
     if record and record_policy is None:
         raise trec.RecordingError("recording the route bank needs record_policy")
-    final, traj = jax.jit(
-        jax.vmap(lambda k, r: env.rollout(k, policy, action_filter=afilter, route=r, record=record))
-    )(keys, routes)
+    if hasattr(policy, "_actor_params") and getattr(policy, "_policy_cfg", None) == env.cfg:
+        route_fn = _get_route_eval_fn(
+            env,
+            use_cbf=use_cbf,
+            policy_family=policy._policy_family,
+            policy_version=policy._policy_version,
+            record=record,
+        )
+        final, traj = route_fn(policy._actor_params, keys, routes)
+    else:
+        afilter = None
+        if use_cbf:
+            from .cbf import CBFConfig, make_policy_filter
+
+            afilter = make_policy_filter(CBFConfig(), env.cfg, urban_surface=env.urban_surface)
+        final, traj = jax.jit(
+            jax.vmap(lambda k, r: env.rollout(k, policy, action_filter=afilter, route=r, record=record))
+        )(keys, routes)
     final, traj = jax.device_get((final, traj))
     if record:
         evidence = traj.pop("evidence")
@@ -1219,6 +1273,7 @@ def _run(
         recorder.begin_segment(level, "resume" if blob is not None else "start")
 
     train_weights = weights
+    weights_arr = weights_to_array(weights)
     train_step = jax.jit(make_train(env, ppo_cfg, weights, record=recorder is not None))
     # On --resume the rollout is re-initialised, not checkpointed.
     rollout = fresh_rollout(env, start_iter)
@@ -1227,7 +1282,7 @@ def _run(
     for it in range(start_iter + 1, train_cfg.iterations + 1):
         key, k_step = jax.random.split(key)
         t_it = time.perf_counter()
-        step_out = train_step(learner, rollout, k_step)
+        step_out = train_step(learner, rollout, k_step, weights_arr)
         learner, rollout, metrics = step_out[:3]
         # JAX dispatch is asynchronous, so the iteration is not over until a
         # value is pulled back to the host. This conversion is that sync point,
@@ -1417,17 +1472,11 @@ def _run(
                 rollout = fresh_rollout(env, it, red_scales)
                 if recorder is not None:
                     recorder.begin_segment(level, "curriculum-promotion")
-            # `weights` is still a closure over `train_step` (reward annealing
-            # is not EnvConfig and so is out of G-4's scope), so it still needs
-            # a rebuild when it changes -- which on a real run is most ticks
-            # early on and none once `RewardCurriculum.weights_for` saturates.
+            # Reward weights are passed as a traced array into `train_step`, so
+            # annealing them never triggers an XLA recompile.
             if weights != train_weights:
                 train_weights = weights
-                train_step = jax.jit(make_train(env, ppo_cfg, weights, record=recorder is not None))
-                # A rebuild here costs a full XLA compile. Mark the next
-                # iteration so its time is booked as compilation rather than
-                # silently inflating the reported throughput.
-                recompiled = True
+                weights_arr = weights_to_array(weights)
 
         if last and plateau_hit is not None:
             # the last row says why the run ended where it did (null = hit the cap)

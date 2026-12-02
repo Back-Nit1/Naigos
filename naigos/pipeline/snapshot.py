@@ -95,11 +95,22 @@ def _safe_rel(rel: object) -> str | None:
     return p.as_posix()
 
 
-def validate_tree(root: str | os.PathLike, aoi_name: str) -> list[str]:
+def validate_tree(
+    root: str | os.PathLike,
+    aoi_name: str,
+    *,
+    _file_hashes: dict[str, str] | None = None,
+) -> list[str]:
     """Every problem with a built snapshot tree. Empty means publishable."""
     root = Path(root)
     problems: list[str] = []
     cache_dir, comp_dir = root / CACHE_DIRNAME, root / COMPONENTS_DIRNAME
+
+    def _hash_of(rel_from_root: str, full_path: Path) -> str:
+        if _file_hashes is not None and rel_from_root in _file_hashes:
+            return _file_hashes[rel_from_root]
+        return layout.sha256_file(full_path)
+
     try:
         aoi = get_aoi(aoi_name)
     except KeyError as e:
@@ -143,7 +154,7 @@ def validate_tree(root: str | os.PathLike, aoi_name: str) -> list[str]:
         size = f.stat().st_size
         if entry.get("bytes") != size:
             problems.append(f"manifest entry {key!r}: size {size} != recorded {entry.get('bytes')}")
-        actual = layout.sha256_file(f)
+        actual = _hash_of(f"{CACHE_DIRNAME}/{rel}", f)
         if actual != entry.get("sha256"):
             problems.append(f"manifest entry {key!r}: sha256 mismatch at cache/{rel}")
     if cache_dir.is_dir():
@@ -205,7 +216,11 @@ def validate_tree(root: str | os.PathLike, aoi_name: str) -> list[str]:
     else:
         for cid in REQUIRED_COMPONENTS:
             a, b = comp_dir / f"{cid}.json", scoped / f"{cid}.json"
-            if a.exists() and (not b.exists() or layout.sha256_file(a) != layout.sha256_file(b)):
+            if a.exists() and (
+                not b.exists()
+                or _hash_of(f"{COMPONENTS_DIRNAME}/{cid}.json", a)
+                != _hash_of(f"{COMPONENTS_DIRNAME}/aoi/{aoi.name}/{cid}.json", b)
+            ):
                 problems.append(f"components/aoi/{aoi.name}/{cid}.json differs from components/{cid}.json")
 
     # -- scope: the guardrail and blue's evasive-only invariant are present --
@@ -252,7 +267,7 @@ def verify_completed(lay: layout.Layout, sid: str, *, aoi_name: str | None = Non
         changed = sorted(set(now["files"].items()) ^ set((recorded.get("files") or {}).items()))
         names = sorted({f for f, _ in changed})[:10]
         problems.append(f"content hash differs from snapshot.json: changed/missing/extra {names}")
-    problems.extend(validate_tree(d, aoi or ""))
+    problems.extend(validate_tree(d, aoi or "", _file_hashes=now["files"]))
     return problems
 
 

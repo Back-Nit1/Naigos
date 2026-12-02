@@ -163,14 +163,29 @@ def verify_trace(
     pos = np.asarray(traj["pos"], dtype=np.float64)
     psi = np.asarray(traj["psi"], dtype=np.float64)
     speed = np.asarray(traj["speed"], dtype=np.float64)
-    alive = np.asarray(traj["alive"])
+    alive = np.asarray(traj["alive"], dtype=bool)
     tpos = np.asarray(traj["threat_pos"], dtype=np.float64)
     env_lock = np.asarray(traj["lock"], dtype=np.float64)
+    reached_log = np.asarray(traj["reached"], dtype=bool)
+    diverted_raw = traj.get("diverted")
+    diverted_log = np.asarray(diverted_raw, dtype=bool) if diverted_raw is not None else np.zeros_like(alive)
+    bounds_arr = np.asarray(traj.get("bounds", [0, cfg.terrain.extent_x, 0, cfg.terrain.extent_y]))
     terms = traj["terms"]
+    exposure_log = np.asarray(terms.exposure, dtype=np.float64)
+    shotdown_log = np.asarray(terms.shotdown, dtype=bool)
+    out_of_fuel_log = np.asarray(terms.out_of_fuel, dtype=bool) if cfg.resource.enabled else None
 
     S, B, _ = pos.shape
     kp = kind_params_numpy(cfg, threat_kind)
     af = cfg.airframe
+    threat_active = np.asarray(threat_active, dtype=np.float64)
+    lock_gain = kp["lock_gain"][:, None]
+    lock_decay = kp["lock_decay"][:, None]
+    lethal_range = kp["lethal_range"][:, None]
+    alt_min = kp["alt_min"][:, None]
+    alt_max = kp["alt_max"][:, None]
+    reaction_latency = kp["reaction_latency"][:, None]
+    zero_b = np.zeros(B, dtype=bool)
 
     mismatches: list[str] = []
     shoot = terr = bounds = fuel_losses = diversions = ceil = dwell_steps = 0
@@ -192,22 +207,21 @@ def verify_trace(
         pd = pd * live[None, :]
 
         lock = np.clip(
-            lock + cfg.dt * (kp["lock_gain"][:, None] * pd - kp["lock_decay"][:, None] * (1 - pd) * lock),
+            lock + cfg.dt * (lock_gain * pd - lock_decay * (1.0 - pd) * lock),
             0.0,
             1.0,
         )
         locked = lock >= cfg.detection.lock_threshold
         dwell = np.where(locked, dwell + cfg.dt, 0.0)
 
-        in_env = (slant <= kp["lethal_range"][:, None]) & (
-            (alt_agl[None, :] >= kp["alt_min"][:, None]) & (pos[s][None, :, 2] <= kp["alt_max"][:, None])
+        in_env = (slant <= lethal_range) & (
+            (alt_agl[None, :] >= alt_min) & (pos[s][None, :, 2] <= alt_max)
         )
-        firing = in_env & locked & (dwell >= kp["reaction_latency"][:, None])
+        firing = in_env & locked & (dwell >= reaction_latency)
 
         # --- independent recomputation of the hard constraints -----------------
         terr_v = (alt_agl < af.floor_agl) & live
-        box = np.asarray(traj.get("bounds", [0, cfg.terrain.extent_x, 0, cfg.terrain.extent_y]))
-        box = box[s] if box.ndim == 2 else box
+        box = bounds_arr[s] if bounds_arr.ndim == 2 else bounds_arr
         oob_v = (
             (pos[s][:, 0] < box[0])
             | (pos[s][:, 0] > box[1])
@@ -220,14 +234,14 @@ def verify_trace(
         ceil += int(ceil_v.sum())
         dwell_steps += int(dwell_v.sum())
 
-        now_alive = np.asarray(alive[s], dtype=bool)
+        now_alive = alive[s]
         died = prev_alive & ~now_alive
-        dry_v = np.asarray(terms.out_of_fuel[s], dtype=bool) if cfg.resource.enabled else np.zeros(B, bool)
-        divert_v = np.asarray(traj.get("diverted", np.zeros_like(alive))[s], dtype=bool) & ~diverted
+        dry_v = out_of_fuel_log[s] if out_of_fuel_log is not None else zero_b
+        divert_v = diverted_log[s] & ~diverted
         if cfg.resource.enabled:
             # Exclusive first outcome, same precedence as env.resource.OUTCOME_PRECEDENCE
             # (shot > terrain > bounds > fuel); raw simultaneous flags are kept as evidence.
-            killed_by_fire = np.asarray(terms.shotdown[s], dtype=bool) & live
+            killed_by_fire = shotdown_log[s] & live
             terr_x = terr_v & ~killed_by_fire
             oob_x = oob_v & ~killed_by_fire & ~terr_x
             dry_x = dry_v & ~killed_by_fire & ~terr_x & ~oob_x
@@ -251,24 +265,24 @@ def verify_trace(
                 mismatches.append(f"t={s} agent={b}: logged shootdown with no firing solution")
 
         # cross-check the env's own reported quantities
-        err = np.abs(np.max(pd, axis=0) - np.asarray(terms.exposure[s], dtype=np.float64))
+        err = np.abs(np.max(pd, axis=0) - exposure_log[s])
         err = np.where(live, err, 0.0)
         max_pd_err = max(max_pd_err, float(err.max()))
         if err.max() > tol:
             mismatches.append(f"t={s}: exposure mismatch, max |dpd|={err.max():.3e} > tol")
 
-        lock_err = np.abs(lock - env_lock[s])[:, live].max() if live.any() else 0.0
-        if lock_err > 10 * tol:
-            mismatches.append(f"t={s}: lock mismatch, max |dlock|={lock_err:.3e}")
+        if live.any():
+            lock_err = np.abs(lock - env_lock[s])[:, live].max()
+            if lock_err > 10 * tol:
+                mismatches.append(f"t={s}: lock mismatch, max |dlock|={lock_err:.3e}")
+            pd_sum += float(pd[:, live].max(axis=0).sum())
+            pd_n += int(live.sum())
 
         stall_v = (speed[s] < af.v_stall - 1e-3) & live
         if stall_v.any():
             mismatches.append(f"t={s}: airspeed below stall on agents {np.nonzero(stall_v)[0].tolist()}")
 
-        pd_sum += float(pd[:, live].max(axis=0).sum()) if live.any() else 0.0
-        pd_n += int(live.sum())
-
-        reached = reached | np.asarray(traj["reached"][s], dtype=bool)
+        reached = reached | reached_log[s]
         diverted = diverted | divert_v
         prev_alive = now_alive
 

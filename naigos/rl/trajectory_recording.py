@@ -442,36 +442,36 @@ def to_chunk(
     ev_np = {k: np.asarray(v) for k, v in ev.items() if k != "terms"}
     cause = termination_causes(terms, ev_np, cfg.resource.enabled)
 
-    req = ev_np["action_requested"].astype(np.float32)
-    exe = ev_np["action_executed"].astype(np.float32)
-    ego = ev_np["obs_ego"].astype(np.float32)
+    req = ev_np["action_requested"].astype(np.float32, copy=False)
+    exe = ev_np["action_executed"].astype(np.float32, copy=False)
+    ego = ev_np["obs_ego"].astype(np.float32, copy=False)
     out: dict[str, np.ndarray] = {
-        "episode/id": episode.astype(np.uint64),
-        "step/index": step.astype(np.uint32),
+        "episode/id": episode.astype(np.uint64, copy=False),
+        "step/index": step.astype(np.uint32, copy=False),
         "observation/ego": ego[..., :base],
-        "observation/threats": ev_np["obs_threats"].astype(np.float32),
-        "observation/threat_mask": ev_np["obs_threat_mask"].astype(bool),
-        "observation/friends": ev_np["obs_friends"].astype(np.float32),
-        "observation/friend_mask": ev_np["obs_friend_mask"].astype(bool),
+        "observation/threats": ev_np["obs_threats"].astype(np.float32, copy=False),
+        "observation/threat_mask": ev_np["obs_threat_mask"].astype(bool, copy=False),
+        "observation/friends": ev_np["obs_friends"].astype(np.float32, copy=False),
+        "observation/friend_mask": ev_np["obs_friend_mask"].astype(bool, copy=False),
         "action/requested": req,
         "action/executed": exe,
-        "cbf/feasible": ev_np["cbf_feasible"].astype(bool),
+        "cbf/feasible": ev_np["cbf_feasible"].astype(bool, copy=False),
         "cbf/intervention_l2": np.linalg.norm(exe.astype(np.float64) - req.astype(np.float64), axis=-1).astype(np.float32),
         "constraint_cost/aircraft_loss": np.clip(
             terms["shotdown"] + terms["terrain_violation"]
             + (terms["building_collision"] if cfg.urban.enabled else 0.0)
             + terms["bounds_violation"] + terms["out_of_fuel"], 0, 1
-        ).astype(np.float32),
-        "status/alive": ev_np["alive"].astype(bool),
-        "status/reached": ev_np["reached"].astype(bool),
+        ).astype(np.float32, copy=False),
+        "status/alive": ev_np["alive"].astype(bool, copy=False),
+        "status/reached": ev_np["reached"].astype(bool, copy=False),
         "status/reset": np.asarray(reset, dtype=bool),
         "status/termination_cause": cause,
-        "resource/fuel_before": ev_np["fuel_before"].astype(np.float32),
-        "resource/fuel_after": ev_np["fuel_after"].astype(np.float32),
+        "resource/fuel_before": ev_np["fuel_before"].astype(np.float32, copy=False),
+        "resource/fuel_after": ev_np["fuel_after"].astype(np.float32, copy=False),
         "reward/diverted": terms["diverted"],
-        "resource/outcome": ev_np["outcome"].astype(np.uint8),
-        "resource/diverted": ev_np["diverted"].astype(bool),
-        "extension/route": ev_np["route"].astype(np.float32),
+        "resource/outcome": ev_np["outcome"].astype(np.uint8, copy=False),
+        "resource/diverted": ev_np["diverted"].astype(bool, copy=False),
+        "extension/route": ev_np["route"].astype(np.float32, copy=False),
         "extension/collection_iteration": np.full((t,), iteration, dtype=np.uint32),
     }
     for name in _REWARD_TERMS:
@@ -483,55 +483,55 @@ def to_chunk(
         r1 = r0 + cfg.resource.observation_dim
         out.update({
             "resource/observation": ego[..., r0:r1],
-            "resource/reserve_fuel": ev_np["reserve_fuel"].astype(np.float32),
-            "resource/initial_fuel": ev_np["initial_fuel"].astype(np.float32),
-            "resource/diversion_pos": ev_np["diversion_pos"].astype(np.float32),
-            "resource/diversion_active": ev_np["diversion_active"].astype(bool),
-            "privileged/burn_multiplier": ev_np["burn_multiplier"].astype(np.float32),
+            "resource/reserve_fuel": ev_np["reserve_fuel"].astype(np.float32, copy=False),
+            "resource/initial_fuel": ev_np["initial_fuel"].astype(np.float32, copy=False),
+            "resource/diversion_pos": ev_np["diversion_pos"].astype(np.float32, copy=False),
+            "resource/diversion_active": ev_np["diversion_active"].astype(bool, copy=False),
+            "privileged/burn_multiplier": ev_np["burn_multiplier"].astype(np.float32, copy=False),
         })
     offset = base + cfg.resource.observation_dim
     if cfg.weather.enabled or cfg.urban.enabled:
-        out["extension/cbf_reason_bits"] = ev_np["cbf_reason_bits"].astype(np.uint16)
+        out["extension/cbf_reason_bits"] = ev_np["cbf_reason_bits"].astype(np.uint16, copy=False)
     if cfg.weather.enabled:
         out.update({
             "extension/weather_observation": ego[..., offset:offset + cfg.weather.observation_dim],
-            "privileged/mean_wind_enu": ev_np["mean_wind_enu"].astype(np.float32),
-            "privileged/gust_enu": ev_np["gust_enu"].astype(np.float32),
-            "privileged/density_ratio": ev_np["density_ratio"].astype(np.float32),
-            "privileged/background_turbulence": ev_np["background_turbulence"].astype(np.float32),
-            "privileged/mechanical_turbulence": ev_np["mechanical_turbulence"].astype(np.float32),
-            "extension/air_velocity": ev_np["air_velocity"].astype(np.float32),
-            "extension/ground_velocity": ev_np["ground_velocity"].astype(np.float32),
-            "privileged/gust_before": ev_np["gust_before"].astype(np.float32),
-            "privileged/weather_stream_key": ev_np["weather_stream_key"].astype(np.uint32),
-            "privileged/weather_altitude_input": ev_np["weather_altitude_input"].astype(np.float32),
-            "privileged/weather_airspeed_input": ev_np["weather_airspeed_input"].astype(np.float32),
+            "privileged/mean_wind_enu": ev_np["mean_wind_enu"].astype(np.float32, copy=False),
+            "privileged/gust_enu": ev_np["gust_enu"].astype(np.float32, copy=False),
+            "privileged/density_ratio": ev_np["density_ratio"].astype(np.float32, copy=False),
+            "privileged/background_turbulence": ev_np["background_turbulence"].astype(np.float32, copy=False),
+            "privileged/mechanical_turbulence": ev_np["mechanical_turbulence"].astype(np.float32, copy=False),
+            "extension/air_velocity": ev_np["air_velocity"].astype(np.float32, copy=False),
+            "extension/ground_velocity": ev_np["ground_velocity"].astype(np.float32, copy=False),
+            "privileged/gust_before": ev_np["gust_before"].astype(np.float32, copy=False),
+            "privileged/weather_stream_key": ev_np["weather_stream_key"].astype(np.uint32, copy=False),
+            "privileged/weather_altitude_input": ev_np["weather_altitude_input"].astype(np.float32, copy=False),
+            "privileged/weather_airspeed_input": ev_np["weather_airspeed_input"].astype(np.float32, copy=False),
         })
         offset += cfg.weather.observation_dim
     if cfg.mission.enabled:
         out.update({
             "extension/mission_observation": ego[..., offset:offset + cfg.mission.observation_dim],
-            "extension/mission_stage_before": ev_np["mission_stage_before"].astype(np.int32),
-            "extension/mission_stage_after": ev_np["mission_stage_after"].astype(np.int32),
-            "extension/mission_dwell_before": ev_np["mission_dwell_before"].astype(np.float32),
-            "extension/mission_dwell_after": ev_np["mission_dwell_after"].astype(np.float32),
-            "privileged/mission_stage_pos": ev_np["mission_stage_pos"].astype(np.float32),
-            "privileged/mission_stage_mask": ev_np["mission_stage_mask"].astype(bool),
-            "privileged/mission_deadline_step": ev_np["mission_deadline_step"].astype(np.int32),
-            "extension/mission_outcome": ev_np["mission_outcome"].astype(np.uint8),
-            "extension/mission_completed": ev_np["mission_completed"].astype(bool),
-            "extension/mission_recovered": ev_np["mission_recovered"].astype(bool),
-            "extension/mission_failed": ev_np["mission_failed"].astype(bool),
+            "extension/mission_stage_before": ev_np["mission_stage_before"].astype(np.int32, copy=False),
+            "extension/mission_stage_after": ev_np["mission_stage_after"].astype(np.int32, copy=False),
+            "extension/mission_dwell_before": ev_np["mission_dwell_before"].astype(np.float32, copy=False),
+            "extension/mission_dwell_after": ev_np["mission_dwell_after"].astype(np.float32, copy=False),
+            "privileged/mission_stage_pos": ev_np["mission_stage_pos"].astype(np.float32, copy=False),
+            "privileged/mission_stage_mask": ev_np["mission_stage_mask"].astype(bool, copy=False),
+            "privileged/mission_deadline_step": ev_np["mission_deadline_step"].astype(np.int32, copy=False),
+            "extension/mission_outcome": ev_np["mission_outcome"].astype(np.uint8, copy=False),
+            "extension/mission_completed": ev_np["mission_completed"].astype(bool, copy=False),
+            "extension/mission_recovered": ev_np["mission_recovered"].astype(bool, copy=False),
+            "extension/mission_failed": ev_np["mission_failed"].astype(bool, copy=False),
         })
     if cfg.urban.enabled:
         out.update({
-            "extension/obstacle_clearance": ev_np["obstacle_clearance"].astype(np.float32),
-            "privileged/position_before": ev_np["pos_before"].astype(np.float32),
+            "extension/obstacle_clearance": ev_np["obstacle_clearance"].astype(np.float32, copy=False),
+            "privileged/position_before": ev_np["pos_before"].astype(np.float32, copy=False),
         })
     if "memory_before" in ev_np:
-        after = ev_np["memory_after"].astype(np.float32)
+        after = ev_np["memory_after"].astype(np.float32, copy=False)
         out.update({
-            "extension/memory_before": ev_np["memory_before"].astype(np.float32),
+            "extension/memory_before": ev_np["memory_before"].astype(np.float32, copy=False),
             "extension/memory_after": after,
             "extension/memory_reset": ~np.any(after != 0, axis=-1),
         })
@@ -568,16 +568,33 @@ class Shard:
     def add(self, arrays: Mapping[str, np.ndarray]) -> None:
         self._buf.append(dict(arrays))
         self._n += len(arrays["episode/id"])
-        while self._n >= self.chunk_steps:
-            self._flush(self.chunk_steps)
+        if self._n >= self.chunk_steps:
+            self._flush_ready()
+
+    def _flush_ready(self) -> None:
+        if len(self._buf) == 1:
+            merged = self._buf[0]
+        else:
+            names = self._buf[0].keys()
+            merged = {k: np.concatenate([b[k] for b in self._buf], axis=0) for k in names}
+        offset = 0
+        cs = self.chunk_steps
+        while self._n - offset >= cs:
+            end = offset + cs
+            self.writer.append({k: v[offset:end] for k, v in merged.items()})
+            offset = end
+        self._n -= offset
+        self._buf = [{k: v[offset:] for k, v in merged.items()}] if self._n else []
 
     def _flush(self, n: int) -> None:
-        names = self._buf[0].keys()
-        merged = {k: np.concatenate([b[k] for b in self._buf], axis=0) for k in names}
+        if len(self._buf) == 1:
+            merged = self._buf[0]
+        else:
+            names = self._buf[0].keys()
+            merged = {k: np.concatenate([b[k] for b in self._buf], axis=0) for k in names}
         self.writer.append({k: v[:n] for k, v in merged.items()})
-        rest = {k: v[n:] for k, v in merged.items()}
         self._n -= n
-        self._buf = [rest] if self._n else []
+        self._buf = [{k: v[n:] for k, v in merged.items()}] if self._n else []
 
     def finalize(self) -> dict:
         """Flush, finalize, then reopen through the reader and cross-check."""
