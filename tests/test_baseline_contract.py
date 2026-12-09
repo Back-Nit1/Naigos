@@ -38,7 +38,7 @@ def test_runtime_pytrees_only_gained_trailing_neutral_fields():
         "hmap", "bounds", "t", "key", "route", "red_scales",
     ) and EnvState._fields[-3:] == ("resource", "weather", "mission")
     assert RewardTerms._fields[:5] == ("progress", "exposure", "lock_level", "envelope_dwell", "arrived")
-    assert set(RewardTerms._fields) - {"diverted"} == set(RewardTerms._fields[:5]) | {
+    assert set(RewardTerms._fields) - {"diverted", "low_agl_dive", "step"} == set(RewardTerms._fields[:5]) | {
         "shotdown", "fuel_used", "g_excess", "terrain_violation", "ceiling_violation",
         "stall_violation", "bounds_violation", "out_of_fuel", "edge_proximity",
         "building_collision",

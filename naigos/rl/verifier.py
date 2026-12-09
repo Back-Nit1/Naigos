@@ -387,10 +387,19 @@ def _reward_cost_problems(terms, outcomes, weights: dict, reward, cost, tol: flo
         1.0,
     )
     w = weights
+    # mirror of reward.compute: lock-gated progress, escalating lock, gamma-compensated loss
+    lk = np.clip(f("lock_level"), 0.0, 1.0)
+    in_env = np.clip(f("envelope_dwell"), 0.0, 1.0)
+    gate = np.clip((1.0 - w["lock_progress_gate"] * lk) * (1.0 - in_env), 0.0, 1.0)
+    prog = np.where(f("progress") > 0.0, f("progress") * gate, f("progress"))
+    step = f("step") if hasattr(terms, "step") else np.zeros_like(lk)
+    loss_scale = np.minimum(np.exp(-np.log(w["gamma"]) * step), w["loss_discount_cap"])
     expected = (
-        w["progress"] * f("progress") / 1_000.0 + w["arrived"] * f("arrived") + w["diverted"] * f("diverted")
-        - w["exposure"] * f("exposure") - w["lock"] * f("lock_level") - w["envelope"] * f("envelope_dwell")
-        - w["aircraft_loss"] * lost - w["fuel"] * f("fuel_used") - w["g_excess"] * np.maximum(f("g_excess"), 0.0)
+        w["progress"] * prog / 1_000.0
+        + w["arrived"] * f("arrived") * (1.0 - w["arrival_lock_discount"] * lk) + w["diverted"] * f("diverted")
+        - w["exposure"] * f("exposure") - w["lock"] * (lk + w["lock_escalation"] * lk**2)
+        - w["envelope"] * f("envelope_dwell")
+        - w["aircraft_loss"] * loss_scale * lost - w["fuel"] * f("fuel_used") - w["g_excess"] * np.maximum(f("g_excess"), 0.0)
         - w["step_cost"] - w["ceiling"] * f("ceiling_violation") - w["stall"] * f("stall_violation")
         - w["edge"] * f("edge_proximity")
     )

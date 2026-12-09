@@ -110,7 +110,7 @@ def test_curriculum_moves_survival_first_then_efficiency():
     assert e_hot == 0.0 and e_cool == 1.0
     assert s_hot > s_cool  # survival weight relaxes only after survival is achieved
     assert cool.fuel > hot.fuel  # efficiency terms fade IN
-    assert cool.aircraft_loss < hot.aircraft_loss
+    assert cool.aircraft_loss == hot.aircraft_loss  # loss never anneals (reward-hacking guard)
 
 
 def test_red_curriculum_promotes_on_survival_not_on_shootdown_rate():

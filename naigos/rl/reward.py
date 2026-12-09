@@ -42,7 +42,18 @@ class RewardWeights:
     # terrain=50 against shotdown=200 the policy learned to dive into a ridge to
     # break radar lock -- crashing was literally cheaper than being seen. A
     # loss is a loss; the reward must not rank them.
-    aircraft_loss: float = 300.0  # terminal; ALSO in the CMDP cost channel
+    # Terminal; ALSO in the CMDP cost channel. Must dominate everything a
+    # charge can bank (progress ~300 + dwell-free route), so a suicide charge at
+    # any point of the route is worse than surviving. It is NOT scaled by the
+    # curriculum, and is inflated by gamma**-t (capped) so its PRESENT VALUE at
+    # gamma<1 does not decay below the progress already banked.
+    aircraft_loss: float = 700.0
+    gamma: float = 0.995  # must match PPO gamma for the loss compensation
+    loss_discount_cap: float = 4.0
+    # progress is not paid while tracked: scaled by (1 - lock_level), zero in an envelope
+    lock_progress_gate: float = 1.0
+    lock_escalation: float = 2.0  # lock penalty * (1 + escalation * lock_level)
+    arrival_lock_discount: float = 0.5
 
     # --- task ---
     progress: float = 2.0  # per km closed on the objective
@@ -63,6 +74,9 @@ class RewardWeights:
     edge: float = 4.0  # ramps in over the last 10 km before the map boundary.
     # MEASURED: at 1.5 the policy still traded 29% of sorties for leaving the
     # map -- the ramp has to outweigh the exposure it is dodging, not just exist.
+    # Negative weight added directly to reward: penalizes low-altitude steep
+    # panic dives (negative vertical velocity / -z dive near terrain).
+    low_agl_dive: float = -2.0
 
     def scaled(self, survival_w: float, efficiency_w: float) -> "RewardWeights":
         """Apply the two curriculum dials."""
@@ -72,7 +86,8 @@ class RewardWeights:
             exposure=self.exposure * s,
             lock=self.lock * s,
             envelope=self.envelope * s,
-            aircraft_loss=self.aircraft_loss * s,
+            # aircraft_loss deliberately NOT scaled: loss must always dominate.
+            low_agl_dive=self.low_agl_dive * s,
             fuel=self.fuel * e,
             g_excess=self.g_excess * e,
             step_cost=self.step_cost * e,
@@ -107,14 +122,25 @@ def aircraft_lost(terms: RewardTerms) -> jnp.ndarray:
 
 def compute(terms: RewardTerms, w: RewardWeights, alive_mask=None) -> jnp.ndarray:
     """Per-agent scalar reward, shape (B,)."""
+    low_agl_dive = getattr(terms, "low_agl_dive", 0.0)
+    lock_level = jnp.clip(terms.lock_level, 0.0, 1.0)
+    in_env = jnp.clip(terms.envelope_dwell, 0.0, 1.0)
+    # Forward progress is paid only while untracked; none inside a lethal
+    # envelope while locked. Backtracking is never discounted.
+    gate = (1.0 - w.lock_progress_gate * lock_level) * (1.0 - in_env)
+    gate = jnp.clip(gate, 0.0, 1.0)
+    prog = jnp.where(terms.progress > 0.0, terms.progress * gate, terms.progress)
+    step = getattr(terms, "step", 0.0)
+    loss_scale = jnp.minimum(jnp.exp(-jnp.log(w.gamma) * step), w.loss_discount_cap)
     r = (
-        w.progress * (terms.progress / 1_000.0)  # per km
-        + w.arrived * terms.arrived
+        w.progress * (prog / 1_000.0)  # per km
+        + w.arrived * terms.arrived * (1.0 - w.arrival_lock_discount * lock_level)
         + w.diverted * terms.diverted
         - w.exposure * terms.exposure
-        - w.lock * terms.lock_level
+        - w.lock * (lock_level + w.lock_escalation * lock_level**2)
         - w.envelope * terms.envelope_dwell
-        - w.aircraft_loss * aircraft_lost(terms)
+        - w.aircraft_loss * loss_scale * aircraft_lost(terms)
+        + w.low_agl_dive * low_agl_dive
         - w.fuel * terms.fuel_used
         - w.g_excess * jnp.maximum(terms.g_excess, 0.0)
         - w.step_cost

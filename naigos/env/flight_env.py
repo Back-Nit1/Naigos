@@ -103,6 +103,8 @@ class RewardTerms(NamedTuple):
     out_of_fuel: jax.Array  # (B,)
     edge_proximity: jax.Array  # (B,) 0 inside, ramps to 1 at the map boundary
     building_collision: jax.Array  # (B,) evidence-grade structure impact
+    low_agl_dive: jax.Array = 0.0  # (B,) low-altitude steep-dive CFIT risk
+    step: jax.Array = 0.0  # (B,) step index, for gamma-compensated terminal loss
 
 
 class NaigosEnv:
@@ -226,7 +228,11 @@ class NaigosEnv:
         objective = jnp.concatenate([obj_xy, (g_obj + 1_000.0)[:, None]], axis=-1)
 
         corridor = jnp.stack([jnp.mean(start, axis=0), jnp.mean(objective, axis=0)], axis=0)
-        tstate = threats_mod.spawn(k_thr, cfg, hmap, corridor, red_scales)
+        tstate = threats_mod.spawn(
+            k_thr, cfg, hmap, corridor, red_scales,
+            blue_pos=start,
+            spawn_threat_clearance_m=cfg.spawn_threat_clearance_m,
+        )
 
         to_obj = objective - start
         air, resource = resource_mod.initial_state(cfg, key, hmap, start, objective, bounds)
@@ -663,11 +669,23 @@ class NaigosEnv:
             alive = alive & ~dry
         reached = state.reached | arrive
 
+        vz = air.speed * jnp.sin(air.gamma)
+        dive_rate = jnp.maximum(-vz, 0.0)
+        clearance = jnp.maximum(alt_agl - cfg.airframe.floor_agl, 1.0)
+        tti = clearance / jnp.maximum(dive_rate, 1e-3)
+        tti_risk = jnp.clip((12.0 - tti) / 12.0, 0.0, 1.0)
+        low_agl_dive = jnp.where(
+            ~frozen & alive & (alt_agl < 600.0) & (dive_rate > 10.0),
+            tti_risk * jnp.clip(dive_rate / 40.0, 0.0, 1.5),
+            0.0,
+        )
+
         terms = RewardTerms(
             progress=jnp.where(frozen, 0.0, state.prev_dist - dist),
             exposure=jnp.max(pd, axis=0),
-            lock_level=jnp.max(lock, axis=0),
-            envelope_dwell=jnp.max(in_env * (lock > 0.05), axis=0) * live,
+            lock_level=jnp.max(lock, axis=0) * live,
+            # summed over threats (overlapping envelopes cost more), clipped
+            envelope_dwell=jnp.clip(jnp.sum(in_env * (lock > 0.05), axis=0), 0.0, 3.0) * live,
             arrived=arrive.astype(jnp.float32),
             diverted=diverted_now.astype(jnp.float32),
             shotdown=shot.astype(jnp.float32),
@@ -680,6 +698,8 @@ class NaigosEnv:
             out_of_fuel=dry.astype(jnp.float32),
             edge_proximity=jnp.where(frozen, 0.0, edge),
             building_collision=building_hit.astype(jnp.float32),
+            low_agl_dive=low_agl_dive,
+            step=jnp.full((cfg.n_blue,), state.t, dtype=jnp.float32),
         )
 
         t = state.t + 1
@@ -802,6 +822,60 @@ class NaigosEnv:
         obj_xy = jnp.where(legacy, obj_legacy, obj_route)
 
         g_s = terrain_mod.sample_height(state.hmap, cfg.terrain, start_xy[:, 0], start_xy[:, 1])
+        start_default = jnp.concatenate([start_xy, (g_s + 2_500.0)[:, None]], axis=-1)
+
+        # If any active lethal threat covers the default respawn point (within
+        # eff_lethal + spawn_threat_clearance_m), pick the safest of 5 evenly
+        # spaced lateral candidates along the spawn line in the inset box.
+        tparams = threats_mod.per_threat_params(cfg, state.threats.kind, state.red_scales)
+        eff_lethal = tparams["lethal_range"]
+        lethal_active = state.threats.active & (eff_lethal > 0.0)
+        slant_default = jnp.linalg.norm(
+            state.threats.pos[:, None, :] - start_default[None, :, :], axis=-1
+        )
+        unsafe = jnp.any(
+            lethal_active[:, None] & (slant_default <= (eff_lethal[:, None] + cfg.spawn_threat_clearance_m)),
+            axis=0,
+        )
+
+        # 5 evenly spaced lateral candidates along the legacy or route spawn line
+        cand_legacy = jnp.stack(
+            [
+                jnp.full((5,), x0 + inset * w),
+                y0 + jnp.linspace(1.5 * inset, 1.0 - 1.5 * inset, 5) * h,
+            ],
+            axis=-1,
+        )
+        sx0, sx1 = x0 + inset * w, x1 - inset * w
+        sy0, sy1 = y0 + inset * h, y1 - inset * h
+        cx, cy = 0.5 * (sx0 + sx1), 0.5 * (sy0 + sy1)
+        a_half, b_half = 0.5 * (sx1 - sx0), 0.5 * (sy1 - sy0)
+        m_half = jnp.minimum(a_half, b_half)
+        reach_half = jnp.maximum(a_half, b_half)
+        bearing = state.route[0]
+        dx_r, dy_r = jnp.cos(bearing), jnp.sin(bearing)
+        nx_r, ny_r = -dy_r, dx_r
+        cand_offs = jnp.linspace(-1.0, 1.0, 5) * (cfg.route_lateral_frac * m_half)
+        cpx, cpy = cx + cand_offs * nx_r, cy + cand_offs * ny_r
+        inv_xr = 1.0 / jnp.where(jnp.abs(dx_r) < 1e-9, 1e-9, dx_r)
+        inv_yr = 1.0 / jnp.where(jnp.abs(dy_r) < 1e-9, 1e-9, dy_r)
+        tx0_r, tx1_r = (sx0 - cpx) * inv_xr, (sx1 - cpx) * inv_xr
+        ty0_r, ty1_r = (sy0 - cpy) * inv_yr, (sy1 - cpy) * inv_yr
+        t_in_r = jnp.maximum(jnp.minimum(tx0_r, tx1_r), jnp.minimum(ty0_r, ty1_r))
+        t_s_r = jnp.maximum(t_in_r, -reach_half)
+        cand_route = jnp.stack([cpx + t_s_r * dx_r, cpy + t_s_r * dy_r], axis=-1)
+
+        cand_xy = jnp.where(legacy, cand_legacy, cand_route)
+        g_cand = terrain_mod.sample_height(state.hmap, cfg.terrain, cand_xy[:, 0], cand_xy[:, 1])
+        cand_pos = jnp.concatenate([cand_xy, (g_cand + 2_500.0)[:, None]], axis=-1)
+        cand_slant = jnp.linalg.norm(
+            state.threats.pos[:, None, :] - cand_pos[None, :, :], axis=-1
+        )
+        cand_margins = jnp.where(lethal_active[:, None], cand_slant - eff_lethal[:, None], jnp.inf)
+        best_idx = jnp.argmax(jnp.min(cand_margins, axis=0))
+
+        start_xy = jnp.where(unsafe[:, None], cand_xy[best_idx][None, :], start_xy)
+        g_s = jnp.where(unsafe, g_cand[best_idx], g_s)
         g_o = terrain_mod.sample_height(state.hmap, cfg.terrain, obj_xy[:, 0], obj_xy[:, 1])
         start = jnp.concatenate([start_xy, (g_s + 2_500.0)[:, None]], axis=-1)
         objective = jnp.concatenate([obj_xy, (g_o + 1_000.0)[:, None]], axis=-1)
@@ -882,7 +956,11 @@ class NaigosEnv:
         # and the play area itself is kept. Threats may land outside the box on
         # purpose: an emitter past the border still sees in.
         corridor = jnp.stack([jnp.mean(state.air.pos, axis=0), jnp.mean(state.objective, axis=0)], axis=0)
-        tstate = threats_mod.spawn(k_thr, self.cfg, state.hmap, corridor, state.red_scales)
+        tstate = threats_mod.spawn(
+            k_thr, self.cfg, state.hmap, corridor, state.red_scales,
+            blue_pos=state.air.pos,
+            spawn_threat_clearance_m=self.cfg.spawn_threat_clearance_m,
+        )
         return state._replace(
             threats=tstate,
             lock=jnp.zeros_like(state.lock),
