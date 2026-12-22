@@ -162,7 +162,8 @@ uv run python -m naigos.demo.replay --checkpoint runs/theatre/ckpt_001000
 ```
 
 Each run records its configuration, device and throughput next to its
-checkpoints. Modal GPU training is wired up but **no GPU run has happened yet**;
+checkpoints. Modal GPU training is in the process of being brought into use on a rented A100
+GPU; **no GPU run has completed yet**;
 see [docs/TRAINING.md](docs/TRAINING.md#train-it-on-a-modal-gpu).
 
 ### Test it
@@ -181,7 +182,8 @@ The table above is the only published trained-policy result.
 | Modelled or assumed | Threat envelopes are generic abstractions. Manoeuvre g-limit is assumed |
 | Built, no trained result | Diverse routes, recurrent (GRU) actor, fuel and resource world, weather and urban physics, multi-seed protocol, Qwen route-intent planner |
 | Not implemented | Learned red team / self-play |
-| Not yet run | Modal GPU training and the scheduled pipeline |
+| In progress | Modal GPU training on a rented A100 |
+| Not yet run | The scheduled pipeline |
 
 ## Guardrail
 
