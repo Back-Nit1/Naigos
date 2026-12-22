@@ -136,6 +136,24 @@ def _fsync_directory(path: Path) -> None:
         os.close(fd)
 
 
+def _link_once(temp: Path, path: Path) -> None:
+    """Publish ``temp`` as ``path``, never replacing an existing file.
+
+    A hard link does that atomically. Cloud disks (Modal Volumes) refuse hard
+    links, so there we check and rename instead.
+    """
+    try:
+        os.link(temp, path)
+    except FileExistsError:
+        raise
+    except OSError:
+        # ponytail: check-then-rename is not atomic. Fine while each run folder
+        # has one writer (the run's writer lock); needs a real lock otherwise.
+        if path.exists():
+            raise FileExistsError(path) from None
+        os.replace(temp, path)
+
+
 def _write_once_bytes(path: Path, payload: bytes) -> None:
     """Publish bytes without ever replacing an existing path.
 
@@ -152,7 +170,7 @@ def _write_once_bytes(path: Path, payload: bytes) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         try:
-            os.link(temp, path)
+            _link_once(temp, path)
         except FileExistsError as exc:
             raise ImmutableDatasetError(f"refusing to replace immutable {path}") from exc
         _fsync_directory(path.parent)
@@ -823,7 +841,7 @@ class TrajectoryWriter:
                 fh.flush()
                 os.fsync(fh.fileno())
             try:
-                os.link(temp, payload_path)
+                _link_once(temp, payload_path)
             except FileExistsError as exc:
                 raise ImmutableDatasetError(f"chunk {index} was concurrently committed") from exc
             _fsync_directory(chunks_dir)
