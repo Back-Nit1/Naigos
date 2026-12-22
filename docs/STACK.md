@@ -431,7 +431,7 @@ invariant. `modal_train.py`'s offline image is unchanged. No Modal image install
 | weekly | `0 10 * * 0` (10:00 Sunday) | the latest nightly candidate was eligible or promoted |
 
 Profiles default to `short` (nightly, 200 iterations) and `short` with 600
-iterations (weekly), on the `NAIGOS_MODAL_GPU` card (A10G), each capped by a
+iterations (weekly), on the `NAIGOS_MODAL_GPU` card (A100), each capped by a
 4 h timeout (`NAIGOS_PIPELINE_TRAIN_TIMEOUT_S`). Retries are zero everywhere; a
 failed stage waits for an operator. **No GPU run has happened yet**, so there is
 no measured cost per candidate; the first nightly's `perf.json` is where that

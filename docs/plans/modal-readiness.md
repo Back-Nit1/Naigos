@@ -67,7 +67,7 @@ export COMMIT=$(git rev-parse --short HEAD); echo $COMMIT
   tests/test_run_status.py tests/test_pipeline_cli.py tests/test_resume.py -q   # all green
 ```
 
-**0. Price and ceiling [you].** In the Modal dashboard set a workspace spend limit you can afford to lose, and write down today's per-second A10G, CPU-core and GiB rates from modal.com/pricing. They are inputs to section 5; this repo does not hard-code a price. Assumption, not measured: Modal bills GPU, CPU and memory separately.
+**0. Price and ceiling [you].** In the Modal dashboard set a workspace spend limit you can afford to lose, and write down today's per-second A100, CPU-core and GiB rates from modal.com/pricing. They are inputs to section 5; this repo does not hard-code a price. Assumption, not measured: Modal bills GPU, CPU and memory separately.
 
 **1. Authenticate [you].**
 ```bash
@@ -100,7 +100,7 @@ python scripts/modal_runs.py fetch  smoke-$COMMIT --dest runs/modal
 python scripts/modal_runs.py verify runs/modal/smoke-$COMMIT    # last line must be "OK:"
 python scripts/modal_runs.py list /                             # .smoke_ok is at the Volume root
 ```
-Read from the manifest: resolved jax/flax/optax versions (compare with O6), `actual_backend` is `gpu`, device kind is A10G.
+Read from the manifest: resolved jax/flax/optax versions (compare with O6), `actual_backend` is `gpu`, device kind is A100.
 
 **6. Short run** (only after the stop conditions in section 4 pass).
 ```bash

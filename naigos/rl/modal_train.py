@@ -112,11 +112,11 @@ def verify_image_source(requested: dict, environ=None) -> dict:
 # All four are explicit because all four cost money, and because a default that
 # is not written down is a default nobody reviews.
 #
-# GPU: A10G, the cheapest current-generation card that fits the model, chosen
-# because the bottleneck is expected to be the batched environment rollout
-# rather than matmul width -- a hypothesis the first run's `perf.json` will
-# confirm or refute, at which point this is the number to revisit.
-GPU_KIND = os.environ.get("NAIGOS_MODAL_GPU", "A10G")
+# GPU: A100, the card being rented for training. The bottleneck is expected to
+# be the batched environment rollout rather than matmul width -- a hypothesis
+# the first run's `perf.json` will confirm or refute, at which point this is the
+# number to revisit.
+GPU_KIND = os.environ.get("NAIGOS_MODAL_GPU", "A100")
 GPU_COUNT = 1
 CPU_CORES = float(os.environ.get("NAIGOS_MODAL_CPU_CORES", "4"))
 MEMORY_MIB = int(os.environ.get("NAIGOS_MODAL_MEMORY_MIB", str(16 * 1024)))

@@ -29,7 +29,7 @@ What runs where:
 
 Budget and safety defaults (environment variables are read at deploy time):
 
-  ``NAIGOS_MODAL_GPU``                 A10G      same variable as modal_train.py
+  ``NAIGOS_MODAL_GPU``                 A100      same variable as modal_train.py
   ``NAIGOS_PIPELINE_TRAIN_TIMEOUT_S``  4 h       hard ceiling per candidate
   ``NAIGOS_PIPELINE_EVAL_TIMEOUT_S``   1 h
   ``NAIGOS_PIPELINE_BLOCK_NETWORK``    1         set 0 only if Modal Dict access
@@ -66,7 +66,7 @@ VOLUME_NAME = "naigos-runs"          # the same Volume as modal_train.py, under 
 LEASE_DICT_NAME = "naigos-pipeline-leases"
 VOL_MOUNT = "/vol"
 
-GPU_KIND = os.environ.get("NAIGOS_MODAL_GPU", "A10G")
+GPU_KIND = os.environ.get("NAIGOS_MODAL_GPU", "A100")
 TRAIN_TIMEOUT_S = int(os.environ.get("NAIGOS_PIPELINE_TRAIN_TIMEOUT_S", 4 * 3600))
 EVAL_TIMEOUT_S = int(os.environ.get("NAIGOS_PIPELINE_EVAL_TIMEOUT_S", 3600))
 BLOCK_NETWORK = os.environ.get("NAIGOS_PIPELINE_BLOCK_NETWORK", "1") != "0"
