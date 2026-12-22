@@ -90,7 +90,7 @@ class RewardTerms(NamedTuple):
     progress: jax.Array  # (B,) metres closed on the objective this step
     exposure: jax.Array  # (B,) max detection probability against this aircraft
     lock_level: jax.Array  # (B,) max track quality against this aircraft
-    envelope_dwell: jax.Array  # (B,) 1 if inside any lethal envelope
+    envelope_dwell: jax.Array  # (B,) lethal envelopes it is inside, 0..3
     arrived: jax.Array  # (B,) 1 on the step the objective is reached
     diverted: jax.Array  # (B,) 1 on the step an L1 recovery gate is reached
     shotdown: jax.Array  # (B,) 1 on the step the aircraft is killed

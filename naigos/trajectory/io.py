@@ -318,7 +318,7 @@ def _validate_core_semantics(arrays: Mapping[str, np.ndarray]) -> None:
         raise SchemaError("cbf/intervention_l2 must equal ||action/executed-action/requested||_2")
 
     bounded_reward_fields = (
-        "exposure", "lock_level", "envelope_dwell", "arrived", "shotdown",
+        "exposure", "lock_level", "arrived", "shotdown",
         "terrain_violation", "ceiling_violation", "stall_violation",
         "bounds_violation", "out_of_fuel", "edge_proximity",
     )
@@ -328,6 +328,10 @@ def _validate_core_semantics(arrays: Mapping[str, np.ndarray]) -> None:
         value = arrays[f"reward/{short_name}"]
         if np.any(value < 0) or np.any(value > 1):
             raise SchemaError(f"reward/{short_name} must be in [0,1]")
+    # Not a yes/no flag: the env counts overlapping lethal envelopes, capped at 3.
+    dwell = arrays["reward/envelope_dwell"]
+    if np.any(dwell < 0) or np.any(dwell > 3):
+        raise SchemaError("reward/envelope_dwell must be in [0,3]")
     if np.any(arrays["reward/fuel_used"] < 0) or np.any(arrays["reward/g_excess"] < 0):
         raise SchemaError("reward/fuel_used and reward/g_excess cannot be negative")
 
