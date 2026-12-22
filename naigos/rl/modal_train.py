@@ -21,10 +21,9 @@ debugging the image. It is NOT the detached path: closing the laptop kills it.
 Detachment comes from a *deployed* function plus `.spawn()`, which puts the call
 in Modal's queue and returns a call id that outlives the client entirely.
 
-NO GPU RUN HAS HAPPENED YET, so this repo contains no GPU throughput number and
-no speedup claim. Every measured number in it comes from CPU. What changed is
-that the instrumentation which would produce such a number now exists and is
-written to `perf.json` on the Volume: device, first-iteration compile time,
+Only smoke runs have happened on a GPU, too small to say anything about speed,
+so this repo makes no speedup claim. A real run's numbers are written to
+`perf.json` on the Volume: device, first-iteration compile time,
 steady-state seconds per iteration, env-steps/s, recompile cost and peak device
 memory. `scripts/modal_runs.py verify` refuses to call a run a GPU run if
 `perf.json` says the backend was CPU. See next-steps.md C-1.

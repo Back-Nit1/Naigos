@@ -163,7 +163,8 @@ uv run python -m naigos.demo.replay --checkpoint runs/theatre/ckpt_001000
 
 Each run records its configuration, device and throughput next to its
 checkpoints. Modal GPU training is in the process of being brought into use on a rented A100
-GPU; **no GPU run has completed yet**;
+GPU. Only a tiny smoke test has run there so far, so there is **no GPU training
+result yet**;
 see [docs/TRAINING.md](docs/TRAINING.md#train-it-on-a-modal-gpu).
 
 ### Test it
