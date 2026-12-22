@@ -25,7 +25,13 @@ from naigos.rl.ppo import Learner, PPOConfig, greedy_policy, init_learner
 from naigos.rl.red_team import RedCurriculum
 from naigos.rl.reward import RewardCurriculum, RewardWeights
 
-SHIPPED = Path(__file__).resolve().parents[1] / "checkpoints" / "theatre_1000"
+def _resolve_ckpt() -> Path | None:
+    try:
+        return ck.resolve_dynamic_checkpoint("auto")
+    except FileNotFoundError:
+        return None
+
+
 CFG = EnvConfig(
     n_blue=2, n_threat=4, n_threat_active=0, k_threat_obs=2, k_friend_obs=1, max_steps=6,
     detection=DetectionConfig(los_samples=8), terrain=TerrainConfig(nx=16, ny=16, cell=1_000.0),
@@ -66,13 +72,15 @@ def test_learner_checkpoint_pytree_is_unchanged_and_holds_no_env_state(tmp_path)
         np.testing.assert_array_equal(a, b)
 
 
-@pytest.mark.skipif(not SHIPPED.exists(), reason="shipped checkpoint not present")
 def test_shipped_baseline_checkpoint_runs_on_the_amended_runtime():
-    blob = ck.load(SHIPPED)
+    ckpt = _resolve_ckpt()
+    if ckpt is None or not ckpt.exists():
+        pytest.skip("no dynamic checkpoint present")
+    blob = ck.load(ckpt)
     assert ck.environment_model_from_blob(blob) == RESOURCE_WORLD_BASELINE
     cfg = env_config_from_blob(blob, n_blue=2, n_threat=8, n_threat_active=4, max_steps=6)
-    ck.require_environment_compatible(blob, cfg, SHIPPED)
-    ck.require_actor_ego_dim(blob["actor"], cfg, SHIPPED)
+    ck.require_environment_compatible(blob, cfg, ckpt)
+    ck.require_actor_ego_dim(blob["actor"], cfg, ckpt)
     assert cfg.resource.model == RESOURCE_WORLD_BASELINE
     final, traj = NaigosEnv(cfg).rollout(jax.random.PRNGKey(0), greedy_policy(blob["actor"], cfg))
     assert bool(jnp.isfinite(final.air.pos).all()) and traj["pos"].shape[0] == cfg.max_steps

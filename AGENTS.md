@@ -63,3 +63,23 @@ Before modifying `naigos/demo/live.py`, `naigos/demo/assets/cesium.html`, or
 6. **Tests & local launcher:** Run `pytest tests/test_live_resilience.py` alongside
    `tests/test_vision_csar.py` and `tests/test_visual_fidelity.py`. Launch Tehran
    locally with `./scripts/run_tehran_live.sh` (pass `--port 8766` if `8765` is busy).
+
+## Follow-up: terrain-masking maneuver safety
+
+User-requested investigation backlog; record findings before proposing changes.
+This note does not authorize implementation in files owned by other agents.
+
+Investigate whether a maneuver intended to hide behind terrain remains
+recoverable, considering:
+
+- Terrain rise along the projected flight path, rather than only current AGL.
+- Aircraft speed and descent rate.
+- Actuator response and the time/distance needed to arrest descent and climb.
+- Turning radius and available horizontal maneuvering room.
+- Whether the proposed terrain actually obstructs the threat's radar LOS.
+
+Compare the information available to the policy with the optional CBF filter's
+checks. Evaluate near-ridge descents and pull-outs across speeds, terrain slopes,
+and decision intervals; report minimum clearance, terrain losses, and filter
+infeasibility. Distinguish measured simulator behavior from real-aircraft safety
+claims. The configured AGL loss threshold alone is not a safe-flight guarantee.

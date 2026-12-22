@@ -254,7 +254,9 @@ def test_the_city_layer_is_bounded_attributed_and_tag_free():
 
 
 def test_the_scene_says_notional_and_zero_shot():
-    ck = scenario.checkpoint_theatre(REPO / "checkpoints" / "theatre_1000")
+    from naigos.rl.checkpoint import resolve_dynamic_checkpoint
+
+    ck = scenario.checkpoint_theatre(resolve_dynamic_checkpoint("auto"))
     p = presentation.resolve(AOI, "urban-presentation", ambience="conflict_ambience",
                              visual_seed=3, checkpoint=ck)
     f = p.scene_fields()

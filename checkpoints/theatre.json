@@ -1,40 +1,18 @@
 {
-  "theatre": "owens_valley",
-  "utm_epsg": 32611,
-  "bbox_wgs84": [
-    -118.95,
-    36.55,
-    -117.85,
-    37.75
+  "theatre": "multi:tehran_basin+owens_valley+dubai_urban+mecca_urban",
+  "theatres": [
+    "tehran_basin",
+    "owens_valley",
+    "dubai_urban",
+    "mecca_urban"
   ],
-  "grid": "66x89 @ 1500 m = 97.5 x 132.0 km",
-  "relief_m": [
-    344.96502685546875,
-    4077.4189453125
-  ],
-  "threat_classes": [
-    "long_range_surveillance",
-    "medium_sam_acquisition",
-    "short_range_point_defense",
-    "mobile_short_range",
-    "interceptor_seeker"
-  ],
-  "effective_earth_k": 1.2562,
-  "component_generated_at": {
-    "env.aoi": "2026-09-08T07:01:45Z",
-    "data.terrain_dem": "2026-09-08T07:01:45Z",
-    "data.airfields": "2026-09-08T07:01:46Z",
-    "data.atmosphere": "2026-09-08T07:01:46Z",
-    "data.flight_envelope": "2026-09-08T07:01:46Z",
-    "model.detection": "2026-09-08T07:01:46Z"
-  },
-  "assumptions": {
-    "n_max_g": 5.0,
-    "roc_max_ms": 120.0,
-    "gamma_max_rad": 0.52,
-    "measured_civil_climb_p95_ms": "13.3 (OpenSky) -- NOT used; see ASSUMED_CLIMB_RATE_MS",
-    "floor_agl_m": 30.0,
-    "fuel_kg": 3000.0,
-    "lock_dynamics": "derived from radar scan period; not in any component spec"
-  }
+  "checkpoint": "latest",
+  "iter": 160,
+  "obs_edge_features": true,
+  "route_mode": "diverse",
+  "map_randomize": true,
+  "spawn_threat_clearance_m": 3000.0,
+  "agent_notes": [
+    "Panic diving caused frequent CFIT (~18 s into lethal weapon range): policies learned to dive steeply to hide from radar, where severe turbulence and vertical inertia made pulling out of negative vertical velocity (negative Y / -z dive) very difficult. Reward shaping now penalizes low-altitude steep dives (low_agl_dive) and spawn separation prevents immediate lethal-envelope spawns."
+  ]
 }

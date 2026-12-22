@@ -481,6 +481,7 @@ class EnvConfig:
     # it could not escape. Anything geometric has to scale with the map.
     spawn_inset_frac: float = 0.10  # start/objective distance from the x edges
     edge_margin_frac: float = 0.06  # boundary ramp width, fraction of min extent
+    spawn_threat_clearance_m: float = 3_000.0  # extra safety buffer beyond each threat's effective lethal range
 
     @property
     def edge_margin(self) -> float:

@@ -198,17 +198,22 @@ def test_live_run_loop_resets_recurrent_memory_on_world_reroll():
 # ------------------------------------------------------------------ server ---
 def test_live_frames_are_wellformed_and_geolocated(theatre):
     """Drive the Simulation directly -- no socket, no thread, no flake."""
-    from pathlib import Path
-
     from naigos.demo.live import Simulation
-    from naigos.rl.checkpoint import load as load_checkpoint
+    from naigos.rl.checkpoint import (
+        load as load_checkpoint,
+        obs_config_from_blob,
+        resolve_dynamic_checkpoint,
+    )
     from naigos.rl.ppo import greedy_policy
 
-    ckpt = Path("checkpoints/theatre_1000")
-    if not ckpt.exists():
-        pytest.skip("no shipped checkpoint")
+    try:
+        ckpt = resolve_dynamic_checkpoint("auto")
+    except FileNotFoundError:
+        pytest.skip("no dynamic checkpoint")
     cfg, hmap, notes = theatre
-    params = load_checkpoint(ckpt)["actor"]
+    blob = load_checkpoint(ckpt)
+    cfg = cfg.replace(**obs_config_from_blob(blob))
+    params = blob["actor"]
     sim = Simulation(
         env=NaigosEnv(cfg, hmap=hmap),
         policy=greedy_policy(params, cfg),
@@ -234,19 +239,24 @@ def test_live_frames_are_wellformed_and_geolocated(theatre):
 
 
 def test_scene_payload_is_serialisable_and_complete(theatre):
-    from pathlib import Path
-
     from naigos.demo.live import Simulation
-    from naigos.rl.checkpoint import load as load_checkpoint
+    from naigos.rl.checkpoint import (
+        load as load_checkpoint,
+        obs_config_from_blob,
+        resolve_dynamic_checkpoint,
+    )
     from naigos.rl.ppo import greedy_policy
 
-    ckpt = Path("checkpoints/theatre_1000")
-    if not ckpt.exists():
-        pytest.skip("no shipped checkpoint")
+    try:
+        ckpt = resolve_dynamic_checkpoint("auto")
+    except FileNotFoundError:
+        pytest.skip("no dynamic checkpoint")
     cfg, hmap, notes = theatre
+    blob = load_checkpoint(ckpt)
+    cfg = cfg.replace(**obs_config_from_blob(blob))
     sim = Simulation(
         env=NaigosEnv(cfg, hmap=hmap),
-        policy=greedy_policy(load_checkpoint(ckpt)["actor"], cfg),
+        policy=greedy_policy(blob["actor"], cfg),
         georef=GeoRef(**notes["georef"]),
         reroll_s=0.0,
     )

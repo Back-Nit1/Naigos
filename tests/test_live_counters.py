@@ -158,3 +158,148 @@ def test_an_outcome_on_the_reroll_step_belongs_to_the_layout_active_during_it():
     assert cur["sim_seconds"] == pytest.approx(2 * dt)
     # and the cumulative counters saw both, exactly as before
     assert (d["objectives_reached"], d["shot_down"]) == (1, 1)
+
+
+# --- First-wave & in-flight unbiased early counters -----------------------------------------
+
+
+def test_first_wave_stays_none_while_early_losses_occur_and_survivors_are_in_flight():
+    c = live.Counters(sorties=6)
+    c.start_wave(6)
+    # Two early shootdowns happen before the 4 surviving aircraft reach the objective.
+    c.record(shot_down=2, first_wave_lost=2)
+    c.sorties += 2  # respawns launched for the 2 lost aircraft
+    d = c.as_dict()
+
+    # Raw cumulative success_rate is 0.0 (the known early-loss bias), while first_wave refuses
+    # to emit a biased rate until the remaining 4 initial-wave survivors resolve.
+    assert d["success_rate"] == 0.0
+    assert d["in_flight"] == 6
+    fw = d["first_wave"]
+    assert fw["size"] == 6
+    assert fw["lost"] == 2
+    assert fw["reached"] == 0
+    assert fw["resolved"] == 2
+    assert fw["in_flight"] == 4
+    assert fw["complete"] is False
+    assert fw["success_rate"] is None
+    assert fw["survival_upper"] == pytest.approx(4 / 6, abs=1e-3)
+    assert d["first_wave_mean_success"] is None
+
+
+def test_first_wave_completes_once_initial_sorties_resolve_and_ignores_respawns():
+    c = live.Counters(sorties=6)
+    c.start_wave(6)
+    # 2 early losses, then their respawns also get shot down (not in first wave),
+    # then the 4 original survivors arrive.
+    c.record(shot_down=2, first_wave_lost=2)
+    c.record(shot_down=3)  # respawns: must NOT affect first_wave
+    c.record(reached=4, first_wave_reached=4)
+    d = c.as_dict()
+
+    fw = d["first_wave"]
+    assert fw["complete"] is True
+    assert fw["in_flight"] == 0
+    assert fw["resolved"] == 6
+    assert fw["success_rate"] == pytest.approx(4 / 6, abs=1e-3)
+    assert fw["survival_upper"] == pytest.approx(4 / 6, abs=1e-3)
+    # Raw sortie rate is dragged down to 4/9, while first_wave_mean_success reports 4/6.
+    assert d["success_rate"] == pytest.approx(4 / 9, abs=1e-3)
+    assert d["first_wave_mean_success"] == pytest.approx(4 / 6, abs=1e-4)
+
+
+def test_close_layout_resets_first_wave_and_updates_first_wave_mean():
+    c = live.Counters(sorties=4)
+    c.start_wave(4)
+    c.record(reached=3, shot_down=1, first_wave_reached=3, first_wave_lost=1)
+    c.close_layout()
+
+    d1 = c.as_dict()
+    assert d1["per_layout"][0]["first_wave_rate"] == pytest.approx(0.75)
+    assert d1["first_wave"]["size"] == 4
+    assert d1["first_wave"]["resolved"] == 0
+    assert d1["first_wave"]["in_flight"] == 4
+    assert d1["first_wave"]["complete"] is False
+    assert d1["first_wave"]["success_rate"] is None
+    assert d1["first_wave_mean_success"] == pytest.approx(0.75)
+
+    # Second layout completes its first wave at 1/4 -> mean across both is 0.5
+    c.record(reached=1, shot_down=3, first_wave_reached=1, first_wave_lost=3)
+    d2 = c.as_dict()
+    assert d2["first_wave"]["complete"] is True
+    assert d2["first_wave"]["success_rate"] == pytest.approx(0.25)
+    assert d2["first_wave_mean_success"] == pytest.approx(0.5)
+
+    c.close_layout()
+    d3 = c.as_dict()
+    assert d3["per_layout"][1]["first_wave_rate"] == pytest.approx(0.25)
+    assert d3["first_wave_mean_success"] == pytest.approx(0.5)
+
+
+def test_simulation_tracks_first_wave_mask_across_respawns_and_reroll():
+    """Simulation._in_first_wave counts each slot's first sortie once per layout."""
+    dt = CFG.dt
+    sim = live.Simulation(env=NaigosEnv(CFG), policy=None, georef=GeoRef(**NOTES["georef"]),
+                          speed=1e9, reroll_s=4 * dt)
+    # 3 aircraft:
+    # step 1: slot 0 shot down (first wave: 0 reached, 1 lost, 2 in flight)
+    # step 2: slot 0 respawn shot down again (ignored by first wave!)
+    # step 3: slots 1 & 2 arrive (first wave complete: 2/3)
+    # step 4: reroll happens -> layout 2 starts fresh first wave
+    z = np.zeros(CFG.n_blue)
+    def _one(arrived_idx=(), shot_idx=()):
+        a, s = z.copy(), z.copy()
+        for i in arrived_idx:
+            a[i] = 1.0
+        for i in shot_idx:
+            s[i] = 1.0
+        done = (a > 0.5) | (s > 0.5)
+        return SimpleNamespace(shotdown=s, terrain_violation=z, bounds_violation=z,
+                               out_of_fuel=z, arrived=a, exposure=z, diverted=z), done
+
+    script = {
+        1: _one(shot_idx=(0,)),
+        2: _one(shot_idx=(0,)),
+        3: _one(arrived_idx=(1, 2)),
+        4: _one(),
+    }
+    step_no = {"n": 0}
+    snapshots = {}
+
+    def fake_step(state, obs, key):
+        step_no["n"] += 1
+        terms, done = script.get(step_no["n"], _one())
+        return (state, obs, terms, {"agent_done": done},
+                np.ones(CFG.n_blue, dtype=bool), key)
+
+    def fake_publish(feasible, exposure, retasked=None):
+        snapshots[step_no["n"]] = sim.counters.as_dict()
+        if step_no["n"] >= 4:
+            sim.stop()
+
+    sim._step = fake_step
+    sim._derive_events = lambda *a: None
+    sim._publish = fake_publish
+    sim.run()
+
+    # After step 1: 1 early loss, 2 still in flight -> no biased rate yet
+    assert snapshots[1]["first_wave"]["complete"] is False
+    assert snapshots[1]["first_wave"]["success_rate"] is None
+    assert snapshots[1]["first_wave"]["in_flight"] == 2
+    # After step 2: respawn of slot 0 lost -> still 2 in flight in first wave!
+    assert snapshots[2]["first_wave"]["resolved"] == 1
+    assert snapshots[2]["first_wave"]["in_flight"] == 2
+    # After step 3: slots 1 and 2 arrived -> first wave complete at 2/3
+    assert snapshots[3]["first_wave"]["complete"] is True
+    assert snapshots[3]["first_wave"]["success_rate"] == pytest.approx(2 / 3, abs=1e-3)
+    # After step 4 (reroll): layout 1 recorded first_wave_rate and layout 2 reset
+    assert snapshots[4]["per_layout"][0]["first_wave_rate"] == pytest.approx(2 / 3, abs=1e-4)
+    assert snapshots[4]["first_wave"]["resolved"] == 0
+    assert snapshots[4]["first_wave"]["in_flight"] == 3
+    assert snapshots[4]["first_wave_mean_success"] == pytest.approx(2 / 3, abs=1e-4)
+
+
+def test_resolve_checkpoint_path_auto_picks_existing_checkpoint():
+    p = live._resolve_checkpoint_path("auto")
+    assert p.exists()
+    assert p.name in ("theatre_1000", "latest") or p.is_dir()

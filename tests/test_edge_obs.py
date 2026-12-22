@@ -12,11 +12,19 @@ import pytest
 from naigos.env.config import EnvConfig
 from naigos.env.flight_env import NaigosEnv
 from naigos.env.obs import POS_SCALE, edge_distances
-from naigos.rl.checkpoint import load as load_checkpoint, obs_config_from_blob, require_actor_ego_dim
+from naigos.rl import checkpoint as ck
+from naigos.rl.checkpoint import (
+    load as load_checkpoint,
+    obs_config_from_blob,
+    require_actor_ego_dim,
+    resolve_dynamic_checkpoint,
+)
 from naigos.rl.networks import Actor
+from naigos.rl.ppo import PPOConfig, init_learner
+from naigos.rl.red_team import RedCurriculum
+from naigos.rl.reward import RewardCurriculum, RewardWeights
 
 CFG = EnvConfig(n_blue=3, n_threat=8, n_threat_active=6, max_steps=40)
-SHIPPED = Path(__file__).resolve().parents[1] / "checkpoints" / "theatre_1000"
 
 # a 100 x 40 km box
 X_MIN, X_MAX, Y_MIN, Y_MAX = 0.0, 100_000.0, 0.0, 40_000.0
@@ -80,9 +88,43 @@ def test_actor_width_mismatch_is_refused():
         require_actor_ego_dim(params, CFG.replace(obs_edge_features=True), "ten-wide")
 
 
-def test_shipped_checkpoint_has_no_edge_features():
-    blob = load_checkpoint(SHIPPED)
-    assert obs_config_from_blob(blob) == {"obs_edge_features": False}
-    require_actor_ego_dim(blob["actor"], CFG.replace(**obs_config_from_blob(blob)), SHIPPED)
+def test_checkpoint_obs_config_round_trip_and_dynamic_resolution(tmp_path):
+    # A 10-wide (no edge features) checkpoint round-trips with obs_edge_features=False.
+    ppo = PPOConfig(n_envs=1, n_steps=2, n_epochs=1, n_minibatches=1)
+    key = jax.random.PRNGKey(0)
+    learner = init_learner(key, CFG, ppo, _obs(CFG))
+    ten_wide_path = ck.save(
+        tmp_path / "ckpt_000001",
+        learner=learner,
+        key=key,
+        iteration=1,
+        red_level=0.0,
+        shootdown_rate=0.0,
+        survival_rate=1.0,
+        survival_w=1.0,
+        efficiency_w=0.0,
+        history=[{"iter": 0}],
+        env_cfg=CFG,
+        ppo_cfg=ppo,
+        red_curriculum=RedCurriculum(),
+        reward_curriculum=RewardCurriculum(),
+        reward_weights_base=RewardWeights(),
+        wall_s=0.0,
+    )
+    ten_blob = load_checkpoint(ten_wide_path)
+    ten_obs_cfg = obs_config_from_blob(ten_blob)
+    assert ten_obs_cfg["obs_edge_features"] is False
+    require_actor_ego_dim(ten_blob["actor"], CFG.replace(**ten_obs_cfg), ten_wide_path)
+
+    # Legacy metadata-free blobs default to obs_edge_features=False; explicit True is preserved.
     assert obs_config_from_blob({"actor": {}}) == {"obs_edge_features": False}
     assert obs_config_from_blob({"env_cfg": {"obs_edge_features": True}}) == {"obs_edge_features": True}
+
+    # If a dynamic checkpoint is available in checkpoints/ or runs/, its obs_config matches its actor.
+    try:
+        dyn = resolve_dynamic_checkpoint("auto")
+    except FileNotFoundError:
+        return
+    dyn_blob = load_checkpoint(dyn)
+    dyn_obs_cfg = obs_config_from_blob(dyn_blob)
+    require_actor_ego_dim(dyn_blob["actor"], CFG.replace(**dyn_obs_cfg), dyn)

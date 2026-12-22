@@ -383,6 +383,18 @@ class Counters:
     _rate_min: float | None = None
     _rate_max: float | None = None
 
+    # First-wave tracking for the current layout (initial n_blue sorties before
+    # respawns) and mean across completed first waves. Early losses resolve
+    # faster than surviving transits, so dividing reached / done early produces
+    # a biased 0.000 before survivors finish; first_wave.success_rate stays None
+    # until all wave_size initial sorties resolve.
+    _wave_size: int = 0
+    _fw_reached: int = 0
+    _fw_lost: int = 0
+    _fw_diverted: int = 0
+    _fw_rate_sum: float = 0.0
+    _fw_rate_n: int = 0
+
     PER_LAYOUT_KEEP = 20
 
     @staticmethod
@@ -395,7 +407,38 @@ class Counters:
         return {**t, "sim_seconds": round(t["sim_seconds"], 1),
                 "success_rate": round(t["reached"] / t["finished"], 4) if t["finished"] else None}
 
-    def record(self, reached=0, shot_down=0, terrain=0, bounds=0, fuel=0, diverted=0) -> None:
+    def start_wave(self, n_blue: int) -> None:
+        """Begin tracking the initial wave of `n_blue` sorties for the current layout."""
+        self._wave_size = max(0, int(n_blue))
+        self._fw_reached = 0
+        self._fw_lost = 0
+        self._fw_diverted = 0
+
+    def record_first_wave(self, reached: int = 0, lost: int = 0, diverted: int = 0) -> None:
+        """Record resolved outcomes belonging to the current layout's initial wave."""
+        self._fw_reached += int(reached)
+        self._fw_lost += int(lost)
+        self._fw_diverted += int(diverted)
+
+    def _first_wave_view(self) -> dict:
+        size = self._wave_size
+        resolved = self._fw_reached + self._fw_lost + self._fw_diverted
+        in_flight = max(0, size - resolved)
+        complete = size > 0 and resolved >= size
+        return {
+            "size": size,
+            "reached": self._fw_reached,
+            "lost": self._fw_lost,
+            "diverted": self._fw_diverted,
+            "resolved": resolved,
+            "in_flight": in_flight,
+            "complete": complete,
+            "success_rate": round(self._fw_reached / size, 3) if complete else None,
+            "survival_upper": round((self._fw_reached + in_flight) / size, 3) if size > 0 else None,
+        }
+
+    def record(self, reached=0, shot_down=0, terrain=0, bounds=0, fuel=0, diverted=0,
+               first_wave_reached=0, first_wave_lost=0, first_wave_diverted=0) -> None:
         """One step's outcomes, into the cumulative tally and the current layout's."""
         self.reached += reached
         self.shot_down += shot_down
@@ -412,6 +455,8 @@ class Counters:
         if diverted:  # L1 only: the published baseline-v0 layout keys stay exactly as they were
             t["diverted"] = t.get("diverted", 0) + diverted
         t["finished"] += reached + shot_down + terrain + bounds + fuel + diverted
+        if first_wave_reached or first_wave_lost or first_wave_diverted:
+            self.record_first_wave(first_wave_reached, first_wave_lost, first_wave_diverted)
 
     def tick(self, dt: float) -> None:
         self.layout["sim_seconds"] += dt
@@ -419,6 +464,12 @@ class Counters:
     def close_layout(self) -> None:
         """The threats were re-drawn: close this layout's tally and open the next."""
         t = self.layout
+        fw = self._first_wave_view()
+        if fw["complete"]:
+            fw_rate = self._fw_reached / self._wave_size
+            self._fw_rate_sum += fw_rate
+            self._fw_rate_n += 1
+            t["first_wave_rate"] = round(fw_rate, 4)
         self.recent_layouts.append(t)
         self.layouts_completed += 1
         if t["finished"]:
@@ -429,12 +480,22 @@ class Counters:
             self._rate_min = r if self._rate_min is None else min(self._rate_min, r)
             self._rate_max = r if self._rate_max is None else max(self._rate_max, r)
         self.layout = self._new_layout(t["layout"] + 1)
+        self._fw_reached = 0
+        self._fw_lost = 0
+        self._fw_diverted = 0
 
     def as_dict(self) -> dict:
         lost = self.shot_down + self.terrain + self.bounds + self.fuel
         done = self.reached + lost + self.diverted
+        fw = self._first_wave_view()
+        fw_sum = self._fw_rate_sum
+        fw_n = self._fw_rate_n
+        if fw["complete"]:
+            fw_sum += self._fw_reached / self._wave_size
+            fw_n += 1
         return {
             "sorties_launched": self.sorties,
+            "in_flight": max(0, self.sorties - done),
             "objectives_reached": self.reached,
             "shot_down": self.shot_down,
             "terrain_losses": self.terrain,
@@ -442,6 +503,8 @@ class Counters:
             "fuel_losses": self.fuel,
             "safe_diversions": self.diverted,
             "success_rate": round(self.reached / done, 3) if done else None,
+            "first_wave": fw,
+            "first_wave_mean_success": round(fw_sum / fw_n, 4) if fw_n else None,
             "current_layout": self._layout_view(self.layout),
             "per_layout": [self._layout_view(t) for t in self.recent_layouts],
             "layout_mean_success": (round(self._rate_sum / self._rate_n, 4)
@@ -532,6 +595,7 @@ class Simulation:
     # Opt-in downward-vision mission controller (naigos.vision.csar.CSARMissionController).
     # Steers strictly through the 3-axis flight-control space (bank, gamma, throttle).
     vision_mission: object = None
+    checkpoint_name: str | None = None
 
     snapshot: dict = field(default_factory=dict)
     counters: Counters = field(default_factory=Counters)
@@ -553,6 +617,8 @@ class Simulation:
             None if initial_memory is None else jnp.array(initial_memory)
         )
         self.counters.sorties = cfg.n_blue
+        self.counters.start_wave(cfg.n_blue)
+        self._in_first_wave = np.ones(cfg.n_blue, dtype=bool)
         self.sim_t = 0.0
 
         self._afilter = None
@@ -721,15 +787,32 @@ class Simulation:
                 )
 
             t = jax.device_get(terms)
+            arrived_arr = np.asarray(t.arrived) > 0.5
+            shot_arr = np.asarray(t.shotdown) > 0.5
+            terrain_arr = np.asarray(t.terrain_violation) > 0.5
+            bounds_arr = np.asarray(t.bounds_violation) > 0.5
+            fuel_arr = np.asarray(t.out_of_fuel) > 0.5
+            diverted_arr = np.asarray(t.diverted) > 0.5
+            lost_arr = shot_arr | terrain_arr | bounds_arr | fuel_arr
+            done_mask = np.asarray(jax.device_get(info["agent_done"]), dtype=bool)
+            fw_resolved = self._in_first_wave & (done_mask | arrived_arr | lost_arr | diverted_arr)
+            fw_reached = int((fw_resolved & arrived_arr).sum())
+            fw_diverted = int((fw_resolved & ~arrived_arr & diverted_arr).sum())
+            fw_lost = int((fw_resolved & ~arrived_arr & ~diverted_arr & lost_arr).sum())
+            if fw_resolved.any():
+                self._in_first_wave[fw_resolved] = False
             # Counted before any reroll below, so a step's outcomes belong to
             # the layout that was drawn while it was flown.
             self.counters.record(
-                reached=int(np.asarray(t.arrived).sum()),
-                shot_down=int(np.asarray(t.shotdown).sum()),
-                terrain=int(np.asarray(t.terrain_violation).sum()),
-                bounds=int(np.asarray(t.bounds_violation).sum()),
-                fuel=int(np.asarray(t.out_of_fuel).sum()),
-                diverted=int(np.asarray(t.diverted).sum()),
+                reached=int(arrived_arr.sum()),
+                shot_down=int(shot_arr.sum()),
+                terrain=int(terrain_arr.sum()),
+                bounds=int(bounds_arr.sum()),
+                fuel=int(fuel_arr.sum()),
+                diverted=int(diverted_arr.sum()),
+                first_wave_reached=fw_reached,
+                first_wave_lost=fw_lost,
+                first_wave_diverted=fw_diverted,
             )
             self.counters.tick(cfg.dt)
 
@@ -740,7 +823,6 @@ class Simulation:
             self._derive_events(state_before, state2, t, info)
 
             # re-task anything that finished this tick
-            done_mask = np.asarray(jax.device_get(info["agent_done"]))
             if done_mask.any():
                 self.key, kr = jax.random.split(self.key)
                 self.state = self._respawn(self.state, kr, jnp.asarray(done_mask))
@@ -762,6 +844,7 @@ class Simulation:
                 self._next_reroll += self.reroll_s
                 self.threat_draws += 1
                 self.counters.close_layout()
+                self._in_first_wave = np.ones(cfg.n_blue, dtype=bool)
 
             # Measured, not scheduled: read after the step's work, before the
             # sleep toward the requested pace. Nothing reads it back.
@@ -1119,6 +1202,7 @@ class Simulation:
             "speed": self.speed,
             "cbf": self.use_cbf,
             "mode": "live",
+            "checkpoint_name": self.checkpoint_name,
             "assumptions": notes["assumptions"],
             "terrain": terrain,
             "threats": [
@@ -1749,9 +1833,29 @@ def _zone_report(theatre: str | None, cam: dict, urban_summary: dict, presentati
     return rep
 
 
+def _resolve_checkpoint_path(spec: str | Path) -> Path:
+    """Resolve `--checkpoint` (including `'auto'` for the latest dynamic checkpoint).
+
+    Delegates to `naigos.rl.checkpoint.resolve_dynamic_checkpoint` when available,
+    falling back to `checkpoints/latest` then `checkpoints/theatre_1000`.
+    """
+    from ..rl import checkpoint as ckpt_mod
+
+    resolver = getattr(ckpt_mod, "resolve_dynamic_checkpoint", None)
+    if resolver is not None:
+        return Path(resolver(spec))
+    if str(spec) == "auto":
+        for cand in (Path("checkpoints/latest"), Path("checkpoints/theatre_1000")):
+            if cand.exists():
+                return cand.resolve() if cand.is_symlink() else cand
+        return Path("checkpoints/theatre_1000")
+    return Path(spec)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="naigos.demo.live", description=__doc__)
-    ap.add_argument("--checkpoint", default="checkpoints/theatre_1000")
+    ap.add_argument("--checkpoint", default="auto",
+                    help="checkpoint directory, or 'auto' (default) to pick the latest dynamic checkpoint")
     ap.add_argument("--aoi", default="tehran_basin", help="component snapshot under components/aoi/")
     ap.add_argument("--threats", type=int, default=14)
     ap.add_argument("--cell-m", type=float, default=500.0,
@@ -1838,10 +1942,17 @@ def main(argv=None) -> int:
     if a.replay and Path(a.replay).exists():
         rec_ckpt = json.loads(Path(a.replay).read_text()).get("checkpoint")
     try:
+        resolved_ckpt = _resolve_checkpoint_path(a.checkpoint)
+    except FileNotFoundError:
+        if a.smoke_render or a.replay:
+            resolved_ckpt = Path(a.checkpoint)
+        else:
+            raise
+    try:
         presentation = presentation_mod.resolve(
             a.aoi, a.visual, atmosphere=a.atmosphere, ambience=a.ambience,
             ambience_setting=a.ambience_setting, visual_seed=a.visual_seed,
-            checkpoint=rec_ckpt or scenario_mod.checkpoint_theatre(a.checkpoint))
+            checkpoint=rec_ckpt or scenario_mod.checkpoint_theatre(resolved_ckpt))
     except presentation_mod.PresentationError as e:
         raise SystemExit(f"{ap.prog}: {e}")
     # The local city layer: read from the visual cache, never fetched here. A
@@ -1884,7 +1995,7 @@ def main(argv=None) -> int:
     cfg = RedCurriculum().apply(cfg, a.red_level)
     print(describe(notes))
 
-    ckpt = Path(a.checkpoint)
+    ckpt = resolved_ckpt
     if not ckpt.exists():
         raise SystemExit(f"{ckpt} not found. Train one, or use the shipped checkpoints/theatre_1000")
     from ..rl.checkpoint import (
@@ -1922,6 +2033,7 @@ def main(argv=None) -> int:
         reroll_s=a.reroll,
         ambience=None if a.replay else presentation.live_ambience(),
         vision_mission=vision_mission,
+        checkpoint_name=ckpt.name,
     )
     replay = None
     if a.replay:

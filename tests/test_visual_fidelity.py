@@ -479,18 +479,25 @@ def test_the_live_server_serves_models_only_by_registry_name():
 @pytest.fixture(scope="module")
 def sim():
     from naigos.env.theatre_bridge import env_from_theatre
-    from naigos.rl.checkpoint import load as load_checkpoint
+    from naigos.rl.checkpoint import (
+        load as load_checkpoint,
+        obs_config_from_blob,
+        resolve_dynamic_checkpoint,
+    )
     from naigos.rl.ppo import greedy_policy
 
-    ckpt = REPO / "checkpoints" / "theatre_1000"
-    if not ckpt.exists():
-        pytest.skip("no shipped checkpoint")
+    try:
+        ckpt = resolve_dynamic_checkpoint("auto")
+    except FileNotFoundError:
+        pytest.skip("no dynamic checkpoint")
     try:
         cfg, hmap, notes = env_from_theatre(aoi="tehran_basin", n_blue=4, n_threat=10)
     except FileNotFoundError as e:
         pytest.skip(f"tehran_basin snapshot unavailable: {e}")
+    blob = load_checkpoint(ckpt)
+    cfg = cfg.replace(**obs_config_from_blob(blob))
     s = live.Simulation(env=NaigosEnv(cfg, hmap=hmap),
-                        policy=greedy_policy(load_checkpoint(ckpt)["actor"], cfg),
+                        policy=greedy_policy(blob["actor"], cfg),
                         georef=GeoRef(**notes["georef"]), speed=1e9, reroll_s=0.0)
     return s, notes
 

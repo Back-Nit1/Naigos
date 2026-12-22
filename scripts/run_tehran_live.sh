@@ -15,7 +15,7 @@ PY=".venv/bin/python"
 
 exec "$PY" -m naigos.demo.live \
   --aoi tehran_basin \
-  --checkpoint checkpoints/theatre_1000 \
+  --checkpoint auto \
   --mission csar \
   --speed 10 \
   --port 8765 \

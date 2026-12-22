@@ -42,10 +42,22 @@ from naigos.rl.cbf_sweep import (
     validate_seeds,
     write_result,
 )
-from naigos.rl.checkpoint import load as load_checkpoint
+from naigos.rl.checkpoint import (
+    load as load_checkpoint,
+    obs_config_from_blob,
+    resolve_dynamic_checkpoint,
+)
 from naigos.rl.red_team import RedCurriculum
 
-CKPT = Path("checkpoints/theatre_1000")
+
+def _require_ckpt() -> Path:
+    try:
+        return resolve_dynamic_checkpoint("auto")
+    except FileNotFoundError:
+        pytest.skip("no dynamic checkpoint")
+
+
+CKPT = "auto"
 
 # A deliberately tiny world. The sweep's correctness is about pairing and
 # bookkeeping, not about statistics, so the tests buy shape and identity checks
@@ -146,7 +158,7 @@ def test_run_sweep_needs_exactly_one_policy_source():
         run_sweep(base_env_cfg=TINY)
     assert "exactly one" in str(e.value)
     with pytest.raises(SweepConfigError):
-        run_sweep(base_env_cfg=TINY, checkpoint=CKPT, make_policy=straight_policy)
+        run_sweep(base_env_cfg=TINY, checkpoint=CKPT or "auto", make_policy=straight_policy)
 
 
 def test_a_callable_policy_without_provenance_is_refused():
@@ -350,10 +362,11 @@ def test_every_cell_records_the_configuration_it_was_actually_flown_with():
         assert row["env_config"]["red_lethal_scale"] == pytest.approx(expected.red_lethal_scale)
 
 
-@pytest.mark.skipif(not CKPT.exists(), reason="no shipped checkpoint")
 def test_checkpoint_provenance_identifies_the_artefact():
+    ckpt = _require_ckpt()
+    blob = load_checkpoint(ckpt)
     payload = _tiny_sweep(
-        checkpoint=CKPT,
+        checkpoint=ckpt,
         make_policy=None,
         policy_provenance=None,
         base_env_cfg=None,
@@ -362,12 +375,12 @@ def test_checkpoint_provenance_identifies_the_artefact():
     )
     prov = payload["policy"]
     assert prov["kind"] == "checkpoint"
-    assert prov["path"] == str(CKPT)
+    assert prov["path"] == str(ckpt)
     assert len(prov["sha256"]) == 64
-    assert prov["bytes"] == sum(f.stat().st_size for f in CKPT.rglob("*") if f.is_file())
-    assert prov["iteration"] == load_checkpoint(CKPT)["iter"]
-    assert prov["trained_env_cfg"]["n_threat"] == 16
-    assert prov["obs_config"] == {"obs_edge_features": False}
+    assert prov["bytes"] == sum(f.stat().st_size for f in ckpt.rglob("*") if f.is_file())
+    assert prov["iteration"] == blob["iter"]
+    assert prov["trained_env_cfg"]["n_threat"] == blob["env_cfg"]["n_threat"]
+    assert prov["obs_config"] == obs_config_from_blob(blob)
     # the env actually flown was rebuilt from the checkpoint, then resized
     assert payload["base_env_config"]["n_blue"] == 2
     assert len(payload["base_env_config"]["threat_kinds"]) == len(
@@ -375,10 +388,10 @@ def test_checkpoint_provenance_identifies_the_artefact():
     )
 
 
-@pytest.mark.skipif(not CKPT.exists(), reason="no shipped checkpoint")
 def test_a_tiny_real_sweep_completes_offline():
+    ckpt = _require_ckpt()
     payload = _tiny_sweep(
-        checkpoint=CKPT,
+        checkpoint=ckpt,
         make_policy=None,
         policy_provenance=None,
         base_env_cfg=None,
@@ -395,22 +408,23 @@ def test_a_tiny_real_sweep_completes_offline():
             assert all(np.isfinite(v) for v in m.values())
 
 
-@pytest.mark.skipif(not CKPT.exists(), reason="no shipped checkpoint")
 def test_an_actor_whose_observation_width_does_not_match_is_refused():
     """A theatre checkpoint has five threat classes. A default `EnvConfig` has
     three, so the threat slot is 12 wide instead of 14 -- a shape mismatch the
     sweep must name rather than measure."""
-    actor = load_checkpoint(CKPT)["actor"]
-    blob = {"actor": actor, "env_cfg": load_checkpoint(CKPT)["env_cfg"]}
-    require_actor_compatible(actor, env_config_from_blob(blob), str(CKPT))  # fine
+    ckpt = _require_ckpt()
+    blob = load_checkpoint(ckpt)
+    actor = blob["actor"]
+    cfg = env_config_from_blob(blob)
+    require_actor_compatible(actor, cfg, str(ckpt))  # fine
     with pytest.raises(SweepConfigError) as e:
-        require_actor_compatible(actor, EnvConfig(), str(CKPT))
+        require_actor_compatible(actor, EnvConfig(obs_edge_features=cfg.obs_edge_features), str(ckpt))
     assert "threat slot" in str(e.value)
 
 
-@pytest.mark.skipif(not CKPT.exists(), reason="no shipped checkpoint")
 def test_env_config_from_blob_round_trips_the_trained_configuration():
-    blob = load_checkpoint(CKPT)
+    ckpt = _require_ckpt()
+    blob = load_checkpoint(ckpt)
     cfg = env_config_from_blob(blob)
     stored = blob["env_cfg"]
     assert cfg.n_blue == stored["n_blue"]

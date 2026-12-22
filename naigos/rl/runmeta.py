@@ -35,6 +35,15 @@ from typing import Callable
 
 SCHEMA_VERSION = 1
 
+PANIC_DIVE_AGENT_NOTE = (
+    "Panic diving caused frequent CFIT (~18 s into lethal weapon range): "
+    "policies learned to dive steeply to hide from radar, where severe "
+    "turbulence and vertical inertia made pulling out of negative vertical "
+    "velocity (negative Y / -z dive) very difficult. Reward shaping now "
+    "penalizes low-altitude steep dives (low_agl_dive) and spawn separation "
+    "prevents immediate lethal-envelope spawns."
+)
+
 META_FILENAME = "run.json"
 PERF_FILENAME = "perf.json"
 HISTORY_FILENAME = "history.json"
@@ -305,6 +314,7 @@ def build_metadata(
         # OUTSIDE the identity comparison -- the same run re-launched onto a
         # different GPU is still the same run specification.
         "runtime": runtime or {},
+        "agent_notes": [PANIC_DIVE_AGENT_NOTE],
     }
 
 
@@ -954,6 +964,7 @@ def build_manifest(
         # resume. Appended to, never rewritten, so the history of a run that
         # took three attempts is legible after the fact.
         "attempts": [],
+        "agent_notes": [PANIC_DIVE_AGENT_NOTE],
     }
 
 

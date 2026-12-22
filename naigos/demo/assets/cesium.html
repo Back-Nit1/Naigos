@@ -2957,6 +2957,7 @@ async function boot() {
   }
 
   function renderCounters(c, isReplay) {
+    const rate3 = r => (r === null || r === undefined ? "—" : r.toFixed(3));
     const rows = isReplay
       ? [["sorties surviving", (c.survival_rate ?? 0).toFixed(3)],
          ["objectives reached", (c.objective_rate ?? 0).toFixed(3)],
@@ -2964,19 +2965,31 @@ async function boot() {
          ["terrain losses", c.terrain_losses ?? "—"],
          ["out of bounds", c.bounds_losses ?? "—"],
          ["mean detection prob", (c.mean_detection_prob ?? 0).toFixed(3)]]
-      : [["sorties launched", c.sorties_launched],
-         ["objectives reached", c.objectives_reached],
-         ["shot down", c.shot_down],
-         ["terrain losses", c.terrain_losses],
-         ["out of bounds", c.bounds_losses],
-         ["success rate (per sortie)", c.success_rate ?? "—"],
-         ["threat draws", c.threat_draws]];
-    // The per-sortie rate above is weighted toward layouts that kill fast (they
-    // launch more sorties), so each threat layout's own rate is shown beside it.
-    const rate3 = r => (r === null || r === undefined ? "—" : r.toFixed(3));
+      : [];
+    if (!isReplay) {
+      const fw = c.first_wave;
+      if (fw && fw.size > 0) {
+        const fwText = fw.complete
+          ? `${fw.reached}/${fw.size} (${rate3(fw.success_rate)})`
+          : `${fw.reached}/${fw.size} (${fw.in_flight} in flight)`;
+        rows.push(["first-wave rate", fwText],
+                  ["first-wave mean", rate3(c.first_wave_mean_success)]);
+      }
+      rows.push(["sorties launched", c.sorties_launched],
+                ["objectives reached", c.objectives_reached],
+                ["shot down", c.shot_down],
+                ["terrain losses", c.terrain_losses],
+                ["out of bounds", c.bounds_losses],
+                ["success rate (raw per-sortie)", rate3(c.success_rate)],
+                ["threat draws", c.threat_draws]);
+    }
+    // The raw per-sortie rate above is weighted toward layouts that kill fast
+    // (they launch more sorties) and biased early before survivors finish, so
+    // the first-wave and per-layout rates are shown beside it.
     const cur = !isReplay && c.current_layout;
     if (cur) {
-      rows.push([`this layout`, `${cur.reached}/${cur.finished} (${rate3(cur.success_rate)})`],
+      const inFlightNote = c.in_flight ? `, ${c.in_flight} in flight` : "";
+      rows.push(["this layout", `${cur.reached}/${cur.finished}${inFlightNote} (${rate3(cur.success_rate)})`],
                 [`layout-mean success (${c.layouts_in_mean ?? c.layouts_completed} layouts)`,
                  rate3(c.layout_mean_success)]);
     }
@@ -2990,7 +3003,9 @@ async function boot() {
     strip.innerHTML = c.per_layout.map(t => {
       const r = t.success_rate;
       const bg = r === null ? "#1b2534" : `hsl(${Math.round(r * 130)},65%,52%)`;
-      const label = `layout ${t.layout}: ${t.reached}/${t.finished} reached (${rate3(r)}), `
+      const fwNote = t.first_wave_rate !== undefined && t.first_wave_rate !== null
+        ? `, first-wave ${rate3(t.first_wave_rate)}` : "";
+      const label = `layout ${t.layout}: ${t.reached}/${t.finished} reached (${rate3(r)}${fwNote}), `
         + `${t.shot_down} shot down, ${t.terrain} terrain, ${t.bounds} bounds, ${t.fuel} fuel, `
         + `${Math.round(t.sim_seconds)} s sim`;
       return `<i role="listitem" style="background:${bg}" title="${label}" aria-label="${label}"></i>`;

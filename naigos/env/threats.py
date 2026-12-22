@@ -141,8 +141,13 @@ def _clamp_altitude(z: jax.Array, ground: jax.Array, params: dict[str, jax.Array
 
 
 def spawn(
-    key: jax.Array, cfg: EnvConfig, hmap: jax.Array, corridor: jax.Array,
+    key: jax.Array,
+    cfg: EnvConfig,
+    hmap: jax.Array,
+    corridor: jax.Array,
     scales: RedScales | None = None,
+    blue_pos: jax.Array | None = None,
+    spawn_threat_clearance_m: float | jax.Array | None = None,
 ) -> ThreatState:
     """Place `scales.n_active` threats (`cfg.n_threat_active` if `scales` is
     not given); the remainder spawn inactive (padding).
@@ -151,11 +156,19 @@ def spawn(
     the objective so that the naive-direct-route baseline is genuinely punished
     and the policy has something to route around. `corridor` is (2, 3): the mean
     start point and the mean objective.
+
+    If `blue_pos` is given (shape `(N, 3)` or `(N, 2)`), threats with a positive
+    effective `lethal_range` are pushed out so no blue aircraft spawns within
+    `eff_lethal + spawn_threat_clearance_m`. When `blue_pos` is omitted,
+    `corridor[0:1, :2]` is used as the blue spawn reference.
     """
     if scales is None:
         scales = red_scales_from_cfg(cfg)
     T = cfg.n_threat
     k_pos, k_kind, k_off, k_psi = jax.random.split(key, 4)
+
+    x_lo, x_hi = 2_000.0, cfg.terrain.extent_x - 2_000.0
+    y_lo, y_hi = 2_000.0, cfg.terrain.extent_y - 2_000.0
 
     t = jax.random.uniform(k_pos, (T,), minval=0.12, maxval=0.88)
     base = corridor[0][None, :2] + t[:, None] * (corridor[1] - corridor[0])[None, :2]
@@ -164,8 +177,8 @@ def spawn(
     xy = base + offset
     xy = jnp.stack(
         [
-            jnp.clip(xy[:, 0], 2_000.0, cfg.terrain.extent_x - 2_000.0),
-            jnp.clip(xy[:, 1], 2_000.0, cfg.terrain.extent_y - 2_000.0),
+            jnp.clip(xy[:, 0], x_lo, x_hi),
+            jnp.clip(xy[:, 1], y_lo, y_hi),
         ],
         axis=-1,
     )
@@ -175,8 +188,74 @@ def spawn(
     w = jnp.array([k.spawn_weight for k in cfg.threat_kinds], dtype=jnp.float32)
     kind = jax.random.choice(k_kind, jnp.arange(cfg.n_threat_kinds, dtype=jnp.int32), shape=(T,), p=w / w.sum())
 
-    ground = terrain_mod.sample_height(hmap, cfg.terrain, xy[:, 0], xy[:, 1])
     params = per_threat_params(cfg, kind, scales)
+    eff_lethal = params["lethal_range"]
+    clearance = cfg.spawn_threat_clearance_m if spawn_threat_clearance_m is None else spawn_threat_clearance_m
+    min_sep = jnp.where(eff_lethal > 0.0, eff_lethal + clearance, 0.0)
+
+    blue_xy = corridor[0:1, :2] if blue_pos is None else jnp.asarray(blue_pos, dtype=jnp.float32)[:, :2]
+    corr_vec = corridor[1, :2] - corridor[0, :2]
+    corr_norm = jnp.linalg.norm(corr_vec)
+    corr_dir = jnp.where(
+        corr_norm > 1e-3,
+        corr_vec / jnp.maximum(corr_norm, 1e-3),
+        jnp.array([1.0, 0.0], dtype=jnp.float32),
+    )
+    mean_blue = jnp.mean(blue_xy, axis=0)
+    far_corner = jnp.stack([
+        jnp.where(mean_blue[0] < 0.5 * cfg.terrain.extent_x, x_hi, x_lo),
+        jnp.where(mean_blue[1] < 0.5 * cfg.terrain.extent_y, y_hi, y_lo),
+    ])
+
+    threat_idx = jnp.arange(T)
+    target_dist = min_sep + 500.0
+    for _ in range(4):
+        diff = xy[:, None, :] - blue_xy[None, :, :]
+        dists = jnp.linalg.norm(diff, axis=-1)
+        nearest_idx = jnp.argmin(dists, axis=-1)
+        nearest_dist = dists[threat_idx, nearest_idx]
+        nearest_blue = blue_xy[nearest_idx]
+        nearest_diff = xy - nearest_blue
+        too_close = nearest_dist < min_sep
+
+        radial_dir = jnp.where(
+            (nearest_dist < 1e-3)[:, None],
+            corr_dir[None, :],
+            nearest_diff / jnp.maximum(nearest_dist, 1e-3)[:, None],
+        )
+        pushed = nearest_blue + radial_dir * target_dist[:, None]
+        pushed = jnp.stack(
+            [jnp.clip(pushed[:, 0], x_lo, x_hi), jnp.clip(pushed[:, 1], y_lo, y_hi)],
+            axis=-1,
+        )
+
+        # If edge clipping kept a threat inside min_sep of any blue spawn,
+        # deflect along the corridor toward the objective.
+        pushed_min_dist = jnp.min(
+            jnp.linalg.norm(pushed[:, None, :] - blue_xy[None, :, :], axis=-1),
+            axis=-1,
+        )
+        deflected = nearest_blue + corr_dir[None, :] * target_dist[:, None]
+        deflected = jnp.stack(
+            [jnp.clip(deflected[:, 0], x_lo, x_hi), jnp.clip(deflected[:, 1], y_lo, y_hi)],
+            axis=-1,
+        )
+        candidate = jnp.where((pushed_min_dist < min_sep)[:, None], deflected, pushed)
+
+        # Final fallback on tight maps if corridor deflection is also clipped
+        # within min_sep: move to the map corner farthest from the blue spawn.
+        cand_min_dist = jnp.min(
+            jnp.linalg.norm(candidate[:, None, :] - blue_xy[None, :, :], axis=-1),
+            axis=-1,
+        )
+        candidate = jnp.where(
+            (cand_min_dist < min_sep)[:, None],
+            far_corner[None, :],
+            candidate,
+        )
+        xy = jnp.where(too_close[:, None], candidate, xy)
+
+    ground = terrain_mod.sample_height(hmap, cfg.terrain, xy[:, 0], xy[:, 1])
     airborne = params["airborne"] > 0.5
 
     # airborne kinds start on station at SPAWN_AGL, but only where the vehicle

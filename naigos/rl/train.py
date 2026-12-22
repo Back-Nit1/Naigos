@@ -1488,7 +1488,7 @@ def _run(
             # both optimizer states, the multiplier's optimizer state, both
             # curricula and the accumulated history -- goes with it; see
             # `naigos/rl/checkpoint.py` for why each one is not optional.
-            ckpt.save(
+            saved_ckpt = ckpt.save(
                 out / f"ckpt_{it:06d}",
                 learner=learner,
                 key=key,
@@ -1511,6 +1511,18 @@ def _run(
                 urban_obstacle_digest=urban_digest,
                 code_dirty=((meta or {}).get("code") or {}).get("dirty"),
             )
+            try:
+                ckpt.publish_dynamic_checkpoint(
+                    saved_ckpt,
+                    out,
+                    meta={
+                        "iter": int(it),
+                        "red_level": float(level),
+                        "obs_edge_features": bool(env_cfg.obs_edge_features),
+                    },
+                )
+            except Exception as e:  # pragma: no cover - best-effort dynamic pointer
+                print(f"[checkpoint] failed to update {out / ckpt.DYNAMIC_POINTER_NAME}: {e!r}")
             persist({"last_iteration": it, "iterations_declared": train_cfg.iterations,
                      "event": "checkpoint"})
         if last:

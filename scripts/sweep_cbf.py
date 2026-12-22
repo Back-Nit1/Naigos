@@ -40,7 +40,7 @@ from naigos.rl.cbf_sweep import (  # noqa: E402
     write_result,
 )
 
-DEFAULT_CKPT = Path("checkpoints/theatre_1000")
+DEFAULT_CKPT = "auto"
 DEFAULT_OUT = Path("docs/artifacts/cbf_sweep.json")
 
 
@@ -50,7 +50,12 @@ def build_parser() -> argparse.ArgumentParser:
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    ap.add_argument("--checkpoint", type=Path, default=DEFAULT_CKPT)
+    ap.add_argument(
+        "--checkpoint",
+        type=str,
+        default=DEFAULT_CKPT,
+        help="checkpoint path, run directory, or 'auto' for the latest dynamic checkpoint",
+    )
     ap.add_argument("--margin", nargs="+", type=float, default=[0.0, 750.0, 1500.0, 3000.0],
                     help="metres each known envelope is inflated by before filtering")
     ap.add_argument("--threats", nargs="+", type=int, default=[6, 12],

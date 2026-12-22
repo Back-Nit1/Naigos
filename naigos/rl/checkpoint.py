@@ -67,6 +67,8 @@ import dataclasses
 import hashlib
 import json
 import os
+import shutil
+from datetime import datetime, timezone
 from pathlib import Path
 
 import jax
@@ -75,6 +77,7 @@ import numpy as np
 import orbax.checkpoint as ocp
 
 from . import runmeta
+from .runmeta import PANIC_DIVE_AGENT_NOTE
 from . import policies
 from .ppo import Learner
 from .red_team import RedCurriculum
@@ -339,13 +342,20 @@ def save(
             "resource_curriculum": {"kind": "fixed-v1", "state": None},
         },
     }
+    import shutil
+
     tmp = path.with_name(path.name + ".tmp")
     if tmp.exists():
-        import shutil
-
         shutil.rmtree(tmp)
     ocp.PyTreeCheckpointer().save(tmp, blob)
+    old = path.with_name(path.name + ".old")
+    if old.exists():
+        shutil.rmtree(old)
+    if path.exists():
+        os.replace(path, old)
     os.replace(tmp, path)
+    if old.exists():
+        shutil.rmtree(old)
     return path
 
 
@@ -462,6 +472,182 @@ def is_resumable(path: str | os.PathLike) -> bool:
 
 def latest_resumable(directory: str | os.PathLike) -> Path | None:
     return runmeta.select_checkpoint(directory, is_valid=is_resumable)
+
+
+# --- dynamic checkpoint pointers -------------------------------------------
+
+DYNAMIC_POINTER_NAME = "latest"
+DYNAMIC_POINTER_META = "latest.json"
+_ORBAX_MARKERS = ("_METADATA", "_CHECKPOINT_METADATA", "array_metadatas", "checkpoint")
+
+
+def _is_valid_checkpoint_dir(path: Path) -> bool:
+    """True if `path` is a directory (or symlink to one) with Orbax metadata."""
+    try:
+        if not path.is_dir():
+            return False
+        if any((path / marker).exists() for marker in _ORBAX_MARKERS):
+            return True
+    except OSError:
+        return False
+    return False
+
+
+def _resolve_pointer_target(raw: str, root: Path) -> Path | None:
+    cand = Path(raw)
+    candidates = [cand] if cand.is_absolute() else [root / cand, cand, root.parent / cand]
+    for p in candidates:
+        if _is_valid_checkpoint_dir(p):
+            return p.resolve()
+    return None
+
+
+def resolve_dynamic_checkpoint(
+    path_or_spec: str | Path | None = None,
+    *,
+    search_roots: tuple[str | Path, ...] = ("checkpoints", "runs"),
+) -> Path:
+    """Resolve an explicit checkpoint/run path or discover the latest checkpoint dynamically.
+
+    When `path_or_spec` is `None`, `""`, `"auto"`, or `"latest"`:
+      1. Checks `<root>/latest` (symlink or directory with Orbax metadata).
+      2. Checks `<root>/latest.json` for a `"checkpoint"` path.
+      3. Scans `search_roots` for the newest valid checkpoint directory (both
+         top-level directories and `ckpt_*` subdirectories, preferring highest mtime).
+    """
+    spec = "" if path_or_spec is None else str(path_or_spec).strip()
+    if spec in ("", "auto", DYNAMIC_POINTER_NAME):
+        roots = [Path(r) for r in search_roots]
+        # 1. Check <root>/latest pointer
+        for root in roots:
+            pointer = root / DYNAMIC_POINTER_NAME
+            if _is_valid_checkpoint_dir(pointer):
+                return pointer.resolve()
+        # 2. Check <root>/latest.json metadata
+        for root in roots:
+            meta_path = root / DYNAMIC_POINTER_META
+            if meta_path.is_file():
+                try:
+                    payload = json.loads(meta_path.read_text())
+                except (OSError, json.JSONDecodeError):
+                    payload = None
+                if isinstance(payload, dict) and isinstance(payload.get("checkpoint"), str):
+                    resolved = _resolve_pointer_target(payload["checkpoint"], root)
+                    if resolved is not None:
+                        return resolved
+        # 3. Scan search_roots for newest valid checkpoint directory
+        candidates: list[tuple[float, str, Path]] = []
+        for root in roots:
+            if not root.is_dir():
+                continue
+            try:
+                entries = list(root.iterdir())
+            except OSError:
+                continue
+            for entry in entries:
+                if entry.name == DYNAMIC_POINTER_NAME or entry.name.endswith(".tmp") or entry.name.startswith("."):
+                    continue
+                if _is_valid_checkpoint_dir(entry):
+                    try:
+                        mtime = entry.stat().st_mtime
+                    except OSError:
+                        continue
+                    candidates.append((mtime, entry.name, entry))
+                elif entry.is_dir():
+                    for sub in runmeta.checkpoint_paths(entry):
+                        if _is_valid_checkpoint_dir(sub):
+                            try:
+                                mtime = sub.stat().st_mtime
+                            except OSError:
+                                continue
+                            candidates.append((mtime, f"{entry.name}/{sub.name}", sub))
+        if candidates:
+            candidates.sort(key=lambda item: (item[0], item[1]))
+            return candidates[-1][2].resolve()
+        searched = ", ".join(str(r) for r in roots)
+        raise FileNotFoundError(
+            f"No dynamic checkpoint found in [{searched}]. "
+            f"Run training or publish a checkpoint with publish_dynamic_checkpoint()."
+        )
+
+    p = Path(path_or_spec)
+    if p.is_dir() and not _is_valid_checkpoint_dir(p):
+        ckpts = runmeta.checkpoint_paths(p)
+        if ckpts:
+            resumable = latest_resumable(p)
+            if resumable is not None:
+                return resumable
+            return ckpts[-1]
+    return p
+
+
+def publish_dynamic_checkpoint(
+    ckpt_path: str | Path,
+    dest_root: str | Path = "checkpoints",
+    *,
+    meta: dict | None = None,
+    prune_stale: bool = False,
+) -> Path:
+    """Atomically publish `ckpt_path` as `<dest_root>/latest` + `<dest_root>/latest.json`."""
+    target = Path(ckpt_path).resolve()
+    if not target.exists():
+        raise FileNotFoundError(f"Checkpoint path does not exist: {target}")
+    dest = Path(dest_root).resolve()
+    dest.mkdir(parents=True, exist_ok=True)
+
+    # Prefer a relative symlink when target is inside dest or shares the repo/cwd root.
+    repo_root = Path(__file__).resolve().parents[2]
+    cwd_root = Path.cwd().resolve()
+    link_target: str
+    if (
+        target.is_relative_to(dest)
+        or (target.is_relative_to(repo_root) and dest.is_relative_to(repo_root))
+        or (target.is_relative_to(cwd_root) and dest.is_relative_to(cwd_root))
+    ):
+        link_target = os.path.relpath(target, dest)
+    else:
+        link_target = str(target)
+
+    pointer = dest / DYNAMIC_POINTER_NAME
+    tmp_link = dest / f".{DYNAMIC_POINTER_NAME}.{os.getpid()}.tmp"
+    if tmp_link.exists() or tmp_link.is_symlink():
+        tmp_link.unlink()
+    os.symlink(link_target, tmp_link)
+    os.replace(tmp_link, pointer)
+
+    if target.is_relative_to(dest):
+        recorded_ckpt = str(target.relative_to(dest))
+    elif target.is_relative_to(cwd_root):
+        recorded_ckpt = str(target.relative_to(cwd_root))
+    elif target.is_relative_to(repo_root):
+        recorded_ckpt = str(target.relative_to(repo_root))
+    else:
+        recorded_ckpt = str(target)
+
+    payload = {
+        "checkpoint": recorded_ckpt,
+        "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "agent_notes": [PANIC_DIVE_AGENT_NOTE],
+        **(meta or {}),
+    }
+    runmeta.write_json(dest / DYNAMIC_POINTER_META, payload)
+
+    if prune_stale:
+        keep_names = {DYNAMIC_POINTER_NAME, DYNAMIC_POINTER_META, runmeta.THEATRE_FILENAME}
+        for entry in dest.iterdir():
+            if entry.name in keep_names or entry.name.startswith("."):
+                continue
+            if entry.is_symlink():
+                continue
+            try:
+                if entry.resolve() == target:
+                    continue
+            except OSError:
+                continue
+            if entry.is_dir() and _is_valid_checkpoint_dir(entry):
+                shutil.rmtree(entry)
+
+    return pointer
 
 
 def curriculum_compatibility(

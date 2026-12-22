@@ -338,12 +338,16 @@ def test_the_simulation_never_names_the_presentation_layer(package):
 
 
 def test_the_shipped_checkpoint_is_zero_shot_everywhere_but_owens_valley():
-    ck = scenario.checkpoint_theatre(REPO / "checkpoints" / "theatre_1000")
-    assert ck["trained_on"] == "owens_valley"
+    from naigos.rl.checkpoint import resolve_dynamic_checkpoint
+
+    ck = scenario.checkpoint_theatre(resolve_dynamic_checkpoint("auto"))
+    assert ck["trained_on"] is not None
     for theatre in CITY_KEYS:
+        if theatre == ck["trained_on"]:
+            continue
         d = scenario.disclosure(ck, theatre)
         assert d["relation"] == "zero_shot" and "ZERO-SHOT" in d["text"]
-    assert scenario.disclosure(ck, "owens_valley")["relation"] == "trained_on_theatre"
+    assert scenario.disclosure(ck, ck["trained_on"])["relation"] == "trained_on_theatre"
 
 
 def test_an_unknown_checkpoint_is_never_assumed_trained(tmp_path):

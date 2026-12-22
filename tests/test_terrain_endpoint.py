@@ -24,25 +24,31 @@ from naigos.data.geodetic import GeoRef  # noqa: E402
 from naigos.demo.live import Simulation, replay_payload  # noqa: E402
 from naigos.env.flight_env import NaigosEnv  # noqa: E402
 from naigos.env.terrain import sample_height  # noqa: E402
-from naigos.rl.checkpoint import load as load_checkpoint  # noqa: E402
+from naigos.rl.checkpoint import (  # noqa: E402
+    load as load_checkpoint,
+    obs_config_from_blob,
+    resolve_dynamic_checkpoint,
+)
 from naigos.rl.ppo import greedy_policy  # noqa: E402
-
-CKPT = Path("checkpoints/theatre_1000")
 
 
 @pytest.fixture(scope="module")
 def sim_and_notes():
     from naigos.env.theatre_bridge import env_from_theatre
 
-    if not CKPT.exists():
-        pytest.skip("no shipped checkpoint")
+    try:
+        ckpt = resolve_dynamic_checkpoint("auto")
+    except FileNotFoundError:
+        pytest.skip("no dynamic checkpoint")
     try:
         cfg, hmap, notes = env_from_theatre(aoi="tehran_basin", n_blue=4, n_threat=8, cell_m=500.0)
     except FileNotFoundError as e:
         pytest.skip(f"tehran_basin snapshot unavailable: {e}")
+    blob = load_checkpoint(ckpt)
+    cfg = cfg.replace(**obs_config_from_blob(blob))
     sim = Simulation(
         env=NaigosEnv(cfg, hmap=hmap),
-        policy=greedy_policy(load_checkpoint(CKPT)["actor"], cfg),
+        policy=greedy_policy(blob["actor"], cfg),
         georef=GeoRef(**notes["georef"]),
         reroll_s=0.0,
     )

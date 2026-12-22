@@ -50,6 +50,7 @@ from ..trajectory import (
     validate_dataset,
 )
 from . import runmeta
+from .runmeta import PANIC_DIVE_AGENT_NOTE
 
 INDEX_FILENAME = "trajectory_index.json"
 INDEX_PROTOCOL = "naigos-trajectory-index-v1"
@@ -196,6 +197,7 @@ def environment_record(
         ),
         "resource_bank": None,
         "collection": collection,
+        "agent_notes": [PANIC_DIVE_AGENT_NOTE],
     }
     if cfg.resource.enabled:
         from ..env.resource_bank import base_config_digest, resource_protocol
@@ -226,6 +228,7 @@ def policy_record(
         "resource_config": dataclasses.asdict(cfg.resource),
         "observation_schema_id": ckpt.observation_schema_for_cfg(cfg),
         "actor_schema_id": ckpt.actor_schema_for_cfg(cfg),
+        "agent_notes": [PANIC_DIVE_AGENT_NOTE],
         **extra,
     }
     if cfg.resource.enabled:
@@ -655,7 +658,10 @@ def new_shard(
         theatre=rec.theatre or theatre, route=route, scenario=scenario, seed=int(seed), code_commit=commit,
         code_dirty=dirty, environment_configuration=environment, policy=policy,
     )
-    note = " | ".join(x for x in (rec.description, description) if x)
+    parts = [x for x in (rec.description, description) if x]
+    if not any(PANIC_DIVE_AGENT_NOTE in p for p in parts):
+        parts.append(PANIC_DIVE_AGENT_NOTE)
+    note = " | ".join(parts)
     metadata = DatasetMetadata(dataset_id=name, created_at=_utc_now(), schema=schema, provenance=provenance,
                                description=note)
     return Shard(root, name, metadata, rec.chunk_steps, info)

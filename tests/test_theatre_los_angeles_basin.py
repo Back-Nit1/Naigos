@@ -258,7 +258,9 @@ def test_presentation_geometry_is_never_the_physics_geometry():
 
 
 def test_the_scene_says_notional_zero_shot_and_uses_the_local_profile():
-    ck = scenario.checkpoint_theatre(REPO / "checkpoints" / "theatre_1000")
+    from naigos.rl.checkpoint import resolve_dynamic_checkpoint
+
+    ck = scenario.checkpoint_theatre(resolve_dynamic_checkpoint("auto"))
     p = presentation.resolve(AOI, "urban-presentation", checkpoint=ck)
     f = p.scene_fields()
     assert f["scenario"]["label"] == "notional contested-airspace simulation"

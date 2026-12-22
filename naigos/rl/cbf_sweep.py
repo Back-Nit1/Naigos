@@ -44,7 +44,7 @@ can be asserted in a test.
 
     payload = run_sweep(
         grid=SweepGrid(margins=(0.0, 1500.0, 3000.0)),
-        checkpoint="checkpoints/theatre_1000",
+        checkpoint="auto",
         n_seeds=16,
     )
     print(markdown_summary(payload))
@@ -476,6 +476,7 @@ def env_config_from_blob(blob: dict, **overrides) -> EnvConfig:
     # Checkpoint metadata, not the stored dict, is the resource authority: it
     # restores tuple fields and refuses a model/config disagreement.
     kw["resource"] = ckpt_mod.resource_config_from_blob(blob)
+    kw.update(ckpt_mod.obs_config_from_blob(blob))
     kw.update(overrides)
     return EnvConfig(**kw)
 
@@ -574,7 +575,10 @@ def run_sweep(
 
     blob = None
     if checkpoint is not None:
-        path = Path(checkpoint)
+        try:
+            path = ckpt_mod.resolve_dynamic_checkpoint(checkpoint)
+        except FileNotFoundError as e:
+            raise SweepConfigError(f"checkpoint not found: {checkpoint}") from e
         if not path.exists():
             raise SweepConfigError(f"checkpoint not found: {path}")
         blob = ckpt_mod.load(path)
