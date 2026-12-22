@@ -78,6 +78,8 @@ SUBMISSION_CLAIMS_DICT = "naigos-run-submission-claims"
 # --- modal plumbing ----------------------------------------------------------
 
 
+# This script is your remote control. It runs on your laptop and never trains
+# anything itself; it asks Modal to, then reads the results back.
 def _require_modal():
     try:
         import modal  # noqa: F401
@@ -101,6 +103,7 @@ def _modal_cli(*args: str) -> int:
     return subprocess.run(["modal", *args]).returncode
 
 
+# Find the cloud function we published with `modal deploy`.
 def _deployed_function(tag: str):
     """Look up a deployed function, tolerating the client's API renames.
 
@@ -126,6 +129,7 @@ def _deployed_function(tag: str):
     )
 
 
+# Get a handle on a job we started earlier, using its ticket id.
 def _function_call(job_id: str):
     modal = _require_modal()
     try:
@@ -161,6 +165,7 @@ def _remote_state(job_id: str | None) -> object:
         return e
 
 
+# The shared cloud disk where all runs live.
 def _volume():
     modal = _require_modal()
     return modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)
@@ -195,6 +200,8 @@ def _put_volume_json(remote_path: str, payload: dict) -> None:
             batch.put_file(str(local), remote_path)
 
 
+# Reserve the run name first, so pressing submit twice cannot rent two GPUs
+# for the same run.
 def _claim_submission(run_name: str, meta: dict) -> dict:
     """Atomically claim one new run name before any billable spawn.
 
@@ -375,6 +382,8 @@ def _check_not_live(run_name: str, *, allow_terminal: bool = False) -> None:
         )
 
 
+# The moment money starts: write a "queued" note on the disk, then `.spawn()`,
+# which tells Modal to run the job and returns immediately with a ticket id.
 def _spawn(prof, name: str, meta: dict, spec: dict, *, gpu: str) -> str:
     tag = "smoke_remote" if prof.name == "smoke" else "train_remote"
     timeout = SMOKE_TIMEOUT_S if prof.name == "smoke" else TIMEOUT_S
@@ -457,6 +466,7 @@ def submit_prepared(
     return _spawn(prof, name, meta, spec, gpu=gpu)
 
 
+# `submit`: start a new training run.
 def cmd_submit(a) -> int:
     prof, name, code, meta = _build_launch(a)
     spec = {
@@ -466,6 +476,7 @@ def cmd_submit(a) -> int:
         "synthetic": a.synthetic,
         "aoi": a.aoi or None,
         "use_cbf": a.cbf,
+        "record_worlds": a.record_worlds,
         "resume_from": None,
         "resume_overrides": [],
         "force_unlock": a.force_unlock,
@@ -560,6 +571,7 @@ def cmd_resume(a) -> int:
         # is a question only the Volume can answer, and the answer may have
         # moved between submission and execution.
         "resume_from": "auto",
+        "record_worlds": a.record_worlds,
         "resume_overrides": list(a.override_resume),
         "force_unlock": a.force_unlock,
         "job_id": None,
@@ -576,6 +588,7 @@ def cmd_resume(a) -> int:
 # --- status / logs / cancel --------------------------------------------------
 
 
+# `status`: how is my run doing?
 def cmd_status(a) -> int:
     name = runmeta.validate_run_name(a.run_name)
     manifest = _read_volume_json(f"{name}/{runmeta.MANIFEST_FILENAME}")
@@ -672,6 +685,7 @@ def cmd_logs(a) -> int:
     return 0
 
 
+# `cancel`: stop the job (and the billing). Saved files stay.
 def cmd_cancel(a) -> int:
     name = runmeta.validate_run_name(a.run_name)
     manifest = _read_volume_json(f"{name}/{runmeta.MANIFEST_FILENAME}")
@@ -703,6 +717,7 @@ def cmd_list(a) -> int:
     return _modal_cli("volume", "ls", VOLUME_NAME, a.path)
 
 
+# `fetch`: download a run to this laptop and check it is complete.
 def cmd_fetch(a) -> int:
     name = runmeta.validate_run_name(a.run_name)
     dest = Path(a.dest)
@@ -756,6 +771,8 @@ def _add_launch_args(p, *, with_run_name: bool = True) -> None:
                        ("--n-threat", int)):
         p.add_argument(flag, type=kind, default=0, help="override the profile's value")
     p.add_argument("--cell-m", type=float, default=0.0, help="override the profile's value")
+    p.add_argument("--record-worlds", type=int, default=16,
+                   help="save traces from the first N training worlds (0: save none)")
     p.add_argument("--force-unlock", action="store_true",
                    help="take the run directory's writer lock from a worker that is gone")
 

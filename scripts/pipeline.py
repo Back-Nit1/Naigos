@@ -52,6 +52,8 @@ DEPLOY_HINT = "modal deploy -m naigos.rl.modal_pipeline"
 # --- transport ---------------------------------------------------------------------
 
 
+# Remote control for the timed pipeline (`modal_pipeline.py`). It runs on your
+# laptop and calls the cloud functions published by `modal deploy`.
 def _deployed(fn_name: str):
     try:
         import modal
@@ -81,6 +83,7 @@ def _offline_services(volume_dir: str):
                            code=runmeta.git_info(REPO))
 
 
+# Send one command (status, pause, ...) to the cloud `admin` function.
 def call_admin(a, command: str, args: dict | None = None) -> dict:
     args = dict(args or {})
     if getattr(a, "volume_dir", None):
@@ -202,6 +205,7 @@ def cmd_rollback(a) -> int:
     return 1
 
 
+# `pause`: the brake. No new paid jobs start until `resume`.
 def cmd_pause(a) -> int:
     _print(a, call_admin(a, "pause", {"reason": a.reason, "actor": a.approver}))
     return 0
@@ -227,6 +231,7 @@ def cmd_unlock(a) -> int:
     return 0
 
 
+# `run-now`: do a timed job right away instead of waiting for its timer.
 def cmd_run_now(a) -> int:
     _print(a, call_admin(a, "run-now", {"kind": a.kind}))
     return 0
@@ -243,6 +248,7 @@ def cmd_config(a) -> int:
     return 0
 
 
+# `seed`: first-time upload of local data to the cloud disk.
 def cmd_seed(a) -> int:
     """Bootstrap the first snapshot from this clone's cited research cache.
 

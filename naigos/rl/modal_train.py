@@ -56,6 +56,14 @@ try:
 except ImportError:  # pragma: no cover - modal is not a hard dependency
     modal = None
 
+# HOW MODAL IS USED IN THIS FILE, IN SHORT
+# 1. Your laptop says "deploy": Modal builds a Linux box with our code in it.
+# 2. Your laptop says "submit": Modal rents a GPU, starts that box and trains.
+# 3. Results are written to a shared cloud disk (a "Volume").
+# 4. You close the laptop if you like, and download the results later.
+#
+# Names Modal knows us by: the app, the disk, and where the disk appears
+# inside the rented machine.
 APP_NAME = "naigos"
 VOLUME_NAME = "naigos-runs"
 RUNS_ROOT = "/runs"
@@ -65,6 +73,9 @@ LOG_FILENAME = "train.log"
 # evidence about the code inside an already-deployed function. Capture the
 # deploy-time checkout independently and bake it into the image recipe. The
 # worker refuses a request unless these values match the requested metadata.
+# Safety check: "is the code in the cloud the same code I have here?"
+# At deploy time we stamp the git commit into the box. A job asking for a
+# different commit is refused.
 _SOURCE_COMMIT_ENV = "NAIGOS_IMAGE_SOURCE_COMMIT"
 _SOURCE_DIRTY_ENV = "NAIGOS_IMAGE_SOURCE_DIRTY"
 _RESOURCE_ENV = "NAIGOS_IMAGE_RESOURCE_RESERVATION"
@@ -117,6 +128,7 @@ def verify_image_source(requested: dict, environ=None) -> dict:
 # the first run's `perf.json` will confirm or refute, at which point this is the
 # number to revisit.
 GPU_KIND = os.environ.get("NAIGOS_MODAL_GPU", "A100")
+# How much hardware each job rents: number of GPUs, CPU cores and memory.
 GPU_COUNT = 1
 CPU_CORES = float(os.environ.get("NAIGOS_MODAL_CPU_CORES", "4"))
 MEMORY_MIB = int(os.environ.get("NAIGOS_MODAL_MEMORY_MIB", str(16 * 1024)))
@@ -159,7 +171,12 @@ MAX_RETRIES = int(os.environ.get("NAIGOS_MODAL_RETRIES", 0))
 # how much GPU time a crash can destroy, so it is a budget number too: `full`
 # checkpoints every 200 iterations of 3000.
 
+# Everything below only exists if the `modal` package is installed, so the
+# rest of the project (and the tests) work without it.
 if modal is not None:
+    # The "image" is the recipe for the rented machine: Linux, Python, the
+    # libraries (JAX built for NVIDIA GPUs), then copies of our code and data.
+    # Modal builds it once and reuses it until something changes.
     image = (
         modal.Image.debian_slim(python_version="3.12")
         .pip_install(
@@ -186,9 +203,12 @@ if modal is not None:
         .add_local_dir("components", remote_path="/root/components")
         .add_local_dir("data_cache", remote_path="/root/data_cache")
     )
+    # The app groups our cloud functions. The Volume is a disk that survives after
+    # a job ends; anything not saved there is thrown away with the machine.
     app = modal.App(APP_NAME, image=image)
     volume = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)
 
+    # Prints go to the Modal dashboard AND to a log file on the Volume.
     class _Tee(io.TextIOBase):
         """Duplicate the worker's output into `<run>/train.log` on the Volume.
 
@@ -229,6 +249,11 @@ if modal is not None:
             return modal.current_function_call_id()
         return None
 
+    # This is one training job, start to finish, running on the rented GPU:
+    # lock the run's folder, mark it "running", check the machine, train, then
+    # record how it ended (even if it crashed) and save everything.
+    # `volume.commit()` means "save to the cloud disk now".
+    # `volume.reload()` means "show me what others saved".
     def _train_impl(spec: dict, meta: dict) -> dict:
         """Run one training job into `/runs/<run_name>` on the Volume.
 
@@ -309,6 +334,8 @@ if modal is not None:
             volume.commit()
         return summary
 
+    # Quick health checks before spending GPU time: libraries load, code matches,
+    # a GPU is really there, the data is there, the disk can be written.
     def _preflight(out: Path, rm, meta: dict) -> dict:
         """Answer, by name, each thing a smoke run exists to prove.
 
@@ -430,6 +457,7 @@ if modal is not None:
                 )
             print(f"[resume] selected {resume_path.name} from {out}")
 
+        # Called during training so `status` can show how far along the job is.
         def progress(info: dict) -> None:
             rm.refresh_writer_lock(out)  # else the lock reads as abandoned after LOCK_STALE_S
             rm.update_manifest(
@@ -454,6 +482,16 @@ if modal is not None:
                 "resource_reservation": image_resource_reservation(),
             },
         }
+        # Traces: save what the aircraft saw and did during training, so later
+        # agents can learn from it. Only the first N of the parallel worlds are
+        # saved, to keep the Volume from filling up. 0 means save nothing.
+        # They land in `<run>/trajectories/` and `fetch` downloads them.
+        recording = None
+        if spec.get("record_worlds"):
+            from naigos.rl.trajectory_recording import RecordingConfig
+
+            recording = RecordingConfig(enabled=True, max_worlds=spec["record_worlds"])
+
         _, history = run(
             cfg,
             PPOConfig(**profile.ppo_kwargs()),
@@ -461,6 +499,7 @@ if modal is not None:
                 out_dir=str(out),
                 seed=spec["seed"],
                 use_cbf=spec["use_cbf"],
+                recording=recording,
                 **profile.train_kwargs(),
             ),
             hmap=hmap,
@@ -507,6 +546,10 @@ if modal is not None:
     @app.function(gpu=GPU_KIND, cpu=CPU_CORES, memory=MEMORY_MIB,
                   timeout=TIMEOUT_S, retries=MAX_RETRIES,
                   volumes={RUNS_ROOT: volume})
+    # `@app.function` turns a normal Python function into a cloud function.
+    # The settings in the brackets are what to rent: GPU, CPU, memory, the longest
+    # it may run, no automatic retries, and which disk to attach.
+    # This one is for real training runs.
     def train_remote(spec: dict, meta: dict) -> dict:
         """The long-run entry point. Six-hour default ceiling."""
         return _train_impl(spec, meta)
@@ -514,6 +557,8 @@ if modal is not None:
     @app.function(gpu=GPU_KIND, cpu=CPU_CORES, memory=MEMORY_MIB,
                   timeout=SMOKE_TIMEOUT_S, retries=MAX_RETRIES,
                   volumes={RUNS_ROOT: volume})
+    # The same job with a short time limit, for the tiny "does it work at all?"
+    # run. A stuck test cannot keep billing for hours.
     def smoke_remote(spec: dict, meta: dict) -> dict:
         """Same code, same GPU, a thirty-minute ceiling.
 
@@ -523,6 +568,7 @@ if modal is not None:
         """
         return _train_impl(spec, meta)
 
+    # Lets your laptop read a file from the cloud disk without renting a GPU.
     def read_volume_json(remote_path: str) -> dict | None:
         """Read one JSON file off the Volume from the launching machine."""
         try:
@@ -547,6 +593,8 @@ if modal is not None:
         """Read `/runs/.smoke_ok` off the Volume from the launching machine."""
         return read_volume_json(runmeta.SMOKE_MARKER)
 
+    # `modal run` starts here. It runs on your laptop and waits for the job, so it
+    # is only for debugging. Normal use is `scripts/modal_runs.py submit`.
     @app.local_entrypoint()
     def main(
         profile: str = "smoke",

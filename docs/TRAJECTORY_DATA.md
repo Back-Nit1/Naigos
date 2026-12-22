@@ -285,7 +285,9 @@ metrics with recording absent, disabled and enabled).
 
 Shared CLI flags: `--record-trajectories [DIR]`, `--record-chunk-steps N`,
 `--record-prefix P`, `--record-max-worlds N` (PPO only). Scripted baselines
-(`train.baseline`) and the Modal path are not recorded; the Modal matrix gates
+(`train.baseline`) and the scheduled Modal pipeline are not recorded. Runs sent
+with `scripts/modal_runs.py submit` record the first 16 worlds by default
+(`--record-worlds N`, 0 to turn off); the Modal matrix gates
 are unchanged and still fail closed for GRU/resource cells.
 
 ### The collection boundary

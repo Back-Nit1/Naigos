@@ -144,6 +144,11 @@ def config_from_args(args) -> RecordingConfig | None:
 def _code_state() -> tuple[str, bool]:
     """(commit, dirty) of the checkout this module lives in; unknown = all zeros + dirty."""
     info = runmeta.git_info(Path(__file__).resolve().parents[2])
+    if not info.get("commit"):
+        # A Modal container has no `.git`; the deploy bakes the commit into these.
+        env_dirty = os.environ.get("NAIGOS_IMAGE_SOURCE_DIRTY")
+        info = {"commit": os.environ.get("NAIGOS_IMAGE_SOURCE_COMMIT"),
+                "dirty": None if env_dirty is None else env_dirty != "false"}
     commit = info.get("commit")
     if not commit or not re.fullmatch(r"[0-9a-f]{7,64}", commit):
         return "0" * 40, True

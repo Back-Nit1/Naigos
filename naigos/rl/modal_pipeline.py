@@ -60,12 +60,19 @@ try:
 except ImportError:  # pragma: no cover - modal is not a hard dependency
     modal = None
 
+# THE SECOND MODAL APP: training on a timer.
+# `modal_train.py` runs a job when you ask. This file runs jobs by itself:
+# fetch fresh data daily, train a candidate model nightly, test it on unseen
+# worlds, and keep it only if it passes. Once deployed it keeps running (and
+# billing) until you pause it with `scripts/pipeline.py pause`.
 REPO = Path(__file__).resolve().parents[2]
 APP_NAME = "naigos-pipeline"
 VOLUME_NAME = "naigos-runs"          # the same Volume as modal_train.py, under /pipeline
 LEASE_DICT_NAME = "naigos-pipeline-leases"
 VOL_MOUNT = "/vol"
 
+# Settings read when you deploy: which GPU, time limits, and whether cloud
+# jobs are cut off from the internet (they are by default).
 GPU_KIND = os.environ.get("NAIGOS_MODAL_GPU", "A100")
 TRAIN_TIMEOUT_S = int(os.environ.get("NAIGOS_PIPELINE_TRAIN_TIMEOUT_S", 4 * 3600))
 EVAL_TIMEOUT_S = int(os.environ.get("NAIGOS_PIPELINE_EVAL_TIMEOUT_S", 3600))
@@ -74,6 +81,7 @@ TICK_TIMEOUT_S = 600
 MAX_RETRIES = 0
 
 
+# Stamps the git commit into the machines, so every result says which code made it.
 def deployed_code() -> dict:
     """The commit this deployment runs.
 
@@ -106,6 +114,7 @@ if modal is not None:
     _ignore = ["**/__pycache__", "**/*.pyc"]
     _base = modal.Image.debian_slim(python_version="3.12")
 
+    # Each image below is a recipe for one kind of machine. This adds our code last.
     def _finish(image):
         # The commit is baked in last, after the dependency layers, so a new
         # commit re-uses the cached pip layers instead of rebuilding CUDA JAX.
@@ -114,8 +123,10 @@ if modal is not None:
         return image.env(_code_env()).add_local_dir(
             str(REPO / "naigos"), remote_path="/root/naigos", ignore=_ignore)
 
+    # Small, cheap machine that only decides what to do next.
     coordinator_image = _finish(_base.pip_install("numpy>=1.26"))
     # Research dependencies only -- no JAX, no training stack.
+    # Machine that downloads data. No GPU.
     snapshot_image = _finish(_base.pip_install(
         "numpy>=1.26", "requests>=2.31", "py3dep>=0.16", "rasterio>=1.3", "rioxarray>=0.15",
         "xarray>=2023.1", "pyproj>=3.6"))
@@ -123,15 +134,19 @@ if modal is not None:
     # a candidate trains on its snapshot, never on whatever the image carried.
     # pyproj: `env_from_theatre` needs it on every real-theatre run; orbax: `rl.checkpoint`
     # imports it directly (flax only pulls it in transitively).
+    # Machine that trains. Runs on the GPU.
     train_image = _finish(_base.pip_install(
         "jax[cuda12]>=0.4.34", "flax>=0.10", "optax>=0.2.3", "distrax>=0.1.5", "numpy>=1.26",
         "pyproj>=3.6", "orbax-checkpoint>=0.5",
         extra_index_url="https://storage.googleapis.com/jax-releases/jax_cuda_releases.html"))
+    # Machine that grades a trained model. CPU only, so scores repeat exactly.
     eval_image = _finish(_base.pip_install(
         "jax>=0.4.34", "flax>=0.10", "optax>=0.2.3", "distrax>=0.1.5", "numpy>=1.26",
         "pyproj>=3.6", "orbax-checkpoint>=0.5",
     ).env({"JAX_PLATFORMS": "cpu"}))
 
+    # The app, the shared disk, and a small shared dictionary used as a
+    # "do not disturb" sign so two jobs never work on the same thing.
     app = modal.App(APP_NAME)
     volume = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)
     lease_dict = modal.Dict.from_name(LEASE_DICT_NAME, create_if_missing=True)
@@ -140,6 +155,7 @@ if modal is not None:
 
     # --- services bound to Modal ----------------------------------------------------
 
+    # Save to the cloud disk, and refresh our view of it.
     def _commit() -> None:
         with contextlib.suppress(Exception):
             volume.commit()
@@ -148,6 +164,7 @@ if modal is not None:
         with contextlib.suppress(Exception):
             volume.reload()
 
+    # Ask Modal: is that earlier job still running, finished, or broken?
     def _remote_state(call_id: str | None):
         """Modal's account of a call; the same probe as scripts/modal_runs.py."""
         if not call_id:
@@ -175,11 +192,13 @@ if modal is not None:
             return json.loads(path.read_text())
         return None
 
+    # Start another cloud function and do not wait for it. Returns a ticket id.
     def _spawn(fn_name: str, payload: dict) -> str:
         fn = {"snapshot_worker": snapshot_worker, "train_candidate": train_candidate,
               "evaluate_candidate": evaluate_candidate}[fn_name]
         return fn.spawn(payload).object_id
 
+    # Bundles the Modal tools so the logic in `naigos/pipeline/` stays Modal-free.
     def _services():
         from naigos.pipeline import layout, leases, worker
 
@@ -222,6 +241,7 @@ if modal is not None:
 
     # --- the crons ------------------------------------------------------------------
 
+    # One alarm-clock ring: look at what is due and start it.
     def _tick(kind: str, manual: bool = False) -> dict:
         os.chdir("/root")
         from naigos.pipeline import coordinator
@@ -233,6 +253,7 @@ if modal is not None:
     _tick_kw = dict(image=coordinator_image, volumes=VOLUMES, timeout=TICK_TIMEOUT_S,
                     retries=MAX_RETRIES, max_containers=1)
 
+    # The three timers. `modal.Cron` means Modal runs these on schedule (UTC).
     @app.function(schedule=modal.Cron(SCHEDULE["snapshot_cron"], timezone="UTC"), **_tick_kw)
     def snapshot_tick() -> dict:
         """Daily: refresh the allowlisted inputs into a new immutable snapshot."""
@@ -250,6 +271,7 @@ if modal is not None:
 
     # --- the workers ----------------------------------------------------------------
 
+    # Downloads data and freezes it into a snapshot that never changes.
     @app.function(image=snapshot_image, volumes=VOLUMES, timeout=2 * 3600, retries=MAX_RETRIES)
     def snapshot_worker(payload: dict) -> dict:
         os.chdir("/root")
@@ -258,6 +280,7 @@ if modal is not None:
         rec = worker.run_snapshot(_services(), payload)
         return {"snapshot_id": rec["snapshot_id"], "content_sha256": rec["content"]["sha256"]}
 
+    # The actual training for one candidate model.
     def _gpu_trainer(*, out_dir: Path, meta: dict, profile: dict, seed: int, aoi: str,
                      use_cbf: bool, resume: bool) -> dict:
         """`naigos.rl.train.run` with the manifest bookkeeping of modal_train.py."""
@@ -328,6 +351,7 @@ if modal is not None:
 
     @app.function(image=train_image, gpu=GPU_KIND, volumes=VOLUMES, timeout=TRAIN_TIMEOUT_S,
                   retries=MAX_RETRIES, block_network=BLOCK_NETWORK)
+    # Cloud function that rents the GPU, trains, then asks for grading.
     def train_candidate(payload: dict) -> dict:
         os.chdir("/root")
         from naigos.pipeline import coordinator, layout, worker
@@ -344,6 +368,7 @@ if modal is not None:
         with _logged(svc.lay.candidate_dir(cid) / "train.log"):
             return worker.run_training(svc, payload, trainer=_gpu_trainer, dispatch_eval=dispatch_eval)
 
+    # Plays the new model (and the current best) on worlds neither trained on.
     def _cpu_measure(*, snapshot_root, plan, env_shape, candidate_ckpt, champion_ckpt) -> dict:
         from naigos.pipeline import evaluation as ev
 
@@ -362,6 +387,7 @@ if modal is not None:
     _eval_kw = dict(image=eval_image, cpu=4.0, memory=8192, volumes=VOLUMES,
                     timeout=EVAL_TIMEOUT_S, retries=MAX_RETRIES, block_network=BLOCK_NETWORK)
 
+    # Grades a candidate and records pass or fail.
     @app.function(**_eval_kw)
     def evaluate_candidate(payload: dict) -> dict:
         """Held-out evaluation, verifier, decision -- and the only automatic promoter."""
@@ -373,6 +399,7 @@ if modal is not None:
         with _logged(svc.lay.root / "status" / "logs" / f"evaluate__{cid}.log"):
             return worker.run_evaluation(svc, payload, measure=_cpu_measure)
 
+    # You, by hand: make this candidate the official best model.
     @app.function(**_eval_kw)
     def promote_candidate(candidate_id: str, actor: str, expected_generation: int | None = None,
                           note: str | None = None) -> dict:
@@ -389,6 +416,7 @@ if modal is not None:
         except Exception as e:  # noqa: BLE001 - reported, pointer untouched
             return {"ok": False, "error": runmeta.redact(f"{type(e).__name__}: {e}"), "problems": []}
 
+    # Undo: go back to an earlier official model.
     @app.function(**_eval_kw)
     def rollback_champion(generation: int, actor: str, note: str | None = None) -> dict:
         os.chdir("/root")
@@ -406,6 +434,7 @@ if modal is not None:
 
     @app.function(image=coordinator_image, volumes=VOLUMES, timeout=TICK_TIMEOUT_S,
                   retries=MAX_RETRIES)
+    # Handles the commands from `scripts/pipeline.py` (status, pause, resume...).
     def admin(command: str, args: dict | None = None) -> dict:
         """Everything scripts/pipeline.py asks of the deployment except promotion."""
         os.chdir("/root")
