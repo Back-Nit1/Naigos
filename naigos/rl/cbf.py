@@ -139,6 +139,9 @@ def _terrain_constraint(cbf: CBFConfig, cfg: EnvConfig, hmap, pos, psi, speed, g
     slope = gx * jnp.cos(psi) + gy * jnp.sin(psi)  # m per m along track
 
     h = pos[2] - ground - cfg.airframe.floor_agl - cbf.terrain_margin
+    # Clearance changes with vertical speed minus the rise of the ground under
+    # the moving aircraft. This local slope estimate can miss a steeper face
+    # beyond the current cell. The urban branch samples ahead separately.
     hdot = speed * (jnp.sin(gamma) - jnp.cos(gamma) * slope)
     psi1 = hdot + cbf.alpha1_terrain * h
 
@@ -328,6 +331,8 @@ def filter_action(
         gamma_from_roc = jnp.arcsin(jnp.clip(af.roc_max / jnp.maximum(speed, af.v_stall), -1.0, 1.0))
         gamma_lim = jnp.minimum(af.gamma_max, gamma_from_roc)
         gamma_min = _terrain_constraint(cbf, cfg, hmap, pos, psi, speed, gamma)
+        # This vertical correction is separate from the horizontal feasibility test.
+        # The normalized command can saturate before reaching the requested angle.
         a1 = jnp.maximum(a1, jnp.clip(gamma_min / gamma_lim, -1.0, 1.0))
 
     return jnp.stack([a0, a1, a2]), feasible
@@ -426,6 +431,9 @@ def filter_action_diagnostics(
             building_ahead = jnp.bool_(False)
         gamma_from_roc = jnp.arcsin(jnp.clip(af.roc_max / jnp.maximum(speed, af.v_stall), -1.0, 1.0))
         gamma_lim = jnp.minimum(af.gamma_max, gamma_from_roc) * authority
+        # The horizontal projection already set feasible. A climb demand beyond
+        # the available angle saturates here without changing that flag. A terrain
+        # reason bit records an intervention, even if the climb falls short.
         required = jnp.clip(gamma_min / jnp.maximum(gamma_lim, 1e-3), -1.0, 1.0)
         raised = required > action[1] + 1e-6
         a1 = jnp.maximum(a1, required)

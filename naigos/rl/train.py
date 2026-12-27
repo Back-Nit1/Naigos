@@ -1151,6 +1151,9 @@ def _run(
         cfg, hmap=hmap, urban_obstacles=urban_obstacles,
         env_origin_utm_m=env_origin_utm_m,
     )
+    # Survival controls opponent difficulty, while shootdowns control reward
+    # weights. A policy that trades shootdowns for terrain losses can still
+    # trigger stronger efficiency penalties.
     weights, sw, ew = rew_cur.weights_for(base_w, shootdown_rate)
 
     # `k_init` is derived from the seed the same way on a fresh run and on a
@@ -1276,12 +1279,17 @@ def _run(
     weights_arr = weights_to_array(weights)
     train_step = jax.jit(make_train(env, ppo_cfg, weights, record=recorder is not None))
     # On --resume the rollout is re-initialised, not checkpointed.
+    # Restoring a checkpoint keeps the optimizer and cumulative loss counts.
+    # A new rollout starts fresh flights, so the next samples can differ from
+    # an uninterrupted run even with the saved random key.
     rollout = fresh_rollout(env, start_iter)
     t0 = time.time() - wall_offset
 
     for it in range(start_iter + 1, train_cfg.iterations + 1):
         key, k_step = jax.random.split(key)
         t_it = time.perf_counter()
+        # The first call for a new set of shapes includes XLA compilation. The first
+        # greedy evaluation can compile a separate program after this timer stops.
         step_out = train_step(learner, rollout, k_step, weights_arr)
         learner, rollout, metrics = step_out[:3]
         # JAX dispatch is asynchronous, so the iteration is not over until a
@@ -1311,6 +1319,9 @@ def _run(
                 policy_family=ppo_cfg.policy_family,
                 policy_version=ppo_cfg.policy_version,
             )
+            # The printed R and cost come from sampled training actions. The outcome
+            # rates come from fresh greedy flights, optionally filtered by the CBF.
+            # With filtering enabled, the curriculum sees the assisted policy's results.
             shootdown_rate = ev["shootdown_rate"]
             survival_rate = ev["survival_rate"]
             if route_log is not None:
@@ -1364,6 +1375,9 @@ def _run(
                 # The recovery carrier: see `curriculum_state_from_history`.
                 "curriculum_state": cstate.to_dict(),
                 **({"plateau_reason": None} if plateau is not None else {}),
+                # Evaluation keys win on collisions. In history.json, shootdown_rate
+                # comes from evaluation. arrival_rate comes from the training segment,
+                # while objective_rate measures success on evaluation flights.
                 **metrics,
                 **ev,
             }
@@ -1371,6 +1385,8 @@ def _run(
             med, eps = snap["steady_iteration_s_median"], snap["env_steps_per_s"]
             # iteration 1 has only compiled, so there is no steady-state sample
             # yet; say so rather than printing a nan.
+            # The message depends on whether a steady sample exists. It can still say
+            # 'still compiling' after the first step and its evaluation have finished.
             rate = f"{med:.2f} s/it {eps / 1e3:.1f}k env-step/s" if med and eps else "still compiling"
             print(
                 f"[{it:4d}] R {metrics['reward']:8.1f} cost {metrics['cost']:6.3f} "

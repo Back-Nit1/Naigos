@@ -179,6 +179,9 @@ def _build_ego(
     herr = jnp.arctan2(jnp.sin(bearing - blue_psi), jnp.cos(bearing - blue_psi))
     phi_max = jnp.arccos(1.0 / af.n_max)
 
+    # The actor gets altitude above the current ground, vertical flight angle
+    # and speed. This vector has no terrain profile ahead. Two flights with
+    # identical local readings can face very different ridge heights.
     ego = jnp.stack(
         [
             (blue_speed - af.v_stall) / (af.v_max - af.v_stall),
@@ -229,6 +232,9 @@ def build(
     )
 
     sensed = sensed_mask(cfg, slant, vis, lock)  # (B, T)
+    # The simulator evaluates every threat pair. The actor gets only the nearest
+    # eligible contacts within the query radius. A remembered lock can pass the
+    # sensing test and still fall outside this search or the fixed slot count.
     t_idx, t_mask = sh.topk_neighbours(
         cfg.hash,
         cfg.terrain,
@@ -239,6 +245,8 @@ def build(
         pair_valid=sensed,
     )
     tf = threat_features(cfg, blue_pos, blue_psi, tstate, tparams, pd, lock, t_idx)
+    # Padding gathers a real row for indexing safety. Zero its features and
+    # pass the mask to the network so it cannot count the row as a contact.
     tf = tf * t_mask[..., None]
 
     # friendlies: exclude self by marking the query point itself invalid per-row

@@ -82,6 +82,9 @@ def los_clearance(
 
     Shapes broadcast: `p_from` and `p_to` are (..., 3); the result is (...).
     """
+    # Sample the midpoint of each equal segment along the radar ray. With a
+    # fixed sample count, longer rays leave larger gaps between checks. A ridge
+    # narrower than the spacing may fall between samples.
     s = (jnp.arange(dcfg.los_samples, dtype=jnp.float32) + 0.5) / dcfg.los_samples
     s = s.reshape((1,) * (p_from.ndim - 1) + (dcfg.los_samples,))  # (..., S)
 
@@ -98,6 +101,9 @@ def los_clearance(
     d2 = (1.0 - s) * d_horiz
     drop = d1 * d2 / (2.0 * dcfg.earth_radius_eff)
 
+    # The smallest clearance along the ray controls visibility. Low altitude
+    # alone says little about masking until we know where the emitter is and
+    # what terrain lies between it and the aircraft.
     clearance = (pz - drop) - ground  # (..., S)
     return jnp.min(clearance, axis=-1)
 

@@ -145,6 +145,9 @@ def step(
     truth["turbulence_intensity"] = jnp.sqrt(background * background + mechanical * mechanical)
     scales = jnp.asarray(cfg.scale_length_m, dtype=jnp.float32)
     tau = scales[None, :] / jnp.maximum(true_airspeed_mps[:, None], 1.0)
+    # The same spatial gust scale passes more quickly at higher airspeed.
+    # The exponential factor retains more of the previous gust at small dt.
+    # The innovation below rescales the new noise to preserve variance before clipping.
     a = jnp.exp(-dt / jnp.maximum(tau, 1e-3))
     sigma = truth["turbulence_intensity"][:, None]
     key = jax.random.fold_in(state.stream_key, step_index.astype(jnp.uint32) + jnp.uint32(1))

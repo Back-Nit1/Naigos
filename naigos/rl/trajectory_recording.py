@@ -851,6 +851,9 @@ class TrainingRecorder:
 
     def ingest(self, evidence, iteration: int) -> None:
         """Append one PPO segment's evidence (time-major ``(T, n_envs, ...)``)."""
+        # Recording runs outside the PPO step timer. Device transfer and shard
+        # writes can increase wall time even when the reported step rate is steady.
+        # Slice before transfer so unrecorded worlds stay on the device.
         k = self.n_worlds
         host = jax.device_get(jax.tree.map(lambda a: a[:, :k], evidence))  # slice on device, transfer once
         for w, world in enumerate(self._worlds):

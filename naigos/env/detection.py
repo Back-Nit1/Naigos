@@ -121,6 +121,9 @@ def detection_probability(
         kind_params["alt_max"][:, None],
     )
 
+    # Visibility scales the signal-based detection probability. The altitude
+    # gate and emitter activity can also reduce detection, so a low value
+    # alone cannot tell us whether terrain blocked the ray.
     pd = pd_snr * vis * gate * threat_active[:, None].astype(jnp.float32)
     return {"pd": pd, "slant": slant, "vis": vis, "alt_agl": alt_agl, "snr_db": s}
 
@@ -167,6 +170,9 @@ def engagement(
 
     locked = (lock >= dcfg.lock_threshold).astype(jnp.float32)
     ready = (dwell >= kind_params["reaction_latency"][:, None]).astype(jnp.float32)
+    # A contact must satisfy all three conditions on this step. Visibility
+    # acts upstream through the track update, so an existing lock can persist
+    # through a brief interruption in line of sight.
     firing = in_envelope * locked * ready
 
     # p_kill is a per-SECOND hazard, so a step of length dt survives it with
@@ -174,5 +180,8 @@ def engagement(
     # dt-dependent -- the calibration bug prompt.md s5 warns about.
     p_step = 1.0 - (1.0 - jnp.clip(kind_params["p_kill"], 0.0, 0.999)) ** dt
     h = firing * p_step[:, None]
+    # Assume independent hazards across threats. Multiply the probabilities
+    # of surviving each one, then take the complement for a single draw per
+    # aircraft. Summing the hazards could give a probability above one.
     hazard = 1.0 - jnp.prod(1.0 - jnp.clip(h, 0.0, 0.999), axis=0)
     return in_envelope, firing, hazard

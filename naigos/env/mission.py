@@ -134,12 +134,16 @@ def advance(
         next_idx = idx
         dwell = state.dwell_s
     elif cfg.family == "time_on_station":
+        # Only uninterrupted time inside both the horizontal and vertical limits
+        # counts. Leaving the station for one step resets the timer.
         dwell = jnp.where(inside & active, state.dwell_s + dt, 0.0)
         primary_now = (dwell >= cfg.dwell_required_s) & active & ~loss
         recovered_now = jnp.zeros((b,), dtype=bool)
         next_idx = idx
     else:
         reached_stage = inside & active & ~loss
+        # Stage arrays have fixed shapes for JAX. Count the valid entries to find
+        # the final target so padded slots never become required waypoints.
         last = idx >= (jnp.sum(state.stage_mask, axis=-1) - 1)
         primary_now = reached_stage & last
         next_idx = jnp.where(reached_stage & ~last, idx + 1, idx)

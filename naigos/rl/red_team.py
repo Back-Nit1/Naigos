@@ -68,6 +68,9 @@ def scripted_red(
     rel = tp - threats.pos
     rng = jnp.linalg.norm(rel[:, :2], axis=-1) + 1e-6
     closing = jnp.maximum(params["speed"], 1.0)
+    # Estimate intercept time from range and nominal threat speed. The lead
+    # point assumes the target keeps its current velocity. The next step can
+    # revise that estimate if the target turns.
     t_go = jnp.clip(rng / closing, 0.0, 120.0)
     lead = tp[:, :2] + tv[:, :2] * t_go[:, None]
 
@@ -455,6 +458,9 @@ class RedCurriculum:
                 reason = "held"
             new_state = dataclasses.replace(state, level=before, last_reason=reason)
         else:
+            # After a level change, clear the smoothing history so results from the
+            # previous difficulty cannot immediately trigger another change. Keep the
+            # lifetime observation count for reporting.
             new_state = CurriculumState(
                 level=after,
                 window=(),

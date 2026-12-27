@@ -183,6 +183,9 @@ class DecisionEnv:
         masked = e0._replace(objective=away, resource=e0.resource._replace(
             diversion_active=e0.resource.diversion_active & s.leaving[:, None]))
         e, terms, done, info, tparams, raw_det, air_vel = self.inner._step_core(masked, action)
+        # Restore the real target before constructing the next observation. Rebase
+        # the distance cache too, otherwise the temporary faraway objective would
+        # create a spurious progress jump on the next step.
         e = e._replace(objective=e0.objective, prev_dist=jnp.linalg.norm((e0.objective - e.air.pos)[:, :2], axis=-1),
                        resource=e.resource._replace(diversion_active=e0.resource.diversion_active))
         ob = self.inner._observe_from_geometry(
@@ -192,6 +195,8 @@ class DecisionEnv:
         timed_out = (e.t >= self.cfg.max_steps) & flying
         outcome = d.classify(s.outcome, e.alive, e.reached, e.resource.diverted, timed_out,
                              s.choice, s.safety, s.justified)
+        # These timers track consecutive seconds. A single step below the risk
+        # threshold clears the accumulated time, even after a long exposure.
         risk_s = jnp.where(self._own_lock(ob) > card.risk_limit, s.risk_s + self.cfg.dt, 0.0)
         nxt = s._replace(env=e, outcome=outcome, risk_s=risk_s)
         hold_s = jnp.where(d.blocked(card, self.facts(nxt, ob)), s.hold_s + self.cfg.dt, s.hold_s)

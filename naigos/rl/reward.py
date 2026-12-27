@@ -104,6 +104,9 @@ class RewardCurriculum:
 
     def weights_for(self, base: RewardWeights, shootdown_rate: float) -> tuple[RewardWeights, float, float]:
         lo, hi = self.efficiency_full_below, self.efficiency_on_below
+        # At the upper threshold, fuel, maneuver and time costs are off. As the
+        # shootdown rate falls, these costs grow and exposure shaping weakens.
+        # The terminal loss penalty stays in force throughout.
         e = (hi - shootdown_rate) / max(hi - lo, 1e-6)
         e = float(min(max(e, 0.0), 1.0))
         s = 1.0 - (1.0 - self.survival_floor) * e
@@ -112,6 +115,8 @@ class RewardCurriculum:
 
 def aircraft_lost(terms: RewardTerms) -> jnp.ndarray:
     """Any terminal loss of the airframe, however it happened. (B,)."""
+    # Several events can coincide on one step. Count at most one lost aircraft
+    # for the budget even if both the terrain and bounds flags fired.
     return jnp.clip(
         terms.shotdown + terms.terrain_violation + terms.building_collision
         + terms.bounds_violation + terms.out_of_fuel,
@@ -131,6 +136,8 @@ def compute(terms: RewardTerms, w: RewardWeights, alive_mask=None) -> jnp.ndarra
     gate = jnp.clip(gate, 0.0, 1.0)
     prog = jnp.where(terms.progress > 0.0, terms.progress * gate, terms.progress)
     step = getattr(terms, "step", 0.0)
+    # Compensate for discounting a late loss by increasing its immediate penalty.
+    # Once the cap binds, delaying the loss can still reduce its discounted cost.
     loss_scale = jnp.minimum(jnp.exp(-jnp.log(w.gamma) * step), w.loss_discount_cap)
     r = (
         w.progress * (prog / 1_000.0)  # per km
@@ -138,6 +145,8 @@ def compute(terms: RewardTerms, w: RewardWeights, alive_mask=None) -> jnp.ndarra
         + w.diverted * terms.diverted
         - w.exposure * terms.exposure
         - w.lock * (lock_level + w.lock_escalation * lock_level**2)
+        # The progress gate treats any occupied envelope alike. This penalty uses
+        # the full count, so overlapping threats can cost up to three times as much.
         - w.envelope * terms.envelope_dwell
         - w.aircraft_loss * loss_scale * aircraft_lost(terms)
         + w.low_agl_dive * low_agl_dive
