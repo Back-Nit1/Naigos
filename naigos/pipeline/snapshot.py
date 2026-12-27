@@ -123,7 +123,7 @@ def validate_tree(
         problems.append("cache/manifest.json is missing: no provenance ledger")
     else:
         try:
-            manifest = json.loads(mpath.read_text())
+            manifest = json.loads(layout.read_text_utf8(mpath))
             if not isinstance(manifest, dict):
                 raise ValueError("not an object")
         except (ValueError, OSError) as e:
@@ -170,14 +170,14 @@ def validate_tree(
             problems.append(f"required component {cid} is missing")
             continue
         try:
-            docs[cid] = json.loads(path.read_text())
+            docs[cid] = json.loads(layout.read_text_utf8(path))
         except (ValueError, OSError) as e:
             problems.append(f"component {cid} does not parse: {e}")
     for path in sorted(comp_dir.glob("*.json")) if comp_dir.is_dir() else []:
         cid = path.stem
         if cid not in docs:
             try:
-                docs[cid] = json.loads(path.read_text())
+                docs[cid] = json.loads(layout.read_text_utf8(path))
             except (ValueError, OSError) as e:
                 problems.append(f"component {cid} does not parse: {e}")
     for cid, doc in sorted(docs.items()):
@@ -284,7 +284,7 @@ def stage_local_copy(lay: layout.Layout, sid: str, dest: str | os.PathLike) -> P
     rec = layout.read_json(lay.snapshot_record(sid))
     dest = Path(dest)
     if dest.exists():
-        shutil.rmtree(dest)
+        layout.rmtree_retry(dest)
     shutil.copytree(lay.snapshot_dir(sid), dest, copy_function=shutil.copy2)
     if content_digest(dest)["sha256"] != (rec.get("content") or {}).get("sha256"):
         raise SnapshotError(f"local copy of {sid} does not hash to its record")
@@ -319,16 +319,16 @@ def seed_staging(staging: Path, parent: Path | None, refresh_sources: list[str])
     shutil.copytree(parent / CACHE_DIRNAME, cache_dir, dirs_exist_ok=True, copy_function=shutil.copy2)
     shutil.copytree(parent / COMPONENTS_DIRNAME, comp_dir, dirs_exist_ok=True, copy_function=shutil.copy2)
     mpath = cache_dir / "manifest.json"
-    manifest = json.loads(mpath.read_text()) if mpath.exists() else {}
+    manifest = json.loads(layout.read_text_utf8(mpath)) if mpath.exists() else {}
     dropped = []
     for key, entry in list(manifest.items()):
         if entry.get("source_key") in refresh_sources:
             rel = _safe_rel(entry.get("path"))
             if rel and (cache_dir / rel).exists():
-                (cache_dir / rel).unlink()
+                layout.unlink_file(cache_dir / rel)
             del manifest[key]
             dropped.append(key)
-    mpath.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    layout.write_text_utf8(mpath, json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     return sorted(dropped)
 
 
@@ -353,9 +353,9 @@ def run_research_subprocess(*, staging: Path, aoi: str, skip_flights: bool, flig
     if proc.returncode != 0:
         raise SnapshotError(f"research build exited {proc.returncode}: {tail}")
     try:
-        payload = json.loads(result.read_text())
+        payload = json.loads(layout.read_text_utf8(result))
     finally:
-        result.unlink(missing_ok=True)
+        layout.unlink_file(result, missing_ok=True)
     payload["log_tail"] = tail
     return payload
 
@@ -365,7 +365,7 @@ def build_record(*, sid: str, staging: Path, aoi_name: str, window: str, idempot
                  dropped: list[str], refresh_sources: list[str], started_utc: str,
                  research: dict, origin: str = "scheduled") -> dict:
     aoi = get_aoi(aoi_name)
-    manifest = json.loads((staging / CACHE_DIRNAME / "manifest.json").read_text())
+    manifest = json.loads(layout.read_text_utf8(staging / CACHE_DIRNAME / "manifest.json"))
     comp_dir = staging / COMPONENTS_DIRNAME
     return {
         "schema": SNAPSHOT_SCHEMA,
@@ -402,7 +402,7 @@ def publish(lay: layout.Layout, sid: str, staging: Path, record: dict, *, aoi_na
         raise layout.ImmutableRecordError(f"{final} already exists; snapshots are never rewritten")
     layout.write_once_json(staging / layout.SNAPSHOT_RECORD, record)
     final.parent.mkdir(parents=True, exist_ok=True)
-    os.rename(staging, final)  # same filesystem; fails if final appeared meanwhile
+    layout.rename_path(staging, final)  # same filesystem; fails if final appeared meanwhile
     return final
 
 
@@ -415,7 +415,7 @@ def build(lay: layout.Layout, *, sid: str, attempt: int, cfg: dict, window: str,
     scfg = cfg["snapshot"]
     staging = lay.staging_dir(sid, attempt)
     if staging.exists():
-        shutil.rmtree(staging)  # a previous attempt's leftovers; staging is never published as-is
+        layout.rmtree_retry(staging)  # a previous attempt's leftovers; staging is never published as-is
     started = layout.utc_stamp()
     parent = latest_completed(lay, aoi_name=aoi_name)
     on_progress(f"seeding from {parent or 'nothing (first snapshot)'}")
@@ -457,7 +457,7 @@ def prepare_seed(local_cache: Path, local_components: Path, aoi_name: str, dest:
     scoped = local_components / "aoi" / aoi_name
     if not scoped.is_dir():
         return [f"{scoped} does not exist: run `naigos-research --aoi {aoi_name}` first"]
-    manifest = json.loads((local_cache / "manifest.json").read_text())
+    manifest = json.loads(layout.read_text_utf8(local_cache / "manifest.json"))
     keep = {k: v for k, v in manifest.items() if not _other_aoi_scoped(k, aoi_name)}
     (dest / CACHE_DIRNAME).mkdir(parents=True, exist_ok=True)
     for entry in keep.values():
@@ -468,16 +468,21 @@ def prepare_seed(local_cache: Path, local_components: Path, aoi_name: str, dest:
         if src.is_file():
             (dest / CACHE_DIRNAME / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dest / CACHE_DIRNAME / rel)
-    (dest / CACHE_DIRNAME / "manifest.json").write_text(json.dumps(keep, indent=2, sort_keys=True) + "\n")
+    layout.write_text_utf8(
+        dest / CACHE_DIRNAME / "manifest.json",
+        json.dumps(keep, indent=2, sort_keys=True) + "\n",
+    )
     # The AOI-scoped copy is the authoritative one for this theatre; it becomes
     # both the top-level set and the scoped set, as a research run would write.
     for target in (dest / COMPONENTS_DIRNAME, dest / COMPONENTS_DIRNAME / "aoi" / aoi_name):
         target.mkdir(parents=True, exist_ok=True)
         for f in sorted(scoped.glob("*.json")):
             shutil.copy2(f, target / f.name)
-    (dest / DATA_DOC).write_text(
+    layout.write_text_utf8(
+        dest / DATA_DOC,
         f"# DATA.md - provenance\n\nOperator-seeded snapshot for {aoi_name}, assembled from a local "
-        "research cache. Every artifact below is listed with its sha256 in cache/manifest.json.\n")
+        "research cache. Every artifact below is listed with its sha256 in cache/manifest.json.\n",
+    )
     return validate_tree(dest, aoi_name)
 
 

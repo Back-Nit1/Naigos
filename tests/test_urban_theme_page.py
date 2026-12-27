@@ -31,7 +31,7 @@ import pytest
 from naigos.demo import cities, urban
 
 REPO = Path(__file__).resolve().parents[1]
-PAGE = (REPO / "naigos" / "demo" / "assets" / "cesium.html").read_text()
+PAGE = (REPO / "naigos" / "demo" / "assets" / "cesium.html").read_text(encoding="utf-8")
 THEME_JS = PAGE[PAGE.index("/*__URBAN_THEME_BEGIN__*/"):PAGE.index("/*__URBAN_THEME_END__*/")]
 URBAN_JS = PAGE[PAGE.index("/*__URBAN_PURE_BEGIN__*/"):PAGE.index("/*__URBAN_PURE_END__*/")]
 CITY_BLOCK = PAGE[PAGE.index("// --------------------------------------------------------------- city layer"):
@@ -387,9 +387,9 @@ def test_the_stock_shaders_match_a_local_cesium_when_there_is_one():
     if not (vs.exists() and fs.exists()):
         pytest.skip("no local @cesium/engine (node_modules is not tracked)")
     for anchor in ("void main()", "v_color = color;"):
-        assert anchor in vs.read_text()
+        assert anchor in vs.read_text(encoding="utf-8")
     for anchor in ("void main()", "vec4 color = czm_gammaCorrect(v_color);"):
-        assert anchor in fs.read_text()
+        assert anchor in fs.read_text(encoding="utf-8")
 
 
 # --- the contract ------------------------------------------------------------------------

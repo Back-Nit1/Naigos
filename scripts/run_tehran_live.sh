@@ -11,7 +11,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 PY=".venv/bin/python"
+[ -x "$PY" ] || PY=".venv/Scripts/python.exe"  # Windows venv layout
 [ -x "$PY" ] || PY="python"
+# Windows otherwise reads the UTF-8 viewer page as cp1252 and garbles it.
+export PYTHONUTF8=1
 
 exec "$PY" -m naigos.demo.live \
   --aoi tehran_basin \

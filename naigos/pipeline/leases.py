@@ -30,10 +30,12 @@ on a guess is the one outcome this module exists to prevent.
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
 import secrets
 import threading
+import time
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
@@ -95,34 +97,54 @@ class FileLeaseStore:
 
     @contextlib.contextmanager
     def _locked(self, key: str):
-        import fcntl
-
         lock = self._path(key).with_suffix(".lock")
         lock.parent.mkdir(parents=True, exist_ok=True)
-        with open(lock, "a") as fh:
-            fcntl.flock(fh, fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(fh, fcntl.LOCK_UN)
+        with open(lock, "a+b") as fh:
+            if os.name == "nt":  # no fcntl on Windows: lock byte 0 via msvcrt
+                import msvcrt
+
+                # Use non-blocking lock with short retry rather than LK_LOCK,
+                # which sleeps 1 s per collision and raises EDEADLK after 10 s.
+                while True:
+                    try:
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError as exc:
+                        if exc.errno not in (errno.EACCES, errno.EDEADLK):
+                            raise
+                        time.sleep(0.005)
+                try:
+                    yield
+                finally:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh, fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(fh, fcntl.LOCK_UN)
 
     def create(self, key: str, record: dict) -> bool:
         path = self._path(key)
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}-{secrets.token_hex(4)}")
-        tmp.write_text(json.dumps(record, indent=2, sort_keys=True))
+        layout.write_text_utf8(tmp, json.dumps(record, indent=2, sort_keys=True))
         try:
             os.link(tmp, path)
             return True
         except FileExistsError:
             return False
         finally:
-            tmp.unlink(missing_ok=True)
+            layout.unlink_file(tmp, missing_ok=True)
 
     def get(self, key: str) -> dict | None:
         path = self._path(key)
         try:
-            return json.loads(path.read_text())
+            return json.loads(layout.read_text_utf8(path))
         except FileNotFoundError:
             return None
         except (OSError, json.JSONDecodeError):
@@ -141,8 +163,7 @@ class FileLeaseStore:
         with self._locked(key):
             if expected_token is not None and (self.get(key) or {}).get("token") != expected_token:
                 return
-            with contextlib.suppress(FileNotFoundError):
-                self._path(key).unlink()
+            layout.unlink_file(self._path(key), missing_ok=True)
 
 
 class DictLeaseStore:

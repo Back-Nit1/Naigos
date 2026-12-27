@@ -242,7 +242,7 @@ def training_seeds(doc: dict) -> list[int]:
 
 def load_default() -> dict:
     """The checked-in default, validated. Raises if the shipped file is broken."""
-    return validate(json.loads(DEFAULT_CONFIG_PATH.read_text()), source="default")
+    return validate(json.loads(layout.read_text_utf8(DEFAULT_CONFIG_PATH)), source="default")
 
 
 def deployed_schedule() -> dict:

@@ -53,7 +53,9 @@ def main(argv=None) -> int:
         "artifacts": list(result.get("artifacts", [])),
         "egress_guard": sorted(allowed) if allowed is not None else None,
     }
-    Path(a.result).write_text(json.dumps(result, indent=2))
+    from naigos.pipeline import layout
+
+    layout.write_text_utf8(a.result, json.dumps(result, indent=2))
     return 0
 
 

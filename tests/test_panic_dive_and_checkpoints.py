@@ -138,7 +138,20 @@ def _make_fake_orbax_ckpt(path: Path) -> Path:
     return path
 
 
+def _can_symlink(tmp_path: Path) -> bool:
+    """False on Windows without Developer Mode, where publishing uses latest.json alone."""
+    probe = tmp_path / ".symlink_probe"
+    try:
+        os.symlink("target", probe)
+    except OSError:
+        return False
+    else:
+        probe.unlink(missing_ok=True)
+        return True
+
+
 def test_publish_and_resolve_dynamic_checkpoint_and_prune(tmp_path):
+    symlinks = _can_symlink(tmp_path)
     dest = tmp_path / "checkpoints"
     stale_1 = _make_fake_orbax_ckpt(dest / "theatre_old")
     stale_2 = _make_fake_orbax_ckpt(dest / "ckpt_000010")
@@ -147,24 +160,29 @@ def test_publish_and_resolve_dynamic_checkpoint_and_prune(tmp_path):
 
     # Publish ckpt_000010 first
     ptr = ckpt.publish_dynamic_checkpoint(stale_2, dest, meta={"iter": 10})
-    assert ptr == (dest / ckpt.DYNAMIC_POINTER_NAME).resolve().parent / ckpt.DYNAMIC_POINTER_NAME or ptr.name == "latest"
-    assert (dest / "latest").is_symlink()
+    if symlinks:
+        assert ptr == (dest / ckpt.DYNAMIC_POINTER_NAME).resolve().parent / ckpt.DYNAMIC_POINTER_NAME or ptr.name == "latest"
+    else:
+        assert ptr == stale_2.resolve()
+    assert (dest / "latest").is_symlink() == symlinks
     assert ckpt.resolve_dynamic_checkpoint("auto", search_roots=(dest,)) == stale_2.resolve()
     assert ckpt.resolve_dynamic_checkpoint("latest", search_roots=(dest,)) == stale_2.resolve()
     assert ckpt.resolve_dynamic_checkpoint(None, search_roots=(dest,)) == stale_2.resolve()
 
-    meta_doc = json.loads((dest / ckpt.DYNAMIC_POINTER_META).read_text())
+    meta_doc = json.loads((dest / ckpt.DYNAMIC_POINTER_META).read_text(encoding="utf-8"))
     assert meta_doc["iter"] == 10
     assert runmeta.PANIC_DIVE_AGENT_NOTE in meta_doc["agent_notes"]
 
     # Republish to ckpt_000050 with prune_stale=True
-    ckpt.publish_dynamic_checkpoint(active, dest, meta={"iter": 50}, prune_stale=True)
+    ptr2 = ckpt.publish_dynamic_checkpoint(active, dest, meta={"iter": 50}, prune_stale=True)
+    if not symlinks:
+        assert ptr2 == active.resolve()
     assert ckpt.resolve_dynamic_checkpoint("auto", search_roots=(dest,)) == active.resolve()
     assert active.exists()
     assert not stale_1.exists()
     assert not stale_2.exists()
     assert (dest / "theatre.json").exists()
-    assert (dest / "latest").is_symlink()
+    assert (dest / "latest").is_symlink() == symlinks
     assert (dest / "latest.json").is_file()
 
 

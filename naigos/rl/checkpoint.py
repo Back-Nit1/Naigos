@@ -68,6 +68,7 @@ import hashlib
 import json
 import os
 import shutil
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -229,6 +230,43 @@ def _to_host(tree):
 # --- write ------------------------------------------------------------------
 
 
+def _retry_nt_permission(fn, *, attempts: int = 10, delay_s: float = 0.01):
+    total = attempts if os.name == "nt" else 1
+    for attempt in range(total):
+        try:
+            return fn()
+        except PermissionError:
+            if os.name == "nt" and attempt + 1 < total:
+                time.sleep(delay_s)
+                continue
+            raise
+
+
+def save_pytree(path: str | os.PathLike, tree, *, force: bool = False) -> Path:
+    """Save a PyTree via Orbax, retrying transient Windows directory-rename locks.
+
+    Orbax finalizes a checkpoint by calling ``os.rename`` on its
+    ``*.orbax-checkpoint-tmp`` directory immediately after writing
+    ``commit_success.txt``. On Windows, a lingering handle or file-system
+    scanner can briefly raise ``PermissionError`` (WinError 5) on that rename.
+    """
+    path = Path(path).resolve()
+    attempts = 8 if os.name == "nt" else 1
+    for attempt in range(attempts):
+        try:
+            ocp.PyTreeCheckpointer().save(path, tree, force=force)
+            return path
+        except PermissionError:
+            if os.name != "nt" or attempt + 1 >= attempts:
+                raise
+            for leftover in path.parent.glob(f"{path.name}.orbax-checkpoint-tmp*"):
+                _retry_nt_permission(lambda p=leftover: shutil.rmtree(p))
+            if force and path.exists():
+                _retry_nt_permission(lambda: shutil.rmtree(path))
+            time.sleep(0.02 * (attempt + 1))
+    return path  # pragma: no cover
+
+
 def save(
     path: str | os.PathLike,
     *,
@@ -342,20 +380,18 @@ def save(
             "resource_curriculum": {"kind": "fixed-v1", "state": None},
         },
     }
-    import shutil
-
     tmp = path.with_name(path.name + ".tmp")
     if tmp.exists():
-        shutil.rmtree(tmp)
-    ocp.PyTreeCheckpointer().save(tmp, blob)
+        _retry_nt_permission(lambda: shutil.rmtree(tmp))
+    save_pytree(tmp, blob)
     old = path.with_name(path.name + ".old")
     if old.exists():
-        shutil.rmtree(old)
+        _retry_nt_permission(lambda: shutil.rmtree(old))
     if path.exists():
-        os.replace(path, old)
-    os.replace(tmp, path)
+        _retry_nt_permission(lambda: os.replace(path, old))
+    _retry_nt_permission(lambda: os.replace(tmp, path))
     if old.exists():
-        shutil.rmtree(old)
+        _retry_nt_permission(lambda: shutil.rmtree(old))
     return path
 
 
@@ -495,7 +531,14 @@ def _is_valid_checkpoint_dir(path: Path) -> bool:
 
 def _resolve_pointer_target(raw: str, root: Path) -> Path | None:
     cand = Path(raw)
-    candidates = [cand] if cand.is_absolute() else [root / cand, cand, root.parent / cand]
+    normalized = Path(raw.replace("\\", "/"))
+    raw_candidates = [cand] if normalized == cand else [cand, normalized]
+    candidates: list[Path] = []
+    for c in raw_candidates:
+        if c.is_absolute():
+            candidates.append(c)
+        else:
+            candidates.extend([root / c, c, root.parent / c])
     for p in candidates:
         if _is_valid_checkpoint_dir(p):
             return p.resolve()
@@ -528,7 +571,7 @@ def resolve_dynamic_checkpoint(
             meta_path = root / DYNAMIC_POINTER_META
             if meta_path.is_file():
                 try:
-                    payload = json.loads(meta_path.read_text())
+                    payload = json.loads(meta_path.read_text(encoding="utf-8"))
                 except (OSError, json.JSONDecodeError):
                     payload = None
                 if isinstance(payload, dict) and isinstance(payload.get("checkpoint"), str):
@@ -612,15 +655,25 @@ def publish_dynamic_checkpoint(
     tmp_link = dest / f".{DYNAMIC_POINTER_NAME}.{os.getpid()}.tmp"
     if tmp_link.exists() or tmp_link.is_symlink():
         tmp_link.unlink()
-    os.symlink(link_target, tmp_link)
-    os.replace(tmp_link, pointer)
+    linked = True
+    try:
+        os.symlink(link_target, tmp_link, target_is_directory=target.is_dir())
+        os.replace(tmp_link, pointer)
+    except OSError:
+        # Windows without Developer Mode cannot create symlinks (WinError 1314).
+        # `latest.json` below is then the only pointer, so no older link may
+        # survive to take precedence over it.
+        linked = False
+        for stale in (tmp_link, pointer):
+            if stale.is_symlink():
+                stale.unlink()
 
     if target.is_relative_to(dest):
-        recorded_ckpt = str(target.relative_to(dest))
+        recorded_ckpt = target.relative_to(dest).as_posix()
     elif target.is_relative_to(cwd_root):
-        recorded_ckpt = str(target.relative_to(cwd_root))
+        recorded_ckpt = target.relative_to(cwd_root).as_posix()
     elif target.is_relative_to(repo_root):
-        recorded_ckpt = str(target.relative_to(repo_root))
+        recorded_ckpt = target.relative_to(repo_root).as_posix()
     else:
         recorded_ckpt = str(target)
 
@@ -647,7 +700,7 @@ def publish_dynamic_checkpoint(
             if entry.is_dir() and _is_valid_checkpoint_dir(entry):
                 shutil.rmtree(entry)
 
-    return pointer
+    return pointer if linked else target
 
 
 def curriculum_compatibility(

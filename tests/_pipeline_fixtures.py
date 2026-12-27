@@ -121,7 +121,7 @@ def fake_trainer(qualities: list, *, fail: bool = False, seen_roots: list | None
         runmeta.write_json(out_dir / "perf.json", {"device": {"platform": "gpu"},
                                                    "steady_iteration_s_median": 0.1})
         runmeta.write_json(out_dir / "theatre.json", {"aoi": aoi})
-        _ocp.PyTreeCheckpointer().save(out_dir / f"ckpt_{iters:06d}", {"actor": {"quality": q}})
+        _ck.save_pytree(out_dir / f"ckpt_{iters:06d}", {"actor": {"quality": q}})
         man = runmeta.build_manifest(run_name=out_dir.name, job_id=None, profile=profile["name"],
                                      gpu="A10G", timeout_s=60, max_retries=0, checkpoint_every=1,
                                      code=meta["code"], config=meta["config"],

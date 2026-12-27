@@ -39,15 +39,19 @@ out of a record -- can traverse out of it.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import re
 import secrets
+import shutil
+import tempfile
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable, TypeVar
 
 #: Directory name of the pipeline namespace at the Volume root.
 PIPELINE_DIRNAME = "pipeline"
@@ -147,11 +151,14 @@ def digest(payload) -> str:
 
 
 def sha256_file(path: str | os.PathLike, chunk: int = 1 << 20) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for block in iter(lambda: f.read(chunk), b""):
-            h.update(block)
-    return h.hexdigest()
+    def _read() -> str:
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for block in iter(lambda: f.read(chunk), b""):
+                h.update(block)
+        return h.hexdigest()
+
+    return retry_nt_permission(_read)
 
 
 def sha256_path(path: str | os.PathLike) -> str:
@@ -192,6 +199,68 @@ def tree_digest(root: str | os.PathLike, files: Iterable[str] | None = None) -> 
 
 # --- writes ------------------------------------------------------------------
 
+_T = TypeVar("_T")
+
+
+def retry_nt_permission(
+    fn: Callable[[], _T], *, attempts: int = 10, delay_s: float = 0.005
+) -> _T:
+    """Retry transient Windows sharing-violation ``PermissionError``s.
+
+    On Windows, ``os.replace``, ``os.rename``, ``unlink``, ``rmtree``, and
+    concurrent reads can briefly raise ``PermissionError`` (WinError 5 / 32)
+    while another thread or background handle closes the file. On POSIX this
+    calls ``fn()`` once with no retry.
+    """
+    total = attempts if os.name == "nt" else 1
+    for attempt in range(total):
+        try:
+            return fn()
+        except PermissionError:
+            if os.name == "nt" and attempt + 1 < total:
+                time.sleep(delay_s)
+                continue
+            raise
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+def replace_file(src: str | os.PathLike, dst: str | os.PathLike) -> None:
+    retry_nt_permission(lambda: os.replace(src, dst))
+
+
+def rename_path(src: str | os.PathLike, dst: str | os.PathLike) -> None:
+    retry_nt_permission(lambda: os.rename(src, dst))
+
+
+def unlink_file(path: str | os.PathLike, *, missing_ok: bool = False) -> None:
+    retry_nt_permission(lambda: Path(path).unlink(missing_ok=missing_ok))
+
+
+def read_text_utf8(path: str | os.PathLike) -> str:
+    return retry_nt_permission(lambda: Path(path).read_text(encoding="utf-8"))
+
+
+def write_text_utf8(path: str | os.PathLike, text: str) -> int:
+    return retry_nt_permission(lambda: Path(path).write_text(text, encoding="utf-8"))
+
+
+def rmtree_retry(path: str | os.PathLike) -> None:
+    retry_nt_permission(lambda: shutil.rmtree(path))
+
+
+@contextlib.contextmanager
+def temp_dir(*, prefix: str = "naigos-"):
+    """Temporary directory whose cleanup retries transient Windows locks."""
+    td = Path(tempfile.mkdtemp(prefix=prefix))
+    try:
+        yield td
+    finally:
+        try:
+            rmtree_retry(td)
+        except PermissionError:
+            if os.name != "nt":
+                raise
+
 
 def _tmp_for(path: Path) -> Path:
     return path.with_name(f"{path.name}.tmp-{os.getpid()}-{secrets.token_hex(4)}")
@@ -200,7 +269,7 @@ def _tmp_for(path: Path) -> Path:
 def _write_tmp(path: Path, payload) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = _tmp_for(path)
-    with open(tmp, "w") as f:
+    with open(tmp, "w", encoding="utf-8") as f:
         f.write(json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n")
         f.flush()
         os.fsync(f.fileno())
@@ -217,10 +286,9 @@ def atomic_write_json(path: str | os.PathLike, payload) -> None:
     path = Path(path)
     tmp = _write_tmp(path, payload)
     try:
-        os.replace(tmp, path)
+        replace_file(tmp, path)
     finally:
-        if tmp.exists():
-            tmp.unlink()
+        unlink_file(tmp, missing_ok=True)
 
 
 def write_once_json(path: str | os.PathLike, payload) -> None:
@@ -243,10 +311,9 @@ def write_once_json(path: str | os.PathLike, payload) -> None:
         except OSError:
             if path.exists():
                 raise ImmutableRecordError(f"{path} already exists and is write-once") from None
-            os.replace(tmp, path)
+            replace_file(tmp, path)
     finally:
-        if tmp.exists():
-            tmp.unlink()
+        unlink_file(tmp, missing_ok=True)
 
 
 def read_json(path: str | os.PathLike) -> dict | None:
@@ -254,7 +321,7 @@ def read_json(path: str | os.PathLike) -> dict | None:
     path = Path(path)
     if not path.exists():
         return None
-    doc = json.loads(path.read_text())
+    doc = json.loads(read_text_utf8(path))
     if not isinstance(doc, dict):
         raise ValueError(f"{path} does not hold a JSON object")
     return doc

@@ -26,7 +26,6 @@ The rules every runner follows:
 from __future__ import annotations
 
 import contextlib
-import tempfile
 import traceback
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -156,8 +155,8 @@ def run_training(svc: Services, payload: dict, *, trainer: Callable[..., dict],
             if not resume and runmeta.checkpoint_paths(cand_dir):
                 raise RuntimeError(f"{cid} already has checkpoints; only a resume may continue it")
         sid = rec["parents"]["snapshot_id"]
-        with tempfile.TemporaryDirectory(prefix="naigos-snap-") as td:
-            local = psnap.stage_local_copy(svc.lay, sid, Path(td) / sid)
+        with layout.temp_dir(prefix="naigos-snap-") as td:
+            local = psnap.stage_local_copy(svc.lay, sid, td / sid)
             with roots.research_roots(cache_dir=local / psnap.CACHE_DIRNAME,
                                       components_dir=local / psnap.COMPONENTS_DIRNAME):
                 summary = trainer(out_dir=cand_dir, meta=rec["run_meta"],
@@ -211,8 +210,8 @@ def evaluate_candidate(svc: Services, cid: str, cfg: dict, *,
     pointer, champ_path, champ_err = _read_champion_for_eval(svc)
     env_shape = {"n_blue": prof["n_blue"], "n_threat": prof["n_threat"], "cell_m": prof["cell_m"],
                  "red_level": plan["red_level"], "aoi": rec["aoi"]}
-    with tempfile.TemporaryDirectory(prefix="naigos-eval-") as td:
-        local = psnap.stage_local_copy(svc.lay, sid, Path(td) / sid)
+    with layout.temp_dir(prefix="naigos-eval-") as td:
+        local = psnap.stage_local_copy(svc.lay, sid, td / sid)
         with roots.research_roots(cache_dir=local / psnap.CACHE_DIRNAME,
                                   components_dir=local / psnap.COMPONENTS_DIRNAME):
             measured = measure(snapshot_root=local, plan=plan, env_shape=env_shape,
