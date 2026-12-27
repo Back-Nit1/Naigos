@@ -218,19 +218,19 @@
     {
       "key": "ourairports/airports",
       "path": "airspace/ourairports_airports.csv",
-      "bytes": 12720205,
-      "sha256": "ca72a3404144b9478f51ff145910f2533c18b02a2c77c4a59e8f2274674a26c0",
-      "fetched_at": "2026-09-08T06:46:54Z",
+      "bytes": 12794777,
+      "sha256": "ee6189b7f993f706271d5b12b9b8fd867c5676bb1d9d33b992a04985a71e909a",
+      "fetched_at": "2026-12-27T07:51:21Z",
       "url": "https://davidmegginson.github.io/ourairports-data/airports.csv"
     },
     {
       "key": "ourairports/runways",
       "path": "airspace/ourairports_runways.csv",
-      "bytes": 3963747,
-      "sha256": "47afb109bb0b7fa4e3d0b8da909e92ee4e41ee892dbc8cf5a6336e09272188dd",
-      "fetched_at": "2026-09-08T06:46:54Z",
+      "bytes": 4093481,
+      "sha256": "1c3d2d12f96784f2efd2b749d8134af9f2a4142c908f68bf28ccc9bb9a3e2e7f",
+      "fetched_at": "2026-12-27T07:51:21Z",
       "url": "https://davidmegginson.github.io/ourairports-data/runways.csv"
     }
   ],
-  "generated_at": "2026-09-08T17:56:17Z"
+  "generated_at": "2026-12-27T10:31:48Z"
 }

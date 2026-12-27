@@ -21,29 +21,29 @@
       99.66,
       134.61
     ],
-    "origin_easting_m": 325468.29,
-    "origin_northing_m": 4179880.75
+    "origin_easting_m": 325467.91,
+    "origin_northing_m": 4179881.12
   },
   "evidence": {
     "elevation_m": {
       "min": 335.6,
-      "max": 4414.4,
+      "max": 4414.6,
       "mean": 2300.3,
       "p05": 1158.8,
       "p95": 3588.7,
-      "relief": 4078.8
+      "relief": 4079.0
     },
     "slope_deg": {
-      "mean": 17.88,
-      "p95": 43.78,
-      "max": 82.08
+      "mean": 17.9,
+      "p95": 43.81,
+      "max": 82.17
     },
     "masking": {
-      "sensor_easting_m": 384373.3,
-      "sensor_northing_m": 4048915.7,
-      "sensor_elevation_m": 4424.4,
+      "sensor_easting_m": 384372.9,
+      "sensor_northing_m": 4048916.1,
+      "sensor_elevation_m": 4424.6,
       "masked_fraction_by_height_above_ground": {
-        "100m_agl": 0.764,
+        "100m_agl": 0.765,
         "300m_agl": 0.643,
         "1000m_agl": 0.307,
         "3000m_agl": 0.0
@@ -78,19 +78,19 @@
     {
       "key": "dem/owens_valley/30m/47b7c1c4e7",
       "path": "terrain/owens_valley_47b7c1c4e7_dem_30m_utm.tif",
-      "bytes": 51760704,
-      "sha256": "32d9623e1b6f6d557a6c04d803eb95f706fd342501e5e16bc4ee3f62bf46ccc7",
-      "fetched_at": "2026-09-08T06:48:13Z",
+      "bytes": 51752103,
+      "sha256": "f44a30ba5d815a0e6749e9fec6bb290d8db18fc8c4463b5fa8d1eda63589f961",
+      "fetched_at": "2026-12-27T07:51:10Z",
       "url": "https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer"
     },
     {
       "key": "dem_npz/owens_valley/47b7c1c4e7",
       "path": "terrain/owens_valley_47b7c1c4e7_dem_30m_utm.npz",
-      "bytes": 49532173,
-      "sha256": "f2beb5f65e77e9327f18a9474d74edb5bec198d6d8195c875f960a95fc506c26",
-      "fetched_at": "2026-09-08T06:55:52Z",
+      "bytes": 49522903,
+      "sha256": "8e7f057a433bf755651d6b840a82ee2df507495acf1413b38cc081c71cefe08b",
+      "fetched_at": "2026-12-27T07:51:14Z",
       "url": "https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer"
     }
   ],
-  "generated_at": "2026-09-08T17:57:15Z"
+  "generated_at": "2026-12-27T10:31:58Z"
 }

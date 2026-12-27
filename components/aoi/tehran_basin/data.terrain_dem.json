@@ -80,17 +80,17 @@
       "path": "terrain/tehran_basin_38a6bdd22d_dem_30m_utm.tif",
       "bytes": 30106315,
       "sha256": "e2cdc1a4917868e7611f41fb69b9a23b321a42b372facf015bc3e252f5dfabbd",
-      "fetched_at": "2026-09-08T17:55:52Z",
+      "fetched_at": "2026-12-27T07:57:06Z",
       "url": "https://copernicus-dem-30m.s3.amazonaws.com"
     },
     {
       "key": "dem_npz/tehran_basin/38a6bdd22d",
       "path": "terrain/tehran_basin_38a6bdd22d_dem_30m_utm.npz",
       "bytes": 29339052,
-      "sha256": "ddd827ab66966ae4a1442592f623ffb304618e4184204ecb7e0c597da5d6a89f",
-      "fetched_at": "2026-09-08T17:56:15Z",
+      "sha256": "8dc55b9b577509961b9e2984d29dde325ef3aead42dc090ec73d4e990de0d6af",
+      "fetched_at": "2026-12-27T07:57:08Z",
       "url": "https://copernicus-dem-30m.s3.amazonaws.com"
     }
   ],
-  "generated_at": "2026-09-08T17:56:16Z"
+  "generated_at": "2026-12-27T10:31:46Z"
 }

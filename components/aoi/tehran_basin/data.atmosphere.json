@@ -10,8 +10,8 @@
     "wind profile",
     "effective-Earth factor k"
   ],
-  "decision": "Parameterize airframe performance by measured density ratio, and set the LOS model's effective-Earth factor to the measured k=1.2821 rather than the textbook 4/3.",
-  "rationale": "Stall speed, available thrust and true airspeed all scale with density, and the AOI floor already sits near 1.2 km with terrain to 4.4 km, so a sea-level atmosphere would misstate the whole flight envelope. The refraction factor was an unplanned find: the measured refractivity gradient over this dry high-desert air is -34.54 N-units/km, giving k=1.2821 against the standard 1.3333. That shortens the radar horizon, and over a 100 km theatre the difference is kilometres of detection range.",
+  "decision": "Parameterize airframe performance by measured density ratio, and set the LOS model's effective-Earth factor to the measured k=1.2808 rather than the textbook 4/3.",
+  "rationale": "Stall speed, available thrust and true airspeed all scale with density, and the AOI floor already sits near 1.2 km with terrain to 4.4 km, so a sea-level atmosphere would misstate the whole flight envelope. The refraction factor was an unplanned find: the measured refractivity gradient over this dry high-desert air is -34.41 N-units/km, giving k=1.2808 against the standard 1.3333. That shortens the radar horizon, and over a 100 km theatre the difference is kilometres of detection range.",
   "parameters": {
     "pressure_levels_hPa": [
       1000,
@@ -29,13 +29,17 @@
       250,
       200
     ],
-    "effective_earth_factor_k": 1.2821,
-    "surface_density_ratio": 0.7144
+    "effective_earth_factor_k": 1.2808,
+    "surface_density_ratio": 0.7143,
+    "window_utc": [
+      "2026-09-06",
+      "2026-09-08"
+    ]
   },
   "evidence": {
     "site": {
-      "lat": 35.875,
-      "lon": 51.4375,
+      "lat": 35.8989,
+      "lon": 51.439106,
       "model_elevation_m": 2880.0
     },
     "hours_sampled": 72,
@@ -44,177 +48,177 @@
       "2026-09-08T23:00"
     ],
     "surface": {
-      "temperature_K_mean": 290.31,
-      "pressure_Pa_mean": 73196.8,
+      "temperature_K_mean": 290.35,
+      "pressure_Pa_mean": 73198.8,
       "density_kg_m3_mean": 0.8751,
-      "density_ratio_to_sea_level": 0.7144
+      "density_ratio_to_sea_level": 0.7143
     },
     "levels": [
       {
         "pressure_hPa": 1000,
-        "geopotential_height_m": 135.9,
-        "temperature_K": 299.9,
-        "relative_humidity_pct": 38.6,
-        "density_kg_m3": 1.15573,
+        "geopotential_height_m": 135.8,
+        "temperature_K": 299.91,
+        "relative_humidity_pct": 38.3,
+        "density_kg_m3": 1.15575,
         "density_ratio_to_sea_level": 0.9435,
-        "refractivity_N": 314.56,
-        "wind_speed_ms_mean": 3.26,
+        "refractivity_N": 314.07,
+        "wind_speed_ms_mean": 3.22,
         "wind_speed_ms_p95": 7.82
       },
       {
         "pressure_hPa": 975,
-        "geopotential_height_m": 352.0,
-        "temperature_K": 299.04,
-        "relative_humidity_pct": 38.6,
-        "density_kg_m3": 1.13023,
+        "geopotential_height_m": 351.9,
+        "temperature_K": 299.05,
+        "relative_humidity_pct": 38.3,
+        "density_kg_m3": 1.13022,
         "density_ratio_to_sea_level": 0.9226,
-        "refractivity_N": 306.24,
-        "wind_speed_ms_mean": 3.26,
+        "refractivity_N": 305.79,
+        "wind_speed_ms_mean": 3.22,
         "wind_speed_ms_p95": 7.8
       },
       {
         "pressure_hPa": 950,
-        "geopotential_height_m": 572.8,
-        "temperature_K": 298.18,
-        "relative_humidity_pct": 38.6,
-        "density_kg_m3": 1.10457,
+        "geopotential_height_m": 572.7,
+        "temperature_K": 298.19,
+        "relative_humidity_pct": 38.3,
+        "density_kg_m3": 1.10456,
         "density_ratio_to_sea_level": 0.9017,
-        "refractivity_N": 297.99,
-        "wind_speed_ms_mean": 3.26,
+        "refractivity_N": 297.57,
+        "wind_speed_ms_mean": 3.22,
         "wind_speed_ms_p95": 7.76
       },
       {
         "pressure_hPa": 925,
-        "geopotential_height_m": 799.8,
-        "temperature_K": 297.28,
-        "relative_humidity_pct": 38.6,
-        "density_kg_m3": 1.0789,
+        "geopotential_height_m": 799.7,
+        "temperature_K": 297.3,
+        "relative_humidity_pct": 38.3,
+        "density_kg_m3": 1.07886,
         "density_ratio_to_sea_level": 0.8807,
-        "refractivity_N": 289.73,
-        "wind_speed_ms_mean": 3.27,
+        "refractivity_N": 289.34,
+        "wind_speed_ms_mean": 3.22,
         "wind_speed_ms_p95": 7.78
       },
       {
         "pressure_hPa": 900,
-        "geopotential_height_m": 1033.1,
-        "temperature_K": 296.37,
-        "relative_humidity_pct": 38.6,
-        "density_kg_m3": 1.05312,
-        "density_ratio_to_sea_level": 0.8597,
-        "refractivity_N": 281.51,
-        "wind_speed_ms_mean": 3.27,
+        "geopotential_height_m": 1033.0,
+        "temperature_K": 296.4,
+        "relative_humidity_pct": 38.3,
+        "density_kg_m3": 1.05306,
+        "density_ratio_to_sea_level": 0.8596,
+        "refractivity_N": 281.17,
+        "wind_speed_ms_mean": 3.22,
         "wind_speed_ms_p95": 7.74
       },
       {
         "pressure_hPa": 850,
         "geopotential_height_m": 1519.2,
-        "temperature_K": 294.49,
-        "relative_humidity_pct": 38.6,
-        "density_kg_m3": 1.00125,
+        "temperature_K": 294.52,
+        "relative_humidity_pct": 38.3,
+        "density_kg_m3": 1.00118,
         "density_ratio_to_sea_level": 0.8173,
-        "refractivity_N": 265.19,
-        "wind_speed_ms_mean": 3.27,
+        "refractivity_N": 264.9,
+        "wind_speed_ms_mean": 3.22,
         "wind_speed_ms_p95": 7.8
       },
       {
         "pressure_hPa": 800,
         "geopotential_height_m": 2034.3,
-        "temperature_K": 292.44,
-        "relative_humidity_pct": 38.7,
-        "density_kg_m3": 0.94926,
-        "density_ratio_to_sea_level": 0.7749,
-        "refractivity_N": 248.95,
-        "wind_speed_ms_mean": 3.26,
+        "temperature_K": 292.47,
+        "relative_humidity_pct": 38.3,
+        "density_kg_m3": 0.94917,
+        "density_ratio_to_sea_level": 0.7748,
+        "refractivity_N": 248.7,
+        "wind_speed_ms_mean": 3.22,
         "wind_speed_ms_p95": 7.79
       },
       {
         "pressure_hPa": 700,
-        "geopotential_height_m": 3165.5,
-        "temperature_K": 285.72,
-        "relative_humidity_pct": 41.8,
-        "density_kg_m3": 0.85077,
+        "geopotential_height_m": 3165.6,
+        "temperature_K": 285.74,
+        "relative_humidity_pct": 41.3,
+        "density_kg_m3": 0.85074,
         "density_ratio_to_sea_level": 0.6945,
-        "refractivity_N": 217.35,
-        "wind_speed_ms_mean": 4.49,
+        "refractivity_N": 217.07,
+        "wind_speed_ms_mean": 4.45,
         "wind_speed_ms_p95": 8.2
       },
       {
         "pressure_hPa": 600,
-        "geopotential_height_m": 4434.0,
-        "temperature_K": 275.06,
-        "relative_humidity_pct": 66.7,
-        "density_kg_m3": 0.75769,
+        "geopotential_height_m": 4434.1,
+        "temperature_K": 275.07,
+        "relative_humidity_pct": 66.2,
+        "density_kg_m3": 0.75767,
         "density_ratio_to_sea_level": 0.6185,
-        "refractivity_N": 192.21,
-        "wind_speed_ms_mean": 10.61,
-        "wind_speed_ms_p95": 16.35
+        "refractivity_N": 192.05,
+        "wind_speed_ms_mean": 10.62,
+        "wind_speed_ms_p95": 16.57
       },
       {
         "pressure_hPa": 500,
-        "geopotential_height_m": 5876.3,
-        "temperature_K": 265.39,
-        "relative_humidity_pct": 52.0,
-        "density_kg_m3": 0.65558,
+        "geopotential_height_m": 5876.4,
+        "temperature_K": 265.36,
+        "relative_humidity_pct": 51.8,
+        "density_kg_m3": 0.65567,
         "density_ratio_to_sea_level": 0.5352,
-        "refractivity_N": 154.8,
-        "wind_speed_ms_mean": 16.72,
+        "refractivity_N": 154.76,
+        "wind_speed_ms_mean": 16.77,
         "wind_speed_ms_p95": 20.76
       },
       {
         "pressure_hPa": 400,
-        "geopotential_height_m": 7577.8,
-        "temperature_K": 255.3,
+        "geopotential_height_m": 7577.7,
+        "temperature_K": 255.27,
         "relative_humidity_pct": 21.3,
-        "density_kg_m3": 0.5457,
+        "density_kg_m3": 0.54576,
         "density_ratio_to_sea_level": 0.4455,
-        "refractivity_N": 123.3,
-        "wind_speed_ms_mean": 21.69,
+        "refractivity_N": 123.31,
+        "wind_speed_ms_mean": 21.73,
         "wind_speed_ms_p95": 30.76
       },
       {
         "pressure_hPa": 300,
-        "geopotential_height_m": 9664.2,
-        "temperature_K": 240.14,
-        "relative_humidity_pct": 16.0,
-        "density_kg_m3": 0.43519,
-        "density_ratio_to_sea_level": 0.3553,
-        "refractivity_N": 97.34,
-        "wind_speed_ms_mean": 24.6,
+        "geopotential_height_m": 9664.1,
+        "temperature_K": 240.16,
+        "relative_humidity_pct": 15.9,
+        "density_kg_m3": 0.43517,
+        "density_ratio_to_sea_level": 0.3552,
+        "refractivity_N": 97.33,
+        "wind_speed_ms_mean": 24.58,
         "wind_speed_ms_p95": 36.9
       },
       {
         "pressure_hPa": 250,
         "geopotential_height_m": 10923.2,
         "temperature_K": 232.07,
-        "relative_humidity_pct": 13.2,
+        "relative_humidity_pct": 12.8,
         "density_kg_m3": 0.37533,
         "density_ratio_to_sea_level": 0.3064,
         "refractivity_N": 83.75,
-        "wind_speed_ms_mean": 28.03,
+        "wind_speed_ms_mean": 28.02,
         "wind_speed_ms_p95": 39.61
       },
       {
         "pressure_hPa": 200,
-        "geopotential_height_m": 12409.1,
-        "temperature_K": 223.32,
+        "geopotential_height_m": 12409.2,
+        "temperature_K": 223.34,
         "relative_humidity_pct": 10.2,
-        "density_kg_m3": 0.31201,
+        "density_kg_m3": 0.31198,
         "density_ratio_to_sea_level": 0.2547,
-        "refractivity_N": 69.55,
-        "wind_speed_ms_mean": 33.87,
+        "refractivity_N": 69.54,
+        "wind_speed_ms_mean": 33.92,
         "wind_speed_ms_p95": 40.94
       }
     ],
     "refraction": {
-      "dN_dh_N_units_per_km_lowest_3km": -34.54,
-      "effective_earth_factor_k": 1.2821,
+      "dN_dh_N_units_per_km_lowest_3km": -34.41,
+      "effective_earth_factor_k": 1.2808,
       "standard_k": 1.3333,
       "note": "k derived from the measured refractivity gradient (ITU-R P.834). The env's LOS model takes k as a parameter and defaults to this value rather than to 4/3."
     }
   },
   "invariants": [],
   "caveats": [
-    "A 3-day forecast window at one point, not a climatology. It fixes the order of magnitude and the vertical shape; it is not a seasonal distribution."
+    "A pinned 3-day historical forecast window (2026-09-06..2026-09-08 UTC) at one point, not a climatology. It fixes the order of magnitude and the vertical shape; it is not a seasonal distribution."
   ],
   "license": "CC BY 4.0 (Open-Meteo), free for non-commercial use without an API key",
   "sources": [
@@ -235,11 +239,11 @@
     {
       "key": "open_meteo/profile/tehran_basin/38a6bdd22d",
       "path": "atmosphere/open_meteo_tehran_basin_38a6bdd22d_profile.json",
-      "bytes": 32512,
-      "sha256": "bd8240d4a0e5a5c2d4b9ec534fcba08eb739fe3965048be7dcf4dccaefc24c72",
-      "fetched_at": "2026-09-08T17:56:18Z",
-      "url": "https://api.open-meteo.com/v1/forecast?latitude=35.85&longitude=51.5&hourly=temperature_2m%2Csurface_pressure%2Cpressure_msl%2Crelative_humidity_2m%2Cwind_speed_10m%2Ctemperature_1000hPa%2Crelative_humidity_1000hPa%2Cgeopotential_height_1000hPa%2Cwind_speed_1000hPa%2Cwind_direction_1000hPa%2Ctemperature_975hPa%2Crelative_humidity_975hPa%2Cgeopotential_height_975hPa%2Cwind_speed_975hPa%2Cwind_direction_975hPa%2Ctemperature_950hPa%2Crelative_humidity_950hPa%2Cgeopotential_height_950hPa%2Cwind_speed_950hPa%2Cwind_direction_950hPa%2Ctemperature_925hPa%2Crelative_humidity_925hPa%2Cgeopotential_height_925hPa%2Cwind_speed_925hPa%2Cwind_direction_925hPa%2Ctemperature_900hPa%2Crelative_humidity_900hPa%2Cgeopotential_height_900hPa%2Cwind_speed_900hPa%2Cwind_direction_900hPa%2Ctemperature_850hPa%2Crelative_humidity_850hPa%2Cgeopotential_height_850hPa%2Cwind_speed_850hPa%2Cwind_direction_850hPa%2Ctemperature_800hPa%2Crelative_humidity_800hPa%2Cgeopotential_height_800hPa%2Cwind_speed_800hPa%2Cwind_direction_800hPa%2Ctemperature_700hPa%2Crelative_humidity_700hPa%2Cgeopotential_height_700hPa%2Cwind_speed_700hPa%2Cwind_direction_700hPa%2Ctemperature_600hPa%2Crelative_humidity_600hPa%2Cgeopotential_height_600hPa%2Cwind_speed_600hPa%2Cwind_direction_600hPa%2Ctemperature_500hPa%2Crelative_humidity_500hPa%2Cgeopotential_height_500hPa%2Cwind_speed_500hPa%2Cwind_direction_500hPa%2Ctemperature_400hPa%2Crelative_humidity_400hPa%2Cgeopotential_height_400hPa%2Cwind_speed_400hPa%2Cwind_direction_400hPa%2Ctemperature_300hPa%2Crelative_humidity_300hPa%2Cgeopotential_height_300hPa%2Cwind_speed_300hPa%2Cwind_direction_300hPa%2Ctemperature_250hPa%2Crelative_humidity_250hPa%2Cgeopotential_height_250hPa%2Cwind_speed_250hPa%2Cwind_direction_250hPa%2Ctemperature_200hPa%2Crelative_humidity_200hPa%2Cgeopotential_height_200hPa%2Cwind_speed_200hPa%2Cwind_direction_200hPa&past_days=2&forecast_days=1&timezone=GMT"
+      "bytes": 32483,
+      "sha256": "406dfbc893d409245d8cf239316bd9d7738b1de6e6c34221533a13169bbe546b",
+      "fetched_at": "2026-12-27T10:31:50Z",
+      "url": "https://historical-forecast-api.open-meteo.com/v1/forecast?latitude=35.85&longitude=51.5&hourly=temperature_2m%2Csurface_pressure%2Cpressure_msl%2Crelative_humidity_2m%2Cwind_speed_10m%2Ctemperature_1000hPa%2Crelative_humidity_1000hPa%2Cgeopotential_height_1000hPa%2Cwind_speed_1000hPa%2Cwind_direction_1000hPa%2Ctemperature_975hPa%2Crelative_humidity_975hPa%2Cgeopotential_height_975hPa%2Cwind_speed_975hPa%2Cwind_direction_975hPa%2Ctemperature_950hPa%2Crelative_humidity_950hPa%2Cgeopotential_height_950hPa%2Cwind_speed_950hPa%2Cwind_direction_950hPa%2Ctemperature_925hPa%2Crelative_humidity_925hPa%2Cgeopotential_height_925hPa%2Cwind_speed_925hPa%2Cwind_direction_925hPa%2Ctemperature_900hPa%2Crelative_humidity_900hPa%2Cgeopotential_height_900hPa%2Cwind_speed_900hPa%2Cwind_direction_900hPa%2Ctemperature_850hPa%2Crelative_humidity_850hPa%2Cgeopotential_height_850hPa%2Cwind_speed_850hPa%2Cwind_direction_850hPa%2Ctemperature_800hPa%2Crelative_humidity_800hPa%2Cgeopotential_height_800hPa%2Cwind_speed_800hPa%2Cwind_direction_800hPa%2Ctemperature_700hPa%2Crelative_humidity_700hPa%2Cgeopotential_height_700hPa%2Cwind_speed_700hPa%2Cwind_direction_700hPa%2Ctemperature_600hPa%2Crelative_humidity_600hPa%2Cgeopotential_height_600hPa%2Cwind_speed_600hPa%2Cwind_direction_600hPa%2Ctemperature_500hPa%2Crelative_humidity_500hPa%2Cgeopotential_height_500hPa%2Cwind_speed_500hPa%2Cwind_direction_500hPa%2Ctemperature_400hPa%2Crelative_humidity_400hPa%2Cgeopotential_height_400hPa%2Cwind_speed_400hPa%2Cwind_direction_400hPa%2Ctemperature_300hPa%2Crelative_humidity_300hPa%2Cgeopotential_height_300hPa%2Cwind_speed_300hPa%2Cwind_direction_300hPa%2Ctemperature_250hPa%2Crelative_humidity_250hPa%2Cgeopotential_height_250hPa%2Cwind_speed_250hPa%2Cwind_direction_250hPa%2Ctemperature_200hPa%2Crelative_humidity_200hPa%2Cgeopotential_height_200hPa%2Cwind_speed_200hPa%2Cwind_direction_200hPa&start_date=2026-09-06&end_date=2026-09-08&timezone=GMT"
     }
   ],
-  "generated_at": "2026-09-08T17:56:18Z"
+  "generated_at": "2026-12-27T10:31:50Z"
 }
