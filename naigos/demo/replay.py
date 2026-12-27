@@ -358,7 +358,7 @@ def to_json(results, cfg, path: Path, env: NaigosEnv | None = None, world: int =
             "events": evs,
         }
 
-    path.write_text(json.dumps(payload, separators=(",", ":")))
+    path.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
     return path
 
 
@@ -417,9 +417,20 @@ def plot(results, env: NaigosEnv, path: Path, world: int = 0):
     return path
 
 
+def _resolve_checkpoint_path(spec: str | Path) -> Path:
+    """Resolve `--checkpoint` (including `'auto'` and `'latest'` dynamic pointers)."""
+    from ..rl.checkpoint import resolve_dynamic_checkpoint
+
+    return Path(resolve_dynamic_checkpoint(spec))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("--checkpoint", required=True)
+    ap.add_argument(
+        "--checkpoint",
+        required=True,
+        help="checkpoint directory, or 'auto'/'latest' to pick the latest dynamic checkpoint",
+    )
     # 48 worlds x 4 aircraft = 192 sorties. This is the number the README and
     # docs/artifacts/ report, so the default and the published table cannot drift.
     ap.add_argument("--worlds", type=int, default=48)
@@ -442,7 +453,8 @@ def main(argv=None):
 
     from ..rl.checkpoint import load as load_checkpoint, policy_identity
 
-    ck = load_checkpoint(a.checkpoint)
+    ckpt_path = _resolve_checkpoint_path(a.checkpoint)
+    ck = load_checkpoint(ckpt_path)
 
     if a.synthetic:
         from ..env.config import EnvConfig
@@ -458,7 +470,7 @@ def main(argv=None):
     from ..rl.red_team import RedCurriculum
 
     cfg = cfg.replace(**obs_config_from_blob(ck))
-    require_actor_ego_dim(ck["actor"], cfg, a.checkpoint)
+    require_actor_ego_dim(ck["actor"], cfg, ckpt_path)
     cfg = RedCurriculum().apply(cfg, ck.get("red_level", 0.0))
     env = NaigosEnv(cfg, hmap=hmap)
 
@@ -479,12 +491,15 @@ def main(argv=None):
     print("wrote", to_json(results, cfg, out / "demo.json", env=env, world=a.world,
                            notes=(None if a.synthetic else notes),
                            provenance={"seed": a.seed, "world": a.world, "n_worlds": a.worlds,
-                                       "checkpoint": checkpoint_theatre(a.checkpoint)}))
+                                       "checkpoint": checkpoint_theatre(ckpt_path)}))
     p = plot(results, env, out / "learning_delta.png")
     if p:
         print("wrote", p)
 
-    (out / "summary.json").write_text(json.dumps({k: v["summary"] for k, v in results.items()}, indent=2))
+    (out / "summary.json").write_text(
+        json.dumps({k: v["summary"] for k, v in results.items()}, indent=2),
+        encoding="utf-8",
+    )
     return 0
 
 

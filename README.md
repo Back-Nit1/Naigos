@@ -179,8 +179,8 @@ The table above is the only published trained-policy result.
 
 | | |
 | --- | --- |
-| Real data | Terrain (USGS 3DEP, Copernicus), atmosphere (Open-Meteo), airframe speeds and climb (OpenSky) |
-| Modelled or assumed | Threat envelopes are generic abstractions. Manoeuvre g-limit is assumed |
+| Real data | Terrain (USGS 3DEP, Copernicus), atmosphere (Open-Meteo), airframe speeds and ceiling (OpenSky) |
+| Modelled or assumed | Threat envelopes are generic abstractions. Manoeuvre g-limit (5 g) and tactical climb rate (120 m/s) are assumed |
 | Built, no trained result | Diverse routes, recurrent (GRU) actor, fuel and resource world, weather and urban physics, multi-seed protocol, Qwen route-intent planner |
 | Not implemented | Learned red team / self-play |
 | In progress | Modal GPU training on a rented A100 |
