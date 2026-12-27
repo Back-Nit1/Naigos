@@ -1,0 +1,155 @@
+diff --git a/naigos/pipeline/leases.py b/naigos/pipeline/leases.py
+index 0e2d85f..d634f83 100644
+--- a/naigos/pipeline/leases.py
++++ b/naigos/pipeline/leases.py
+@@ -95,16 +95,27 @@ class FileLeaseStore:
+ 
+     @contextlib.contextmanager
+     def _locked(self, key: str):
+-        import fcntl
+-
+         lock = self._path(key).with_suffix(".lock")
+         lock.parent.mkdir(parents=True, exist_ok=True)
+         with open(lock, "a") as fh:
+-            fcntl.flock(fh, fcntl.LOCK_EX)
+-            try:
+-                yield
+-            finally:
+-                fcntl.flock(fh, fcntl.LOCK_UN)
++            if os.name == "nt":  # no fcntl on Windows: lock the first byte instead
++                import msvcrt
++
++                fh.seek(0)
++                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
++                try:
++                    yield
++                finally:
++                    fh.seek(0)
++                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
++            else:
++                import fcntl
++
++                fcntl.flock(fh, fcntl.LOCK_EX)
++                try:
++                    yield
++                finally:
++                    fcntl.flock(fh, fcntl.LOCK_UN)
+ 
+     def create(self, key: str, record: dict) -> bool:
+         path = self._path(key)
+diff --git a/naigos/rl/checkpoint.py b/naigos/rl/checkpoint.py
+index 52ad811..2b7a367 100644
+--- a/naigos/rl/checkpoint.py
++++ b/naigos/rl/checkpoint.py
+@@ -612,8 +612,18 @@ def publish_dynamic_checkpoint(
+     tmp_link = dest / f".{DYNAMIC_POINTER_NAME}.{os.getpid()}.tmp"
+     if tmp_link.exists() or tmp_link.is_symlink():
+         tmp_link.unlink()
+-    os.symlink(link_target, tmp_link)
+-    os.replace(tmp_link, pointer)
++    linked = True
++    try:
++        os.symlink(link_target, tmp_link)
++        os.replace(tmp_link, pointer)
++    except OSError:
++        # Windows without Developer Mode cannot create symlinks (WinError 1314).
++        # `latest.json` below is then the only pointer, so no older link may
++        # survive to take precedence over it.
++        linked = False
++        for stale in (tmp_link, pointer):
++            if stale.is_symlink():
++                stale.unlink()
+ 
+     if target.is_relative_to(dest):
+         recorded_ckpt = str(target.relative_to(dest))
+@@ -647,7 +657,7 @@ def publish_dynamic_checkpoint(
+             if entry.is_dir() and _is_valid_checkpoint_dir(entry):
+                 shutil.rmtree(entry)
+ 
+-    return pointer
++    return pointer if linked else target
+ 
+ 
+ def curriculum_compatibility(
+diff --git a/scripts/run_tehran_live.sh b/scripts/run_tehran_live.sh
+index 44d2bb2..997d2d4 100755
+--- a/scripts/run_tehran_live.sh
++++ b/scripts/run_tehran_live.sh
+@@ -11,7 +11,10 @@ set -euo pipefail
+ cd "$(dirname "$0")/.."
+ 
+ PY=".venv/bin/python"
++[ -x "$PY" ] || PY=".venv/Scripts/python.exe"  # Windows venv layout
+ [ -x "$PY" ] || PY="python"
++# Windows otherwise reads the UTF-8 viewer page as cp1252 and garbles it.
++export PYTHONUTF8=1
+ 
+ exec "$PY" -m naigos.demo.live \
+   --aoi tehran_basin \
+diff --git a/tests/test_panic_dive_and_checkpoints.py b/tests/test_panic_dive_and_checkpoints.py
+index 0082cf5..547bb78 100644
+--- a/tests/test_panic_dive_and_checkpoints.py
++++ b/tests/test_panic_dive_and_checkpoints.py
+@@ -138,7 +138,17 @@ def _make_fake_orbax_ckpt(path: Path) -> Path:
+     return path
+ 
+ 
++def _can_symlink(tmp_path: Path) -> bool:
++    """False on Windows without Developer Mode, where publishing uses latest.json alone."""
++    try:
++        os.symlink("target", tmp_path / "probe")
++    except OSError:
++        return False
++    return True
++
++
+ def test_publish_and_resolve_dynamic_checkpoint_and_prune(tmp_path):
++    symlinks = _can_symlink(tmp_path)
+     dest = tmp_path / "checkpoints"
+     stale_1 = _make_fake_orbax_ckpt(dest / "theatre_old")
+     stale_2 = _make_fake_orbax_ckpt(dest / "ckpt_000010")
+@@ -147,8 +157,8 @@ def test_publish_and_resolve_dynamic_checkpoint_and_prune(tmp_path):
+ 
+     # Publish ckpt_000010 first
+     ptr = ckpt.publish_dynamic_checkpoint(stale_2, dest, meta={"iter": 10})
+-    assert ptr == (dest / ckpt.DYNAMIC_POINTER_NAME).resolve().parent / ckpt.DYNAMIC_POINTER_NAME or ptr.name == "latest"
+-    assert (dest / "latest").is_symlink()
++    assert ptr == (dest / ckpt.DYNAMIC_POINTER_NAME).resolve().parent / ckpt.DYNAMIC_POINTER_NAME or ptr.name == "latest" or not symlinks
++    assert (dest / "latest").is_symlink() == symlinks
+     assert ckpt.resolve_dynamic_checkpoint("auto", search_roots=(dest,)) == stale_2.resolve()
+     assert ckpt.resolve_dynamic_checkpoint("latest", search_roots=(dest,)) == stale_2.resolve()
+     assert ckpt.resolve_dynamic_checkpoint(None, search_roots=(dest,)) == stale_2.resolve()
+@@ -164,7 +174,7 @@ def test_publish_and_resolve_dynamic_checkpoint_and_prune(tmp_path):
+     assert not stale_1.exists()
+     assert not stale_2.exists()
+     assert (dest / "theatre.json").exists()
+-    assert (dest / "latest").is_symlink()
++    assert (dest / "latest").is_symlink() == symlinks
+     assert (dest / "latest.json").is_file()
+ 
+ 
+diff --git a/tests/test_urban_theme_page.py b/tests/test_urban_theme_page.py
+index 9cd7843..0dada61 100644
+--- a/tests/test_urban_theme_page.py
++++ b/tests/test_urban_theme_page.py
+@@ -31,7 +31,7 @@ import pytest
+ from naigos.demo import cities, urban
+ 
+ REPO = Path(__file__).resolve().parents[1]
+-PAGE = (REPO / "naigos" / "demo" / "assets" / "cesium.html").read_text()
++PAGE = (REPO / "naigos" / "demo" / "assets" / "cesium.html").read_text(encoding="utf-8")
+ THEME_JS = PAGE[PAGE.index("/*__URBAN_THEME_BEGIN__*/"):PAGE.index("/*__URBAN_THEME_END__*/")]
+ URBAN_JS = PAGE[PAGE.index("/*__URBAN_PURE_BEGIN__*/"):PAGE.index("/*__URBAN_PURE_END__*/")]
+ CITY_BLOCK = PAGE[PAGE.index("// --------------------------------------------------------------- city layer"):
+@@ -387,9 +387,9 @@ def test_the_stock_shaders_match_a_local_cesium_when_there_is_one():
+     if not (vs.exists() and fs.exists()):
+         pytest.skip("no local @cesium/engine (node_modules is not tracked)")
+     for anchor in ("void main()", "v_color = color;"):
+-        assert anchor in vs.read_text()
++        assert anchor in vs.read_text(encoding="utf-8")
+     for anchor in ("void main()", "vec4 color = czm_gammaCorrect(v_color);"):
+-        assert anchor in fs.read_text()
++        assert anchor in fs.read_text(encoding="utf-8")
+ 
+ 
+ # --- the contract ------------------------------------------------------------------------
