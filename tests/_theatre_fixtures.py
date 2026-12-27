@@ -21,22 +21,38 @@ REPO = Path(__file__).resolve().parents[1]
 
 @contextlib.contextmanager
 def offline_theatre(aoi: str):
+    from naigos.data.terrain import sha256_file
     from naigos.research.roots import research_roots
 
-    comp = json.loads((REPO / "components" / "aoi" / aoi / "data.terrain_dem.json").read_text())
+    src_comp_dir = REPO / "components" / "aoi" / aoi
+    comp = json.loads((src_comp_dir / "data.terrain_dem.json").read_text())
     rel = next(a["path"] for a in comp["cached_artifacts"] if a["path"].endswith(".npz"))
     with tempfile.TemporaryDirectory(prefix=f"naigos-{aoi}-") as tmp:
-        dest = Path(tmp) / rel
+        tmp_path = Path(tmp)
+        cache_root = tmp_path / "cache"
+        comp_root = tmp_path / "components"
+        dest = cache_root / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(REPO / "tests" / "fixtures" / f"dem_{aoi}.npz", dest)
+        fixture_dem = REPO / "tests" / "fixtures" / f"dem_{aoi}.npz"
+        shutil.copy2(fixture_dem, dest)
+        # Mirror the theatre's component snapshot with the coarse fixture's sha256
+        # so terrain integrity verification runs end-to-end with no bypass flag.
+        comp_aoi = comp_root / "aoi" / aoi
+        shutil.copytree(src_comp_dir, comp_aoi)
+        fixture_sha = sha256_file(dest)
+        for art in comp["cached_artifacts"]:
+            if art["path"] == rel:
+                art["sha256"] = fixture_sha
+                art["bytes"] = dest.stat().st_size
+        (comp_aoi / "data.terrain_dem.json").write_text(json.dumps(comp, indent=2) + "\n")
         # A theatre that declares urban_physics also needs its (committed, hashed) obstacle
         # artifact at the exact relative path its data.urban_obstacles component names.
-        up = REPO / "components" / "aoi" / aoi / "data.urban_obstacles.json"
+        up = src_comp_dir / "data.urban_obstacles.json"
         if up.exists():
             urel = json.loads(up.read_text())["parameters"]["artifact_dir"]
-            shutil.copytree(REPO / "tests" / "fixtures" / "urban_physics_root" / urel, Path(tmp) / urel)
-        with research_roots(cache_dir=tmp):
-            yield Path(tmp)
+            shutil.copytree(REPO / "tests" / "fixtures" / "urban_physics_root" / urel, cache_root / urel)
+        with research_roots(cache_dir=cache_root, components_dir=comp_root):
+            yield cache_root
 
 
 def viewer_sampler(aoi: str):
