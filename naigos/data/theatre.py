@@ -13,7 +13,7 @@ from typing import Any
 from naigos.research import cache as _cache
 from naigos.research.spec import load_component
 
-from .terrain import TerrainGrid
+from .terrain import TerrainGrid, verify_file_sha256
 from .urban_obstacles import (ExpectedFrame, UrbanObstacleGrid, UrbanObstacleUnavailable,
                               load_urban_obstacles)
 
@@ -94,17 +94,34 @@ class Theatre:
         return [a for a in self.airfields if a.usable_as_departure]
 
 
-def _dem_path(aoi: str | None = None, comp: dict[str, Any] | None = None) -> Path:
+def _dem_artifact(
+    aoi: str | None = None,
+    comp: dict[str, Any] | None = None,
+) -> tuple[Path, str | None]:
     if comp is None:
         comp = load_component("data.terrain_dem", aoi)
     npz = [a for a in comp["cached_artifacts"] if a["path"].endswith(".npz")]
     if not npz:
         raise FileNotFoundError("no derived DEM npz in data.terrain_dem; re-run naigos-research")
+    art = npz[0]
     # Looked up at call time, not bound at import: the cache root can be
     # pointed at a snapshot (`naigos.research.roots`) after this module loads.
-    path = _cache.cache_dir() / npz[0]["path"]
+    path = _cache.cache_dir() / art["path"]
     if not path.exists():
         raise FileNotFoundError(f"{path} missing; run `naigos-research` to rebuild the cache")
+    expected = art.get("sha256")
+    return path, (str(expected) if expected else None)
+
+
+def _dem_path(
+    aoi: str | None = None,
+    comp: dict[str, Any] | None = None,
+    *,
+    verify_sha256: bool = True,
+) -> Path:
+    path, expected_sha256 = _dem_artifact(aoi, comp=comp)
+    if verify_sha256 and expected_sha256 is not None:
+        verify_file_sha256(path, expected_sha256)
     return path
 
 
@@ -146,7 +163,8 @@ def load_theatre(aoi_name: str | None = None) -> Theatre:
     det = load_component("model.detection", aoi_name)
     env_c = load_component("data.flight_envelope", aoi_name)
 
-    grid = TerrainGrid.from_npz(_dem_path(aoi_name, comp=dem_c))
+    dem_path, dem_sha256 = _dem_artifact(aoi_name, comp=dem_c)
+    grid = TerrainGrid.from_npz(dem_path, expected_sha256=dem_sha256)
 
     airfields = []
     for a in fields_c["parameters"]["airfields"]:

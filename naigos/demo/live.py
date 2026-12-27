@@ -1247,7 +1247,7 @@ def replay_payload(path: Path, georef: GeoRef, cfg=None, aoi: str | None = None,
     terrain grid does: keeping projections server-side is what lets the Cesium page
     stay at exactly one external script.
     """
-    d = _parsed if _parsed is not None else json.loads(path.read_text())
+    d = _parsed if _parsed is not None else json.loads(path.read_text(encoding="utf-8"))
 
     # A recording is positions in a LOCAL ENU frame. Rendering it against the
     # wrong theatre's georef puts the whole sortie on the wrong continent, and
@@ -1427,7 +1427,7 @@ def static_payload(path: Path, aoi: str | None = None, urban_status=None,
     Reuses `replay_payload` -- the same conversion, the same theatre guard, the
     same refusal to place a recording on a georef it was not recorded against.
     """
-    d = json.loads(path.read_text())
+    d = json.loads(path.read_text(encoding="utf-8"))
     georef = GeoRef(**d["georef"]) if d.get("georef") else None
     if georef is None:
         raise SystemExit(
@@ -1505,7 +1505,7 @@ def render_page(visual, ion_token: str | None = None,
         None if visual.mode == imagery_mod.URBAN_MODE and visual.tileset_route != "cesium_ion"
         else ion_token
     )
-    return (ASSETS / "cesium.html").read_text().replace(
+    return (ASSETS / "cesium.html").read_text(encoding="utf-8").replace(
         "/*__ION_TOKEN__*/null", json.dumps(page_ion_token)
     ).replace(
         "/*__GOOGLE_API_KEY__*/null", json.dumps(page_google_key)
@@ -1540,7 +1540,7 @@ def make_handler(sim: Simulation, notes: dict, ion_token: str | None,
     cesium_package = ASSETS.parents[2] / "node_modules" / "cesium"
     cesium_build = (cesium_package / "Build" / "Cesium").resolve()
     try:
-        version = json.loads((cesium_package / "package.json").read_text())["version"].removesuffix(".0")
+        version = json.loads((cesium_package / "package.json").read_text(encoding="utf-8"))["version"].removesuffix(".0")
     except (OSError, ValueError, KeyError, AttributeError, TypeError):
         version = None
     cdn = f"https://cesium.com/downloads/cesiumjs/releases/{version}/Build/Cesium/"
@@ -1580,19 +1580,34 @@ def make_handler(sim: Simulation, notes: dict, ion_token: str | None,
         def log_message(self, *a):  # quiet; the sim loop owns stdout
             pass
 
+        def handle_one_request(self):
+            try:
+                super().handle_one_request()
+            except ConnectionError:
+                self.close_connection = True
+
+        def send_error(self, code, message=None, explain=None):
+            try:
+                super().send_error(code, message, explain)
+            except ConnectionError:
+                self.close_connection = True
+
         def _send(self, body: bytes, ctype: str):
-            self.send_response(200)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
+            except ConnectionError:
+                self.close_connection = True
 
         def do_GET(self):
             nonlocal detail_body
             self.path = self.path.partition("?")[0]  # ?fps=/?msaa= are read by the page, not routed
             if self.path in ("/", "/index.html"):
-                return self._send(html.encode(), "text/html; charset=utf-8")
+                return self._send(html.encode("utf-8"), "text/html; charset=utf-8")
             if local_cesium and self.path.startswith("/cesium/"):
                 asset = (cesium_build / self.path.removeprefix("/cesium/")).resolve()
                 if asset.is_relative_to(cesium_build) and asset.is_file():
@@ -1669,17 +1684,17 @@ def make_handler(sim: Simulation, notes: dict, ion_token: str | None,
             self.send_error(404)
 
         def _stream(self):
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Connection", "keep-alive")
-            self.end_headers()
             last_t = None
             last_err = None
             last_write = time.monotonic()
             cond = getattr(sim, "_cond", None)
             has_sse = hasattr(sim, "latest_sse")
             try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
                 while True:
                     if has_sse:
                         frame, payload = sim.latest_sse()
@@ -1696,7 +1711,7 @@ def make_handler(sim: Simulation, notes: dict, ion_token: str | None,
                         last_write = time.monotonic()
                     elif time.monotonic() - last_write > 5.0:
                         # An SSE comment: keeps idle proxies from closing the
-                        # stream and lets a dead peer surface as BrokenPipe.
+                        # stream and lets a dead peer surface as a ConnectionError.
                         self.wfile.write(b": keepalive\n\n")
                         self.wfile.flush()
                         last_write = time.monotonic()
@@ -1709,8 +1724,8 @@ def make_handler(sim: Simulation, notes: dict, ion_token: str | None,
                                 cond.wait(timeout=remaining)
                     else:
                         time.sleep(0.01)
-            except (BrokenPipeError, ConnectionResetError):
-                pass  # the tab closed; not an error
+            except ConnectionError:
+                self.close_connection = True  # the tab closed or reset; not an error
 
     return Handler
 
@@ -1940,7 +1955,7 @@ def main(argv=None) -> int:
     # the first millisecond, like the visual ones above.
     rec_ckpt = None
     if a.replay and Path(a.replay).exists():
-        rec_ckpt = json.loads(Path(a.replay).read_text()).get("checkpoint")
+        rec_ckpt = json.loads(Path(a.replay).read_text(encoding="utf-8")).get("checkpoint")
     try:
         resolved_ckpt = _resolve_checkpoint_path(a.checkpoint)
     except FileNotFoundError:
@@ -1976,7 +1991,7 @@ def main(argv=None) -> int:
             google_api_key=imagery_mod.resolve_google_api_key(), imagery=a.imagery,
             local_urban=urban_status.available, urban_geometry=a.urban_geometry)
         if a.replay:
-            d = json.loads(Path(a.replay).read_text())
+            d = json.loads(Path(a.replay).read_text(encoding="utf-8"))
             georef = GeoRef(**d["georef"])
             notes = {**notes, "theatre": d.get("theatre"), "geo_bounds": d["geo_bounds"]}
             rt = d["terrain"]

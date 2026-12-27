@@ -47,7 +47,7 @@ def _scoped_aoi_parameters(aoi) -> dict[str, Any]:
     }
 
 
-def _terrain_npz(art: cache.Artifact, aoi) -> cache.Artifact:
+def _terrain_npz(art: cache.Artifact, aoi, force: bool = False) -> cache.Artifact:
     """Derive the compact numpy grid the JAX env loads (no rasterio at training time)."""
     from naigos.data.terrain import TerrainGrid
 
@@ -67,6 +67,7 @@ def _terrain_npz(art: cache.Artifact, aoi) -> cache.Artifact:
         source_key=aoi.dem_source, url=art.url,
         rel_path=f"terrain/{aoi.name}_{aoi.fingerprint}_dem_30m_utm.npz",
         builder=build,
+        force=force,
         note="Derived from the cached GeoTIFF; the env's load path, numpy-only.",
     )
 
@@ -91,7 +92,7 @@ def build(
     # --- terrain -----------------------------------------------------------------------
     print("[1/6] terrain (USGS 3DEP)", file=sys.stderr)
     dem = terrain.fetch_dem(aoi, force=force)
-    dem_npz = _terrain_npz(dem, aoi)
+    dem_npz = _terrain_npz(dem, aoi, force=force)
     dem_summary = terrain.summarize(dem)
     masked = dem_summary["masking_potential"]["masked_fraction_by_height_above_ground"]
 
@@ -233,11 +234,13 @@ def build(
             "pressure_levels_hPa": list(atmosphere.PRESSURE_LEVELS_HPA),
             "effective_earth_factor_k": k_earth,
             "surface_density_ratio": sfc_density_ratio,
+            "window_utc": [atmosphere.PINNED_START_DATE, atmosphere.PINNED_END_DATE],
         },
         evidence=profile,
         caveats=[
-            "A 3-day forecast window at one point, not a climatology. It fixes the order of "
-            "magnitude and the vertical shape; it is not a seasonal distribution.",
+            f"A pinned 3-day historical forecast window ({atmosphere.PINNED_START_DATE}.."
+            f"{atmosphere.PINNED_END_DATE} UTC) at one point, not a climatology. It fixes the "
+            "order of magnitude and the vertical shape; it is not a seasonal distribution.",
         ],
     )))
 

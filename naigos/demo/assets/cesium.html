@@ -1088,6 +1088,15 @@ async function boot() {
     baseLayer = osmLayer();
   }
 
+  // True when WebGL is rasterised on the CPU (GPU disabled or blocklisted).
+  const SOFTWARE_GL = (() => {
+    const gl = document.createElement("canvas").getContext("webgl2");
+    if (!gl) return false;
+    const info = gl.getExtension("WEBGL_debug_renderer_info");
+    const name = gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER);
+    gl.getExtension("WEBGL_lose_context")?.loseContext();
+    return /swiftshader|llvmpipe|software|basic render/i.test(name);
+  })();
   const opts = {
     baseLayerPicker: false, geocoder: false, homeButton: false, sceneModePicker: false,
     navigationHelpButton: false, infoBox: false,
@@ -1098,15 +1107,25 @@ async function boot() {
     selectionIndicator: false, fullscreenButton: false,
     // Chrome runs requestAnimationFrame at 120 Hz on ProMotion displays while a live
     // stream updates at ~5 Hz, so a dense city was redrawn ~20x per new frame. Cap the
-    // loop and the antialiasing; ?fps=60&msaa=4 restores the heavy look.
-    targetFrameRate: Number(new URLSearchParams(location.search).get("fps")) || 30,
-    msaaSamples: Number(new URLSearchParams(location.search).get("msaa")) || 2,
+    // loop and the antialiasing: 60 fps on a real GPU, and no multisampling when
+    // WebGL is running on the CPU. ?fps= and ?msaa= override either.
+    targetFrameRate: Number(new URLSearchParams(location.search).get("fps")) || (SOFTWARE_GL ? 30 : 60),
+    msaaSamples: Number(new URLSearchParams(location.search).get("msaa")) || (SOFTWARE_GL ? 1 : 2),
     // The two layers enter the viewer through two different options, from two
     // different sources, and nothing downstream merges them.
     terrainProvider,   // physics: the simulation's DEM
     baseLayer,         // skin: Sentinel-2 (or OSM)
   };
   const viewer = new Cesium.Viewer("cesiumContainer", opts);
+  if (SOFTWARE_GL) {
+    const warn = document.createElement("div");
+    warn.textContent = "Slow: the browser is drawing 3D on the CPU. Restart it and check " +
+      "that graphics acceleration is on (chrome://gpu). Click to dismiss.";
+    warn.style.cssText = "position:fixed;left:50%;bottom:36px;transform:translateX(-50%);z-index:50;" +
+      "background:#5a3b00;color:#ffe2a8;font:12px monospace;padding:8px 12px;border-radius:4px;cursor:pointer";
+    warn.onclick = () => warn.remove();
+    document.body.appendChild(warn);
+  }
   viewer.scene.globe.preloadSiblings = false;
   // Cesium ion's Content Usage guide requires the provider attribution to be on
   // screen. CesiumJS emits it from the asset's own credit into the credit

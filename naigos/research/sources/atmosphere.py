@@ -14,8 +14,10 @@ Two things the env needs from the atmosphere, and one it did not know it needed:
 
 from __future__ import annotations
 
+from datetime import date
 import json
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import numpy as np
 
@@ -23,6 +25,16 @@ from .. import cache
 from ..aoi import AOI
 
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+HISTORICAL_FORECAST_URL = "https://historical-forecast-api.open-meteo.com/v1/forecast"
+
+#: Fixed 3-day UTC historical forecast window (72 hourly samples), the same dates
+#: as the original Owens Valley and Tehran Basin snapshots. Pinning explicit dates on
+#: the Historical Forecast API ensures re-running ``naigos-research`` on a later
+#: date issues the exact same request instead of drifting with wall-clock time.
+#: It does not reproduce those original values exactly: they came from the live
+#: Forecast API, and the historical archive differs slightly (k by about 0.002).
+PINNED_START_DATE = "2026-09-06"
+PINNED_END_DATE = "2026-09-08"
 
 PRESSURE_LEVELS_HPA = (1000, 975, 950, 925, 900, 850, 800, 700, 600, 500, 400, 300, 250, 200)
 
@@ -45,20 +57,76 @@ def _variables() -> list[str]:
     return v
 
 
-def fetch_profile(aoi: AOI, force: bool = False, past_days: int = 2) -> cache.Artifact:
-    """Cache a vertical atmospheric profile over the AOI centre."""
+def _validate_iso_date(value: str, name: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be an ISO YYYY-MM-DD date string, got {value!r}")
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be an ISO YYYY-MM-DD date, got {value!r}") from exc
+    return parsed.isoformat()
+
+
+def profile_request(
+    aoi: AOI,
+    *,
+    start_date: str = PINNED_START_DATE,
+    end_date: str = PINNED_END_DATE,
+) -> tuple[str, dict[str, Any]]:
+    """Build the deterministic Open-Meteo endpoint and query parameters for ``aoi``.
+
+    Uses explicit ISO ``start_date`` / ``end_date`` bounds on Open-Meteo's
+    Historical Forecast API (defaulting to ``PINNED_START_DATE`` .. ``PINNED_END_DATE``)
+    and never depends on wall-clock ``date.today()`` or ``datetime.now()``.
+    """
+    start = _validate_iso_date(start_date, "start_date")
+    end = _validate_iso_date(end_date, "end_date")
+    if start > end:
+        raise ValueError(f"start_date ({start}) must be on or before end_date ({end})")
     lat, lon = aoi.center
     params = {
-        "latitude": round(lat, 4), "longitude": round(lon, 4),
+        "latitude": round(lat, 4),
+        "longitude": round(lon, 4),
         "hourly": ",".join(_variables()),
-        "past_days": past_days, "forecast_days": 1, "timezone": "GMT",
+        "start_date": start,
+        "end_date": end,
+        "timezone": "GMT",
     }
+    return HISTORICAL_FORECAST_URL, params
+
+
+def fetch_profile(
+    aoi: AOI,
+    force: bool = False,
+    *,
+    start_date: str = PINNED_START_DATE,
+    end_date: str = PINNED_END_DATE,
+) -> cache.Artifact:
+    """Cache a vertical atmospheric profile over the AOI centre for a pinned UTC window."""
+    url, params = profile_request(aoi, start_date=start_date, end_date=end_date)
+    start, end = params["start_date"], params["end_date"]
+    default_window = (start == PINNED_START_DATE and end == PINNED_END_DATE)
+    key_suffix = "" if default_window else f"/{start}_{end}"
+    path_suffix = "" if default_window else f"_{start}_{end}"
+    key = f"open_meteo/profile/{aoi.name}/{aoi.fingerprint}{key_suffix}"
+    # The default key carries no dates, so an entry fetched for another window (the old
+    # ``past_days`` request, or a previous pin) must be re-fetched, not reused.
+    cached = cache.get_artifact(key)
+    query = parse_qs(urlsplit(cached.url).query) if cached else {}
+    if query and (query.get("start_date") != [start] or query.get("end_date") != [end]):
+        force = True
     return cache.fetch(
-        key=f"open_meteo/profile/{aoi.name}/{aoi.fingerprint}",
-        source_key="open_meteo", url=FORECAST_URL,
-        rel_path=f"atmosphere/open_meteo_{aoi.name}_{aoi.fingerprint}_profile.json",
-        params=params, force=force, validate=_is_profile,
-        note=f"Hourly surface + {len(PRESSURE_LEVELS_HPA)}-level profile over AOI centre {aoi.center}.",
+        key=key,
+        source_key="open_meteo",
+        url=url,
+        rel_path=f"atmosphere/open_meteo_{aoi.name}_{aoi.fingerprint}{path_suffix}_profile.json",
+        params=params,
+        force=force,
+        validate=_is_profile,
+        note=(
+            f"Hourly surface + {len(PRESSURE_LEVELS_HPA)}-level profile over AOI centre "
+            f"{aoi.center} ({start}..{end} UTC)."
+        ),
     )
 
 

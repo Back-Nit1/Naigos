@@ -18,13 +18,18 @@
       "auth.opensky-network.org",
       "copernicus-dem-30m.s3.amazonaws.com",
       "copernicus-dem-30m.s3.eu-central-1.amazonaws.com",
+      "data.cityofnewyork.us",
       "davidmegginson.github.io",
       "elevation.nationalmap.gov",
+      "historical-forecast-api.open-meteo.com",
       "open-meteo.com",
       "opensky-network.org",
       "opentopography.org",
       "ourairports.com",
+      "overpass-api.de",
       "portal.opentopography.org",
+      "tnmaccess.nationalmap.gov",
+      "usgs-lidar-public.s3.amazonaws.com",
       "www.usgs.gov"
     ],
     "cache_dir": "data_cache/",
@@ -39,7 +44,7 @@
   "caveats": [
     "Threat models in Naigos are PARAMETERIZED ABSTRACTIONS: a detection range scale, an altitude\nband, a reaction latency, a detection-probability curve, and a lethal-envelope radius. They are\nderived from the open radar range equation with generic, notional parameters chosen to produce\na usable exposure-vs-survival gradient for the RL problem.\n\nThe research agent does not assemble, and this repository does not contain, a current or precise\ncapability database for any specific fielded weapon system. The RL problem depends on the SHAPE\nof the tradeoff, not on real-world accuracy against a real system, so no such data is needed.\n\nIf a data request drifts toward \"precise current capabilities of a specific system in order to\ndefeat it\", the agent declines the request and parameterizes instead."
   ],
-  "license": "CC BY 4.0 (Open-Meteo), free for non-commercial use without an API key; Copernicus DEM free/open licence (ESA/Airbus), attribution required; Free for non-commercial / research use under the OpenSky Network terms; N/A - the model is derived from published first-principles equations; Public domain (US Government work, USGS); Public domain (dedicated to the public domain by OurAirports)",
+  "license": "CC BY 4.0 (Open-Meteo), free for non-commercial use without an API key; Copernicus DEM free/open licence (ESA/Airbus), attribution required; Copernicus open licence (ESA/Copernicus Sentinel data), free to use, attribution required; Free for non-commercial / research use under the OpenSky Network terms; Google Maps Platform Terms of Service; attribution and credit display required; N/A - the model is derived from published first-principles equations; NYC Open Data Terms of Use (public data, no restriction on reuse beyond attribution of the source); Open Database License (ODbL) 1.0; attribution and share-alike required; Public domain (US Government work, USGS); Public domain (dedicated to the public domain by OurAirports)",
   "sources": [
     {
       "key": "copernicus_dem",
@@ -52,6 +57,44 @@
       ],
       "attribution_required": true,
       "notes": "Primary path is the unauthenticated AWS open-data bucket (COG, windowed read). The OpenTopography portal is an alternative that needs a free API key in NAIGOS_OPENTOPO_KEY. Used for AOIs outside 3DEP's CONUS footprint."
+    },
+    {
+      "key": "copernicus_sentinel2",
+      "name": "Copernicus Sentinel-2 (via Cesium ion asset 3954)",
+      "license": "Copernicus open licence (ESA/Copernicus Sentinel data), free to use, attribution required",
+      "license_url": "https://sentinels.copernicus.eu/documents/247904/690755/Sentinel_Data_Legal_Notice",
+      "citation": "European Space Agency / Copernicus, Sentinel-2 MSI optical imagery, served as Cesium ion asset 3954. Contains modified Copernicus Sentinel data.",
+      "docs": [
+        "https://cesium.com/legal/terms-of-service/",
+        "https://sentinels.copernicus.eu/copernicus/sentinel-2"
+      ],
+      "attribution_required": true,
+      "notes": "Chosen over Cesium's default Bing Aerial base layer, which is third-party commercial data metered by session under Microsoft's terms. Sentinel-2 is ESA open data -- free to use, not merely free to view. Access needs a Cesium ion token, read from NAIGOS_CESIUM_ION_TOKEN; the free Community tier covers individual and non-commercial use. Without a token the demo falls back to keyless OpenStreetMap and no claim changes."
+    },
+    {
+      "key": "google_photorealistic_3d_tiles",
+      "name": "Google Photorealistic 3D Tiles (via CesiumJS / Cesium ion asset 2275207)",
+      "license": "Google Maps Platform Terms of Service; attribution and credit display required",
+      "license_url": "https://cloud.google.com/maps-platform/terms",
+      "citation": "Google Photorealistic 3D Tiles, streamed via CesiumJS (Cesium ion asset 2275207 or the Google Map Tiles API). Imagery and 3D geometry (c) Google.",
+      "docs": [
+        "https://developers.google.com/maps/documentation/tile/3d-tiles",
+        "https://cesium.com/platform/cesiumjs/photorealistic-3d-tiles/"
+      ],
+      "attribution_required": true,
+      "notes": "Credentials are read from explicit environment variables only -- NAIGOS_CESIUM_ION_TOKEN/CESIUM_ION_TOKEN for the ion route, NAIGOS_GOOGLE_MAPS_API_KEY/GOOGLE_MAPS_API_KEY for the direct route -- and are never committed. Without either, --visual photorealistic falls back to the evidence-grade physics mode. Google's terms require the Google attribution and the per-tile data credits to stay visible, so the viewer never hides Cesium's credit display."
+    },
+    {
+      "key": "nyc_building_footprints",
+      "name": "NYC Building Footprints (NYC Open Data, DoITT/OTI)",
+      "license": "NYC Open Data Terms of Use (public data, no restriction on reuse beyond attribution of the source)",
+      "license_url": "https://www.nyc.gov/html/data/terms.html",
+      "citation": "City of New York, Office of Technology and Innovation, Building Footprints (NYC Open Data dataset 5zhs-2jue), derived from the city's 3D Building Model and aerial lidar.",
+      "docs": [
+        "https://data.cityofnewyork.us/City-Government/Building-Footprints/5zhs-2jue"
+      ],
+      "attribution_required": true,
+      "notes": "Only footprint geometry and roof height reach the artifact. No building identifier, address, owner or use class is kept, so nothing in a scene or export identifies a particular building."
     },
     {
       "key": "open_meteo",
@@ -76,6 +119,19 @@
       ],
       "attribution_required": true,
       "notes": "Anonymous access is rate limited. Sampling is snapshot-based and cached."
+    },
+    {
+      "key": "osm_urban_visual",
+      "name": "OpenStreetMap civilian buildings and roads (Overpass API, visual only)",
+      "license": "Open Database License (ODbL) 1.0; attribution and share-alike required",
+      "license_url": "https://www.openstreetmap.org/copyright",
+      "citation": "(c) OpenStreetMap contributors. Building footprints and major-road centrelines retrieved through the Overpass API, available under the Open Database License.",
+      "docs": [
+        "https://wiki.openstreetmap.org/wiki/Overpass_API",
+        "https://opendatacommons.org/licenses/odbl/1-0/"
+      ],
+      "attribution_required": true,
+      "notes": "Bounded to a documented urban sub-box inside the AOI (naigos.demo.urban.URBAN_BOUNDS), with server-side timeout and maxsize and a client-side byte cap. Military-tagged buildings and anything inside landuse=military are excluded by the query; no names or other tags reach the browser. Cached under data_cache/visual/urban/, outside the research manifest, so it cannot become a component parameter. Derived data stays ODbL: credited on screen wherever drawn."
     },
     {
       "key": "ourairports",
@@ -110,8 +166,21 @@
       ],
       "attribution_required": false,
       "notes": "CONUS coverage only. Non-US areas of interest must fall back to Copernicus GLO-30."
+    },
+    {
+      "key": "usgs_3dep_lidar",
+      "name": "USGS 3DEP lidar point clouds (Entwine Point Tiles, AWS open data)",
+      "license": "Public domain (US Government work, USGS)",
+      "license_url": "https://www.usgs.gov/information-policies-and-instructions/copyrights-and-credits",
+      "citation": "U.S. Geological Survey, 3D Elevation Program (3DEP) lidar point clouds, distributed as Entwine Point Tiles in the usgs-lidar-public AWS open-data bucket; product dates from the USGS National Map Access API.",
+      "docs": [
+        "https://www.usgs.gov/3d-elevation-program",
+        "https://usgs.entwine.io/"
+      ],
+      "attribution_required": false,
+      "notes": "Fetched only by naigos.research.sources.urban_physics, bounded to a documented urban physics box, and cached with a sha256 per tile. Point classification is the data provider's, not ours; its accuracy is a stated limitation of every artifact."
     }
   ],
   "cached_artifacts": [],
-  "generated_at": "2026-09-08T17:56:18Z"
+  "generated_at": "2026-12-27T08:54:37Z"
 }

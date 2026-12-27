@@ -13,8 +13,8 @@
   "rationale": "Solving for power instead of guessing it means the only free choice per class is a deliberately round, generic engagement distance, and everything else -- the RCS^(1/4) range scaling, the frequency-dependent gaseous attenuation, the shape of the Pd ramp -- follows from physics. Swerling 1 rather than a non-fluctuating model because an aircraft's RCS swings by an order of magnitude with small aspect changes, and a non-fluctuating model turns detection on far too sharply to give the policy a usable exposure gradient.",
   "parameters": {
     "reference_rcs_m2": 1.0,
-    "effective_earth_factor_k": 1.2562,
-    "surface_density_ratio": 0.7558,
+    "effective_earth_factor_k": 1.2587,
+    "surface_density_ratio": 0.7561,
     "threat_classes": {
       "long_range_surveillance": {
         "role": "Wide-area early warning; cues other threats, no lethality.",
@@ -42,8 +42,8 @@
           "gaseous_attenuation_db_per_km_one_way": 0.0063,
           "lethal_range_km": 0.0,
           "solved_peak_power_w": 4388.0,
-          "horizon_km_sensor50m_target300m": 97.6,
-          "horizon_km_sensor50m_target5000m": 311.2
+          "horizon_km_sensor50m_target300m": 97.7,
+          "horizon_km_sensor50m_target5000m": 311.5
         },
         "engagement": {
           "lethal_fraction_of_detection_range": 0.0,
@@ -79,8 +79,8 @@
           "gaseous_attenuation_db_per_km_one_way": 0.0099,
           "lethal_range_km": 49.5,
           "solved_peak_power_w": 2445.0,
-          "horizon_km_sensor50m_target300m": 97.6,
-          "horizon_km_sensor50m_target5000m": 311.2
+          "horizon_km_sensor50m_target300m": 97.7,
+          "horizon_km_sensor50m_target5000m": 311.5
         },
         "engagement": {
           "lethal_fraction_of_detection_range": 0.45,
@@ -116,8 +116,8 @@
           "gaseous_attenuation_db_per_km_one_way": 0.0356,
           "lethal_range_km": 16.5,
           "solved_peak_power_w": 25610.0,
-          "horizon_km_sensor50m_target300m": 97.6,
-          "horizon_km_sensor50m_target5000m": 311.2
+          "horizon_km_sensor50m_target300m": 97.7,
+          "horizon_km_sensor50m_target5000m": 311.5
         },
         "engagement": {
           "lethal_fraction_of_detection_range": 0.55,
@@ -153,8 +153,8 @@
           "gaseous_attenuation_db_per_km_one_way": 0.0356,
           "lethal_range_km": 8.25,
           "solved_peak_power_w": 21250.0,
-          "horizon_km_sensor50m_target300m": 97.6,
-          "horizon_km_sensor50m_target5000m": 311.2
+          "horizon_km_sensor50m_target300m": 97.7,
+          "horizon_km_sensor50m_target5000m": 311.5
         },
         "engagement": {
           "lethal_fraction_of_detection_range": 0.55,
@@ -187,11 +187,11 @@
           "detection_range_km_pd90": 4.93,
           "reference_rcs_m2": 1.0,
           "rcs_scaling": "range scales as RCS^(1/4); halving RCS costs 16% of range",
-          "gaseous_attenuation_db_per_km_one_way": 0.2507,
+          "gaseous_attenuation_db_per_km_one_way": 0.2508,
           "lethal_range_km": 2.0,
           "solved_peak_power_w": 27430.0,
-          "horizon_km_sensor50m_target300m": 97.6,
-          "horizon_km_sensor50m_target5000m": 311.2
+          "horizon_km_sensor50m_target300m": 97.7,
+          "horizon_km_sensor50m_target5000m": 311.5
         },
         "engagement": {
           "lethal_fraction_of_detection_range": 0.25,
@@ -266,5 +266,5 @@
     }
   ],
   "cached_artifacts": [],
-  "generated_at": "2026-09-08T17:57:15Z"
+  "generated_at": "2026-12-27T08:54:48Z"
 }

@@ -149,7 +149,7 @@ ALLOWLIST: dict[str, Source] = {
     "open_meteo": Source(
         key="open_meteo",
         name="Open-Meteo Forecast API",
-        hosts=("api.open-meteo.com", "open-meteo.com"),
+        hosts=("api.open-meteo.com", "historical-forecast-api.open-meteo.com", "open-meteo.com"),
         license="CC BY 4.0 (Open-Meteo), free for non-commercial use without an API key",
         license_url="https://open-meteo.com/en/license",
         citation="Open-Meteo.com free weather API, CC BY 4.0.",

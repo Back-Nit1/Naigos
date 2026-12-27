@@ -16,12 +16,37 @@ Geometry conventions:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 from pathlib import Path
 
 import numpy as np
 
 EARTH_RADIUS_M = 6_371_000.0
 K_EFFECTIVE_EARTH = 4.0 / 3.0
+
+
+def sha256_file(path: str | Path) -> str:
+    """Compute the lowercase hex SHA-256 digest of ``path`` using chunked reads."""
+    h = hashlib.sha256()
+    with Path(path).open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_file_sha256(path: str | Path, expected_sha256: str) -> str:
+    """Verify ``path`` against ``expected_sha256``, raising ``ValueError`` on mismatch."""
+    expected = expected_sha256.strip().lower()
+    if not expected:
+        raise ValueError(f"expected_sha256 for {path} must be a non-empty hex digest")
+    actual = sha256_file(path)
+    if actual != expected:
+        raise ValueError(
+            f"terrain file sha256 mismatch for {path}: expected {expected}, got {actual}. "
+            "The file is corrupted or does not match components/; delete it and re-run "
+            "naigos-research to rebuild it and record its hash."
+        )
+    return actual
 
 
 @dataclass
@@ -87,7 +112,14 @@ class TerrainGrid:
     # --- serialization ----------------------------------------------------------------
 
     @classmethod
-    def from_geotiff(cls, path: str | Path) -> "TerrainGrid":
+    def from_geotiff(
+        cls,
+        path: str | Path,
+        *,
+        expected_sha256: str | None = None,
+    ) -> "TerrainGrid":
+        if expected_sha256 is not None:
+            verify_file_sha256(path, expected_sha256)
         import rasterio
 
         with rasterio.open(path) as ds:
@@ -111,7 +143,14 @@ class TerrainGrid:
         return path
 
     @classmethod
-    def from_npz(cls, path: str | Path) -> "TerrainGrid":
+    def from_npz(
+        cls,
+        path: str | Path,
+        *,
+        expected_sha256: str | None = None,
+    ) -> "TerrainGrid":
+        if expected_sha256 is not None:
+            verify_file_sha256(path, expected_sha256)
         with np.load(path, allow_pickle=False) as d:
             return cls(
                 z=d["z"],
