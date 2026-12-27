@@ -387,10 +387,11 @@ def _reward_cost_problems(terms, outcomes, weights: dict, reward, cost, tol: flo
         1.0,
     )
     w = weights
-    # mirror of reward.compute: lock-gated progress, escalating lock, gamma-compensated loss
+    # Old recordings predate the floor and used the original lock gate alone.
     lk = np.clip(f("lock_level"), 0.0, 1.0)
     in_env = np.clip(f("envelope_dwell"), 0.0, 1.0)
-    gate = np.clip((1.0 - w["lock_progress_gate"] * lk) * (1.0 - in_env), 0.0, 1.0)
+    gate = (1.0 - w["lock_progress_gate"] * lk) * (1.0 - in_env)
+    gate = np.clip(np.maximum(gate, w.get("locked_progress_fraction", 0.0)), 0.0, 1.0)
     prog = np.where(f("progress") > 0.0, f("progress") * gate, f("progress"))
     step = f("step") if hasattr(terms, "step") else np.zeros_like(lk)
     loss_scale = np.minimum(np.exp(-np.log(w["gamma"]) * step), w["loss_discount_cap"])

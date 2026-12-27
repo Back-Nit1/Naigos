@@ -6,7 +6,10 @@ to the minimum that still exercises every branch the pipeline relies on.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import jax
+import numpy as np
 import pytest
 
 from naigos.env.config import EnvConfig
@@ -14,10 +17,28 @@ from naigos.env.flight_env import NaigosEnv
 from naigos.pipeline import evaluation, promotion
 from naigos.pipeline import config as pcfg
 from naigos.rl.ppo import PPOConfig, init_learner
+from naigos.rl.train import _outcome_metrics
 
 CFG = EnvConfig(n_blue=2, n_threat=4, n_threat_active=4, max_steps=40)
 PLAN = {"seeds": [900001, 900002], "worlds_per_seed": 2, "red_level": 0.0, "use_cbf": False,
         "verifier_episodes": 1, "training_seeds": [0, 1]}
+
+
+def test_stalled_timeouts_excluded_from_survival():
+    # Six two-second steps. One plane circles, one stalls for exactly ten
+    # seconds, one arrives after a delay, and one flies steadily to timeout.
+    progress = np.array([[-1, 1, 0, 1], [1, 0, 0, 1]] + [[0, 0, 0, 1]] * 4)
+    terms = SimpleNamespace(progress=progress[None], shotdown=np.zeros((1, 6, 4)))
+    traj = {"terms": terms, "dt_s": np.full((1, 6), 2.0)}
+    final = SimpleNamespace(
+        alive=np.ones((1, 4), dtype=bool), reached=np.array([[False, False, True, False]]),
+        resource=SimpleNamespace(diversion_active=False, diverted=np.zeros((1, 4), dtype=bool)),
+    )
+    metrics = _outcome_metrics(final, traj, 1, 4)
+    assert metrics["raw_survival_rate"] == 1.0
+    assert metrics["stalled_timeout_rate"] == 0.25
+    assert metrics["survival_rate"] == 0.75
+    assert metrics["objective_rate"] == 0.25
 
 
 @pytest.fixture(scope="module")

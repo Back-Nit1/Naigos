@@ -66,12 +66,15 @@ def test_loss_not_scaled_by_curriculum():
     assert s < 1.0 and w.aircraft_loss == BASE.aircraft_loss
 
 
-def test_progress_not_paid_in_locked_envelope():
-    free = float(compute(_terms(progress=STEP_M), BASE)[0])
-    locked = float(compute(_terms(progress=STEP_M, lock_level=1.0, envelope_dwell=1.0), BASE)[0])
-    half = float(compute(_terms(progress=STEP_M, lock_level=0.5), BASE)[0])
-    assert free > 0.5 > locked  # locked: progress zeroed, penalties dominate
-    assert locked < half < free
+@pytest.mark.parametrize("lock,dwell", [(0.5, 0.0), (1.0, 0.0), (1.0, 1.0)])
+def test_progress_paid_per_metre_under_lock(lock, dwell):
+    def score(metres):
+        return float(compute(_terms(progress=metres, lock_level=lock, envelope_dwell=dwell), BASE)[0])
+
+    # Hold exposure fixed to isolate the reward for closing distance.
+    assert score(0) < float(compute(_terms(), BASE)[0])
+    for metres in (-STEP_M, STEP_M, 2 * STEP_M):
+        assert score(metres) - score(0) == pytest.approx(BASE.progress * metres / 1000)
 
 
 def test_lock_penalty_escalates_nonlinearly():

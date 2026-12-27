@@ -50,7 +50,8 @@ class RewardWeights:
     aircraft_loss: float = 700.0
     gamma: float = 0.995  # must match PPO gamma for the loss compensation
     loss_discount_cap: float = 4.0
-    # progress is not paid while tracked: scaled by (1 - lock_level), zero in an envelope
+    # The original gate discounts progress as lock builds. The floor below
+    # restores credit for closing distance even inside an engagement envelope.
     lock_progress_gate: float = 1.0
     lock_escalation: float = 2.0  # lock penalty * (1 + escalation * lock_level)
     arrival_lock_discount: float = 0.5
@@ -77,6 +78,7 @@ class RewardWeights:
     # Negative weight added directly to reward: penalizes low-altitude steep
     # panic dives (negative vertical velocity / -z dive near terrain).
     low_agl_dive: float = -2.0
+    locked_progress_fraction: float = 1.0
 
     def scaled(self, survival_w: float, efficiency_w: float) -> "RewardWeights":
         """Apply the two curriculum dials."""
@@ -130,10 +132,11 @@ def compute(terms: RewardTerms, w: RewardWeights, alive_mask=None) -> jnp.ndarra
     low_agl_dive = getattr(terms, "low_agl_dive", 0.0)
     lock_level = jnp.clip(terms.lock_level, 0.0, 1.0)
     in_env = jnp.clip(terms.envelope_dwell, 0.0, 1.0)
-    # Forward progress is paid only while untracked; none inside a lethal
-    # envelope while locked. Backtracking is never discounted.
+    # Pay for each metre closed under lock. Capping credit at the normal
+    # rate prevents a flight from profiting by repeatedly crossing the same
+    # distance under lock and then retreating outside it.
     gate = (1.0 - w.lock_progress_gate * lock_level) * (1.0 - in_env)
-    gate = jnp.clip(gate, 0.0, 1.0)
+    gate = jnp.clip(jnp.maximum(gate, w.locked_progress_fraction), 0.0, 1.0)
     prog = jnp.where(terms.progress > 0.0, terms.progress * gate, terms.progress)
     step = getattr(terms, "step", 0.0)
     # Compensate for discounting a late loss by increasing its immediate penalty.

@@ -195,10 +195,23 @@ def _exposure_metrics(traj, final, n_worlds: int, n_blue: int, *, live: np.ndarr
     }
 
 
+def _stalled_flights(traj, limit_s: float = 10.0) -> np.ndarray:
+    """Flag flights with a stretch longer than limit_s without a new closest approach."""
+    # Progress is the signed distance closed since the previous step. Starting at zero
+    # prevents a turn away and back from counting as a new closest approach.
+    closed = np.cumsum(np.asarray(traj["terms"].progress), axis=1, dtype=np.float64)
+    best = np.maximum.accumulate(np.maximum(closed, 0.0), axis=1)
+    previous = np.concatenate([np.zeros_like(best[:, :1]), best[:, :-1]], axis=1)
+    dt = np.broadcast_to(np.asarray(traj["dt_s"], dtype=np.float64), closed.shape[:2])
+    elapsed = np.cumsum(dt, axis=1)[..., None]
+    last_gain = np.maximum.accumulate(np.where(best > previous, elapsed, 0.0), axis=1)
+    return np.any(elapsed - last_gain > limit_s, axis=1)
+
+
 def _outcome_metrics(final, traj, n_worlds: int, n_blue: int) -> dict:
     """Terminal-outcome statistics shared by ``rollout_metrics`` and ``baseline``.
 
-    baseline-v0: the historical expressions, unchanged. L1: every rate is the
+    Baseline survival excludes stalled timeouts. L1: every rate is the
     share of aircraft whose single exclusive first outcome (see
     ``env.resource.OUTCOME_PRECEDENCE``) is that outcome, so rates sum to at
     most one. ``survival_rate`` is *ordinary* survival: primary completion
@@ -209,8 +222,13 @@ def _outcome_metrics(final, traj, n_worlds: int, n_blue: int) -> dict:
     n = n_worlds * n_blue
     mission = _is_mission(final, traj)
     if not _is_l1(final) and not mission:
+        alive = np.asarray(final.alive)
+        unfinished = alive & ~np.asarray(final.reached) & ~np.asarray(final.resource.diverted)
+        stalled = unfinished & _stalled_flights(traj)
         return {
-            "survival_rate": float(final.alive.mean()),
+            "survival_rate": float((alive & ~stalled).mean()),
+            "raw_survival_rate": float(alive.mean()),
+            "stalled_timeout_rate": float(stalled.mean()),
             "objective_rate": float(final.reached.mean()),
             "shootdown_rate": float(np.asarray(terms.shotdown).sum() / n),
         }
@@ -302,9 +320,6 @@ def rollout_metrics(final, traj, n_worlds: int, n_blue: int) -> dict:
     a regression gate comparing numbers produced by two different formulas
     would be comparing the formulas.
     """
-    # baseline-v0 expressions are the ones `evaluate` has always used, verbatim
-    # (JAX float32 reductions), so a history produced before this split and one
-    # produced after it are bit-identical.
     live = _live_mask(traj, final)
     live_sum = max(live.sum(), 1)
     l1 = _is_l1(final)
@@ -605,8 +620,8 @@ def baseline_policies(cfg: EnvConfig) -> dict:
 def baseline(env: NaigosEnv, n_worlds: int, key) -> dict:
     """Reference controllers: the naive direct route and a competent
     hand-written avoid-plus-nap-of-the-earth heuristic (plus reserve-divert in
-    L1). Outcomes come from ``_outcome_metrics``, so a live timeout or a safe
-    diversion is never counted as ordinary survival."""
+    L1). Use the same survival rules as policy evaluation, including the
+    baseline stall check and L1's exclusive terminal outcomes."""
     out = {}
     for name, pol in baseline_policies(env.cfg).items():
         final, traj = jax.jit(jax.vmap(lambda k2: env.rollout(k2, pol)))(jax.random.split(key, n_worlds))
