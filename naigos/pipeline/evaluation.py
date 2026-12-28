@@ -271,13 +271,17 @@ def run_evaluation(env, plan: dict, candidate_params, champion_params=None, *,
                         "max_pd_error": rep.max_pd_error})
         mismatches.extend(f"episode {i}: {m}" for m in rep.mismatches[:20])
         if l1:
+            from ..env.resource import OUTCOME_TIMEOUT
             from ..rl.reward import RewardWeights, compute, constraint_cost
 
             weights = RewardWeights()
             start = np.asarray(reset_one(jax.random.split(keys[i])[0])[0].air.pos)
+            # the timeout penalty is charged once, on the step the outcome first appears
+            timeout = np.asarray(traj["outcome"]) == OUTCOME_TIMEOUT
+            first_timeout = timeout & ~np.concatenate([np.zeros_like(timeout[:1]), timeout[:-1]])
             rres = verifier.verify_resource_trace(
                 env.cfg, trace, start=start, weights=dataclasses.asdict(weights),
-                reward=np.asarray(compute(traj["terms"], weights)),
+                reward=np.asarray(compute(traj["terms"], weights, timed_out=first_timeout)),
                 cost=np.asarray(constraint_cost(traj["terms"])),
             )
             reports[-1].update({"resource_ok": rres.ok, "fuel_losses": rres.fuel_losses,
