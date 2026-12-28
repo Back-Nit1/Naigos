@@ -39,6 +39,19 @@ If you need a file you do not own, ask the user first.
 
 ---
 
+## Review the first three full training runs
+
+After a verified Modal smoke test, keep the agent behavior fixed for the
+first three full runs. Review all three before changing rewards, observations,
+actions, curriculum, policy, or training dynamics. Compare objective completion,
+raw and scored survival, stalled timeouts, losses, progress, and difficulty.
+Inspect flight traces for circling or other ways to earn credit without
+completing the mission. Record the evidence and a decision with
+`python scripts/modal_runs.py review --decision continue --notes "..."`
+or use `--decision change` to hold further runs on that revision. A changed
+trainer starts a new smoke test and three-run review. Apply this rule to
+direct Modal calls, local experiments and scheduled training too.
+
 ## Live Viewer & CSAR Architecture (`design.md`)
 
 Before modifying `naigos/demo/live.py`, `naigos/demo/assets/cesium.html`, or

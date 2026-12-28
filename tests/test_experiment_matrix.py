@@ -357,6 +357,64 @@ def test_prepared_submit_uses_verified_smoke_and_writer_gates(monkeypatch):
     assert checks == ["matrix-test"] and len(spawns) == 1
 
 
+@pytest.mark.parametrize("decision", ["continue", "change"])
+def test_full_runs_require_three_verified_results_and_explicit_review(monkeypatch, decision):
+    mr = _load_script("modal_runs")
+    marker = {"commit": CODE["commit"], "dirty": False, "run_name": "smoke",
+              "runtime": {"image_source": CODE}}
+    records = {runmeta.SMOKE_MARKER: marker}
+
+    class Store(dict):
+        def put(self, key, value, *, skip_if_exists):
+            assert skip_if_exists
+            if key in self:
+                return False
+            self[key] = value
+            return True
+
+    store = Store()
+    monkeypatch.setattr(mr, "_review_slots", lambda marker: (store, "review:"))
+    monkeypatch.setattr(mr, "_read_volume_json", records.get)
+    monkeypatch.setattr(mr, "_check_not_live", lambda name: None)
+    monkeypatch.setattr(mr, "_claim_submission", lambda name, meta: None)
+    spawned = []
+    monkeypatch.setattr(mr, "_spawn", lambda profile, name, *args, **kw: spawned.append(name))
+    profile = runmeta.resolve_profile("full")
+
+    def submit(seed):
+        name = f"trial-{seed}"
+        meta = runmeta.build_metadata(profile, run_name=name, seed=seed, synthetic=False, code=CODE)
+        mr.submit_prepared(profile, name, meta, {"profile": profile.as_dict(), "run_name": name})
+        records[f"{name}/manifest.json"] = {
+            **meta, "status": "completed", "last_iteration": 3000, "checkpoints": [3000],
+            "preflight": {key: {"ok": True} for key in runmeta.PREFLIGHT_CHECKS},
+        }
+        records[f"{name}/history.json"] = [
+            {"iter": 100, "objective_rate": 0.8, "red_level": 0.1},
+            {"iter": 3000, "objective_rate": 0.1, "red_level": 0.5},
+        ]
+
+    for seed in range(3):
+        submit(seed)
+    with pytest.raises(SystemExit, match="Three full runs"):
+        submit(3)
+    assert len(spawned) == 3
+    args = SimpleNamespace(decision=decision, notes="Completion dropped as difficulty rose.")
+    records["trial-2/manifest.json"]["status"] = "running"
+    with pytest.raises(SystemExit, match="three verified"):
+        mr.cmd_review(args)
+    records["trial-2/manifest.json"]["status"] = "completed"
+    mr.cmd_review(args)
+    assert store["review:decision"]["runs"][0]["peak_objective"] == 0.8
+    if decision == "continue":
+        submit(3)
+        assert len(spawned) == 4
+    else:
+        with pytest.raises(SystemExit, match="called for changes"):
+            submit(3)
+        assert len(spawned) == 3
+
+
 def test_verified_smoke_gate_requires_exact_clean_provenance():
     assert runmeta.verified_smoke_gate("smoke", None, None) is None
     assert "cannot be verified" in runmeta.verified_smoke_gate(

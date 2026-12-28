@@ -143,6 +143,32 @@ worker writes into its log on the shared Volume is redacted on the way in. The
 image uploads only `naigos/`, `components/` and `data_cache/` — no dotfiles, no
 `.env`, no shell profile. `run.json` never captures `os.environ`.
 
+#### Review the first three full runs
+
+After the verified smoke test, submit three full runs with different seeds.
+The detached launcher and model ladder share three reservations per clean
+revision. A running job occupies its slot. A repeat smoke test on the same
+revision keeps the existing reservations. Resume an interrupted run under
+its original name to finish that slot.
+
+```bash
+python scripts/modal_runs.py review
+```
+
+Compare peak and final objective completion at their respective difficulty
+levels. Look for high raw survival alongside stalled timeouts and little
+progress. Inspect the traces for repeated turns, then record the evidence
+before changing training behavior. The decision requires all three final
+checkpoints and verified evaluations. Use `continue` to allow more full runs
+or `change` to keep this revision on hold while preparing the next one.
+
+```bash
+python scripts/modal_runs.py review --decision continue --notes "Describe the evidence and decision"
+```
+
+The decision and metrics live in the shared Modal submission dictionary.
+Direct calls to the worker need the same review before further training.
+
 #### Detached, not backgrounded
 
 `submit` calls `.spawn()` on the deployed function. The call goes into Modal's

@@ -73,6 +73,7 @@ REPO = Path(__file__).resolve().parents[1]
 #: clone that has never submitted anything.
 JOBS_DIR = REPO / "runs" / ".jobs"
 SUBMISSION_CLAIMS_DICT = "naigos-run-submission-claims"
+REVIEW_COUNT = 3
 
 
 # --- modal plumbing ----------------------------------------------------------
@@ -425,6 +426,99 @@ def _spawn(prof, name: str, meta: dict, spec: dict, *, gpu: str) -> str:
     return job_id
 
 
+def _review_slots(marker):
+    """Use shared atomic slots, including runs started before this gate existed."""
+    store = _require_modal().Dict.from_name(SUBMISSION_CLAIMS_DICT, create_if_missing=True)
+    prefix = f"review:{marker['commit']}:"
+    if store.get(prefix + "initialized") is None:
+        # Import existing submissions in chronological order. A repeated smoke
+        # on the same revision must not erase a pending review.
+        volume = _volume()
+        previous = []
+        for entry in volume.listdir("/"):
+            if entry.path.startswith("."):
+                continue
+            try:
+                manifest = json.loads(b"".join(volume.read_file(f"{entry.path}/manifest.json")))
+            except FileNotFoundError:
+                continue
+            if manifest["profile"] == "full" and manifest["code"] == marker["runtime"]["image_source"]:
+                previous.append((manifest["submitted_utc"], entry.path))
+        for index, (_, name) in enumerate(sorted(previous)[:REVIEW_COUNT]):
+            store.put(prefix + str(index), name, skip_if_exists=True)
+        store.put(prefix + "initialized", True, skip_if_exists=True)
+    return store, prefix
+
+
+def _reserve_review_slot(marker, name):
+    store, prefix = _review_slots(marker)
+    decision = store.get(prefix + "decision")
+    if decision:
+        if decision["decision"] == "continue":
+            return
+        raise SystemExit("Review called for changes. Hold further runs on this revision.")
+    for index in range(REVIEW_COUNT):
+        key = prefix + str(index)
+        if store.put(key, name, skip_if_exists=True):
+            return
+        if store.get(key) == name:
+            raise SystemExit(f"{name} already holds a review slot. Check its submission status.")
+    raise SystemExit("Three full runs reserved. Inspect them with scripts/modal_runs.py review before continuing.")
+
+
+def cmd_review(a):
+    marker = _read_volume_json(runmeta.SMOKE_MARKER)
+    refusal = runmeta.verified_smoke_gate("full", marker, (marker or {}).get("commit"))
+    if refusal:
+        raise SystemExit(refusal)
+    store, prefix = _review_slots(marker)
+    names = [store.get(prefix + str(i)) for i in range(REVIEW_COUNT)]
+    print("Review for", marker["commit"])
+    summaries = []
+    for name in names:
+        if not name:
+            print("Awaiting submission")
+            continue
+        manifest = _read_volume_json(f"{name}/manifest.json")
+        if not manifest:
+            raise SystemExit(f"Missing manifest for {name}")
+        print(name, manifest["status"], manifest.get("last_iteration"))
+        if manifest["status"] != runmeta.COMPLETED:
+            continue
+        if (manifest["code"] != marker["runtime"]["image_source"]
+                or manifest["last_iteration"] != manifest["config"]["iterations"]
+                or manifest["last_iteration"] not in manifest.get("checkpoints", [])
+                or runmeta.preflight_problems(manifest.get("preflight"))):
+            raise SystemExit(f"Unverified run: {name}")
+        history = _read_volume_json(f"{name}/history.json")
+        evaluations = [row for row in history if "objective_rate" in row]
+        if not evaluations or evaluations[-1]["iter"] != manifest["last_iteration"]:
+            raise SystemExit(f"Missing final evaluation for {name}")
+        final = evaluations[-1]
+        peak = max(evaluations, key=lambda row: row["objective_rate"])
+        summary = {key: final.get(key) for key in (
+            "iter", "red_level", "objective_rate", "survival_rate", "raw_survival_rate",
+            "stalled_timeout_rate", "timeout_rate", "shootdown_rate", "terrain_rate",
+            "bounds_rate", "progress_km", "cost", "lambda",
+        )}
+        summary.update(run_name=name, seed=manifest["config"]["seed"],
+                       peak_objective=peak["objective_rate"], peak_level=peak["red_level"])
+        summaries.append(summary)
+        print(json.dumps(summary))
+    recorded = store.get(prefix + "decision")
+    if recorded:
+        print("Recorded review:", recorded["decision"], recorded["notes"])
+    if a.decision:
+        if len(summaries) != REVIEW_COUNT or not a.notes.strip():
+            raise SystemExit("A decision requires three verified full runs and review notes.")
+        record = {"decision": a.decision, "notes": a.notes.strip(), "runs": summaries,
+                  "smoke": marker["run_name"], "reviewed_utc": datetime.now(timezone.utc).isoformat()}
+        if not store.put(prefix + "decision", record, skip_if_exists=True):
+            raise SystemExit("A decision has already been recorded for this revision.")
+        print("Recorded review:", a.decision)
+    return 0
+
+
 def submit_prepared(
     prof,
     name: str,
@@ -462,6 +556,11 @@ def submit_prepared(
         print("[gate] working tree is dirty; this run will not be reproducible from its commit")
 
     _check_not_live(name)
+    if prof.name == "full":
+        refusal = runmeta.verified_smoke_gate("full", marker, code["commit"])
+        if refusal or code != marker["runtime"]["image_source"]:
+            raise SystemExit(refusal or "Full runs require the exact smoke-tested source.")
+        _reserve_review_slot(marker, name)
     _claim_submission(name, meta)
     return _spawn(prof, name, meta, spec, gpu=gpu)
 
@@ -791,6 +890,11 @@ def main(argv=None) -> int:
     p_submit.add_argument("--skip-smoke-gate", action="store_true",
                           help="launch an expensive profile with no verified smoke run")
     p_submit.set_defaults(fn=cmd_submit)
+
+    p_review = sub.add_parser("review", help="inspect the first three full runs after smoke")
+    p_review.add_argument("--decision", choices=("continue", "change"))
+    p_review.add_argument("--notes", default="", help="evidence for the review decision")
+    p_review.set_defaults(fn=cmd_review)
 
     p_resume = sub.add_parser(
         "resume", help="continue a stopped run from its most recent valid checkpoint")
