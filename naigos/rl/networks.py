@@ -84,6 +84,13 @@ class SetEncoder(nn.Module):
         return nn.tanh(nn.Dense(self.out)(pooled))
 
 
+def _bounded_log_std(log_std, shape):
+    # The entropy bonus acts on the Gaussian before tanh. Without an upper
+    # bound it can keep growing while the controls saturate at +/-1. Apply
+    # the same limit to sampling and PPO's likelihood recomputation.
+    return jnp.broadcast_to(jnp.minimum(log_std, 0.0), shape)
+
+
 class Actor(nn.Module):
     """Local-observation policy. Tanh-squashed Gaussian over the 3 flight controls.
 
@@ -110,7 +117,7 @@ class Actor(nn.Module):
         z = nn.tanh(nn.Dense(self.hidden)(z))
         mean = nn.Dense(self.cfg.action_dim, kernel_init=nn.initializers.orthogonal(0.01))(z)
         log_std = self.param("log_std", nn.initializers.constant(-0.5), (self.cfg.action_dim,))
-        return mean, jnp.broadcast_to(log_std, mean.shape)
+        return mean, _bounded_log_std(log_std, mean.shape)
 
 
 class RecurrentActor(nn.Module):
@@ -140,7 +147,7 @@ class RecurrentActor(nn.Module):
         log_std = self.param(
             "log_std", nn.initializers.constant(-0.5), (self.cfg.action_dim,)
         )
-        return mean, jnp.broadcast_to(log_std, mean.shape), memory
+        return mean, _bounded_log_std(log_std, mean.shape), memory
 
 
 class Critic(nn.Module):

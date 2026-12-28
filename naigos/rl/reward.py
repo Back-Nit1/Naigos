@@ -79,6 +79,9 @@ class RewardWeights:
     # panic dives (negative vertical velocity / -z dive near terrain).
     low_agl_dive: float = -2.0
     locked_progress_fraction: float = 1.0
+    # A missed deadline is a failed task, but must remain cheaper than a loss.
+    # Keep the penalty active even when the curriculum turns off efficiency costs.
+    timeout_penalty: float = 300.0
 
     def scaled(self, survival_w: float, efficiency_w: float) -> "RewardWeights":
         """Apply the two curriculum dials."""
@@ -127,8 +130,8 @@ def aircraft_lost(terms: RewardTerms) -> jnp.ndarray:
     )
 
 
-def compute(terms: RewardTerms, w: RewardWeights, alive_mask=None) -> jnp.ndarray:
-    """Per-agent scalar reward, shape (B,)."""
+def compute(terms: RewardTerms, w: RewardWeights, alive_mask=None, *, timed_out=False) -> jnp.ndarray:
+    """Per-agent reward. timed_out marks the first deadline transition only."""
     low_agl_dive = getattr(terms, "low_agl_dive", 0.0)
     lock_level = jnp.clip(terms.lock_level, 0.0, 1.0)
     in_env = jnp.clip(terms.envelope_dwell, 0.0, 1.0)
@@ -152,6 +155,7 @@ def compute(terms: RewardTerms, w: RewardWeights, alive_mask=None) -> jnp.ndarra
         # the full count, so overlapping threats can cost up to three times as much.
         - w.envelope * terms.envelope_dwell
         - w.aircraft_loss * loss_scale * aircraft_lost(terms)
+        - w.timeout_penalty * loss_scale * timed_out
         + w.low_agl_dive * low_agl_dive
         - w.fuel * terms.fuel_used
         - w.g_excess * jnp.maximum(terms.g_excess, 0.0)

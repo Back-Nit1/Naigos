@@ -395,12 +395,16 @@ def _reward_cost_problems(terms, outcomes, weights: dict, reward, cost, tol: flo
     prog = np.where(f("progress") > 0.0, f("progress") * gate, f("progress"))
     step = f("step") if hasattr(terms, "step") else np.zeros_like(lk)
     loss_scale = np.minimum(np.exp(-np.log(w["gamma"]) * step), w["loss_discount_cap"])
+    # A timeout is a persistent outcome label. Only its first occurrence pays.
+    first = np.concatenate([np.zeros_like(outcomes[:1]), outcomes[:-1]], axis=0) == 0
+    first &= outcomes != 0
     expected = (
         w["progress"] * prog / 1_000.0
         + w["arrived"] * f("arrived") * (1.0 - w["arrival_lock_discount"] * lk) + w["diverted"] * f("diverted")
         - w["exposure"] * f("exposure") - w["lock"] * (lk + w["lock_escalation"] * lk**2)
         - w["envelope"] * f("envelope_dwell")
         - w["aircraft_loss"] * loss_scale * lost - w["fuel"] * f("fuel_used") - w["g_excess"] * np.maximum(f("g_excess"), 0.0)
+        - w.get("timeout_penalty", 0.0) * loss_scale * (first & (outcomes == 7))
         - w["step_cost"] - w["ceiling"] * f("ceiling_violation") - w["stall"] * f("stall_violation")
         - w["edge"] * f("edge_proximity")
     )
@@ -410,8 +414,6 @@ def _reward_cost_problems(terms, outcomes, weights: dict, reward, cost, tol: flo
     if cost is not None and np.abs(lost - np.asarray(cost, dtype=np.float64)).max() > tol:
         problems.append("CMDP cost does not match terminal-loss indicator")
     # exactly-once: payments/charges happen on the step the exclusive outcome is set
-    first = np.concatenate([np.zeros_like(outcomes[:1]), outcomes[:-1]], axis=0) == 0
-    first &= outcomes != 0
     for name, codes in (("arrived", (1,)), ("diverted", (2,)), ("loss", (3, 4, 5, 6, 8))):
         flag = lost > 0 if name == "loss" else f(name) > 0
         if not np.array_equal(flag, first & np.isin(outcomes, codes)):

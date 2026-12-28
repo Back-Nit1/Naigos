@@ -37,7 +37,7 @@ def test_stalled_timeouts_excluded_from_survival():
     metrics = _outcome_metrics(final, traj, 1, 4)
     assert metrics["raw_survival_rate"] == 1.0
     assert metrics["stalled_timeout_rate"] == 0.25
-    assert metrics["survival_rate"] == 0.75
+    assert metrics["survival_rate"] == 0.25
     assert metrics["objective_rate"] == 0.25
 
 

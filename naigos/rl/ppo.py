@@ -40,6 +40,7 @@ from flax.training.train_state import TrainState
 from ..env.config import EnvConfig
 from ..env.flight_env import NaigosEnv
 from ..env.obs import Observation, flatten_global
+from ..env.resource import OUTCOME_TIMEOUT
 from . import networks as nets
 from . import policies
 from .reward import RewardWeights, compute as compute_reward, constraint_cost
@@ -148,6 +149,15 @@ def active_agent_mask(state) -> jax.Array:
 def completed_agent_mask(live: jax.Array, agent_done: jax.Array) -> jax.Array:
     """First terminal transition only, excluding repeated frozen samples."""
     return live & agent_done
+
+
+def _transition_reward(state, next_state, terms, weights, live):
+    # Outcomes persist after termination. Charge the deadline only on entry,
+    # before the collector resets the world. An arrival on the last step wins.
+    timed_out = (next_state.resource.outcome == OUTCOME_TIMEOUT) & (
+        state.resource.outcome != OUTCOME_TIMEOUT
+    )
+    return compute_reward(terms, weights, alive_mask=live, timed_out=timed_out)
 
 
 def init_learner(key, cfg: EnvConfig, ppo: PPOConfig, sample_obs: Observation) -> Learner:
@@ -265,7 +275,7 @@ def _make_feedforward_train(env: NaigosEnv, ppo: PPOConfig, weights: RewardWeigh
                 st2, ob2, terms, done, info = env.step(st, act)
                 # The first terminal step remains live. Frozen samples after a
                 # per-agent terminal state carry no reward, cost, or gradient.
-                r = compute_reward(terms, w, alive_mask=live)
+                r = _transition_reward(st, st2, terms, w, live)
                 c = constraint_cost(terms) * live.astype(jnp.float32)
                 # The max_steps timeout is treated as terminal (not bootstrapped).
                 agent_done_bool = info["agent_done"] | done
@@ -531,7 +541,7 @@ def _make_recurrent_train(env: NaigosEnv, ppo: PPOConfig, weights: RewardWeights
                 # arrival, diversion, loss and timeout each end an aircraft once.
                 live = active_agent_mask(st)
                 st2, ob2, terms, done, info = env.step(st, act)
-                r = compute_reward(terms, w, alive_mask=live)
+                r = _transition_reward(st, st2, terms, w, live)
                 c = constraint_cost(terms) * live.astype(jnp.float32)
                 agent_done_bool = info["agent_done"] | done
                 agent_done = agent_done_bool.astype(jnp.float32)

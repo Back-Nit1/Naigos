@@ -61,6 +61,17 @@ def test_charge_and_die_loses_to_evading(name, w, frac, gamma, locked_whole):
     assert die < live, (name, frac, gamma, die, live)
 
 
+def test_timeout_is_worse_than_finishing_but_cheaper_than_losing_the_aircraft():
+    for _, weights in _weight_sets():
+        step = HORIZON - 1
+        timeout = float(compute(_terms(step=step), weights, timed_out=True)[0])
+        loss = float(compute(_terms(step=step, shotdown=1), weights)[0])
+        reached = float(compute(_terms(step=step, arrived=1, lock_level=1), weights)[0])
+        assert loss < timeout < reached
+        assert timeout * GAMMA**step < -90.0
+        assert float(compute(_terms(step=step), weights, alive_mask=jnp.zeros(1), timed_out=True)[0]) == 0
+
+
 def test_loss_not_scaled_by_curriculum():
     w, s, _ = RewardCurriculum().weights_for(BASE, 0.0)
     assert s < 1.0 and w.aircraft_loss == BASE.aircraft_loss

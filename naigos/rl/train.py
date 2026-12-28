@@ -211,7 +211,7 @@ def _stalled_flights(traj, limit_s: float = 10.0) -> np.ndarray:
 def _outcome_metrics(final, traj, n_worlds: int, n_blue: int) -> dict:
     """Terminal-outcome statistics shared by ``rollout_metrics`` and ``baseline``.
 
-    Baseline survival excludes stalled timeouts. L1: every rate is the
+    Baseline survival requires a live arrival. L1: every rate is the
     share of aircraft whose single exclusive first outcome (see
     ``env.resource.OUTCOME_PRECEDENCE``) is that outcome, so rates sum to at
     most one. ``survival_rate`` is *ordinary* survival: primary completion
@@ -226,7 +226,7 @@ def _outcome_metrics(final, traj, n_worlds: int, n_blue: int) -> dict:
         unfinished = alive & ~np.asarray(final.reached) & ~np.asarray(final.resource.diverted)
         stalled = unfinished & _stalled_flights(traj)
         return {
-            "survival_rate": float((alive & ~stalled).mean()),
+            "survival_rate": float((alive & np.asarray(final.reached)).mean()),
             "raw_survival_rate": float(alive.mean()),
             "stalled_timeout_rate": float(stalled.mean()),
             "objective_rate": float(final.reached.mean()),
@@ -431,6 +431,24 @@ def _resume_curriculum_state(
     )
 
 
+# The trace arrays `rollout_metrics` reads. `env.rollout` stacks about sixty of
+# them over every step, world and aircraft.
+_METRIC_KEYS = ("terms", "alive", "reached", "diverted", "outcome", "alt_agl", "cbf_feasible",
+                "dt_s", "mission_enabled")
+_MISSION_METRIC_KEYS = ("ground_velocity", "action_requested", "action_executed", "cbf_reason_bits",
+                        "gust_enu")
+
+
+def _metrics_only(result, cfg: EnvConfig):
+    """Drop what no metric reads from a `(final, traj)` rollout result.
+
+    Call it inside the jitted function, so XLA can skip allocating the rest.
+    """
+    final, traj = result
+    keys = _METRIC_KEYS + (_MISSION_METRIC_KEYS if cfg.mission.enabled else ())
+    return final, {k: traj[k] for k in keys}
+
+
 _EVAL_JIT_CACHE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 
@@ -449,7 +467,8 @@ def _get_eval_fn(env: NaigosEnv, *, use_cbf: bool, policy_family, policy_version
         @jax.jit
         def fn(actor_params, keys):
             pol = greedy_policy(actor_params, env.cfg, family=policy_family, version=policy_version)
-            return jax.vmap(lambda k: env.rollout(k, pol, action_filter=afilter, record=record))(keys)
+            out = jax.vmap(lambda k: env.rollout(k, pol, action_filter=afilter, record=record))(keys)
+            return out if record else _metrics_only(out, env.cfg)
 
         cache[cache_key] = fn
     return fn
@@ -470,9 +489,10 @@ def _get_route_eval_fn(env: NaigosEnv, *, use_cbf: bool, policy_family, policy_v
         @jax.jit
         def fn(actor_params, keys, routes):
             pol = greedy_policy(actor_params, env.cfg, family=policy_family, version=policy_version)
-            return jax.vmap(
+            out = jax.vmap(
                 lambda k, r: env.rollout(k, pol, action_filter=afilter, route=r, record=record)
             )(keys, routes)
+            return out if record else _metrics_only(out, env.cfg)
 
         cache[cache_key] = fn
     return fn
@@ -624,7 +644,8 @@ def baseline(env: NaigosEnv, n_worlds: int, key) -> dict:
     baseline stall check and L1's exclusive terminal outcomes."""
     out = {}
     for name, pol in baseline_policies(env.cfg).items():
-        final, traj = jax.jit(jax.vmap(lambda k2: env.rollout(k2, pol)))(jax.random.split(key, n_worlds))
+        run_fn = jax.jit(lambda ks: _metrics_only(jax.vmap(lambda k2: env.rollout(k2, pol))(ks), env.cfg))
+        final, traj = run_fn(jax.random.split(key, n_worlds))
         m = {
             **_outcome_metrics(final, traj, n_worlds, env.cfg.n_blue),
             **_exposure_metrics(traj, final, n_worlds, env.cfg.n_blue),
@@ -775,9 +796,13 @@ def evaluate_route_bank(
             from .cbf import CBFConfig, make_policy_filter
 
             afilter = make_policy_filter(CBFConfig(), env.cfg, urban_surface=env.urban_surface)
-        final, traj = jax.jit(
-            jax.vmap(lambda k, r: env.rollout(k, policy, action_filter=afilter, route=r, record=record))
-        )(keys, routes)
+        def run_fn(ks, rs):
+            out = jax.vmap(
+                lambda k, r: env.rollout(k, policy, action_filter=afilter, route=r, record=record)
+            )(ks, rs)
+            return out if record else _metrics_only(out, env.cfg)
+
+        final, traj = jax.jit(run_fn)(keys, routes)
     final, traj = jax.device_get((final, traj))
     if record:
         evidence = traj.pop("evidence")
@@ -890,14 +915,17 @@ def evaluate_resource_bank(
                     collection={"split": row.split, "combination": row.combination},
                 )
             terms = traj["terms"]
+            timeout = traj["outcome"] == resource_mod.OUTCOME_TIMEOUT
+            first_timeout = timeout & ~jnp.concatenate([jnp.zeros_like(timeout[:1]), timeout[:-1]])
             report = verifier.verify_resource_trace(
                 cfg, traj, start=start, weights=dataclasses.asdict(weights),
-                reward=np.asarray(reward_mod.compute(terms, weights)),
+                reward=np.asarray(reward_mod.compute(terms, weights, timed_out=first_timeout)),
                 cost=np.asarray(reward_mod.constraint_cost(terms)),
             )
             f1, t1 = jax.tree.map(one, final), jax.tree.map(one, traj)
             finals.append(f1)
-            trajs.append(t1)
+            # the verifier above needed the full trace; the aggregate does not
+            trajs.append(_metrics_only((f1, t1), cfg)[1])
             by_combination[row.combination] = {
                 "scenario_id": row.scenario_id,
                 "seed": row.seed,

@@ -16,6 +16,7 @@ from naigos.env.config import (
     TerrainConfig,
 )
 from naigos.env.flight_env import NaigosEnv
+from naigos.env.resource import OUTCOME_TIMEOUT
 from naigos.rl import reward, verifier
 
 CFG = EnvConfig(
@@ -60,6 +61,18 @@ def test_clean_trace_passes_every_cross_check_and_cost_is_one_per_loss():
     report = _verify(trace, start, rew, cost)
     assert report.ok, report.mismatches
     assert report.total_cost == cost.sum() == 2.0  # both aircraft run dry exactly once
+
+
+def test_verifier_charges_only_first_timeout_label():
+    zeros = np.zeros((3, 1), dtype=np.float32)
+    terms = reward.RewardTerms(**{key: zeros for key in reward.RewardTerms._fields})
+    outcomes = np.array([[0], [OUTCOME_TIMEOUT], [OUTCOME_TIMEOUT]])
+    charge = np.array([[False], [True], [False]])
+    weights = dataclasses.asdict(W)
+    expected = reward.compute(terms, W, timed_out=charge)
+    assert not verifier._reward_cost_problems(terms, outcomes, weights, expected, zeros)
+    repeated = reward.compute(terms, W, timed_out=outcomes == OUTCOME_TIMEOUT)
+    assert verifier._reward_cost_problems(terms, outcomes, weights, repeated, zeros)
 
 
 def test_tampered_reward_or_cost_is_caught():

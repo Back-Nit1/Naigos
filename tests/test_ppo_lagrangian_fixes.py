@@ -53,6 +53,23 @@ def _kill_aircraft_zero(rollout):
 # --- requirement 1: the PID effective lambda must price the actor loss ------
 
 
+@pytest.mark.parametrize("family", ["deepsets", "recurrent"])
+def test_deadline_is_charged_once_without_an_airframe_loss(family):
+    cfg = SAFE.replace(max_steps=3)
+    ppo = PPOConfig(n_envs=1, n_steps=4, n_minibatches=1, policy_family=family,
+                    recurrent_seq_len=2)
+    env, learner, step, rollout, key = _setup(ppo, cfg)
+    weights = RewardWeights()
+    control = make_train(env, ppo, dataclasses.replace(weights, timeout_penalty=0))
+    scored, *_ = step.collect(learner, rollout, key)
+    original, *_ = control.collect(learner, rollout, key)
+    difference = np.asarray(original["r"] - scored["r"])
+    np.testing.assert_allclose(difference[[0, 1, 3]], 0.0)
+    np.testing.assert_allclose(difference[2], weights.timeout_penalty * weights.gamma**-2, rtol=1e-6)
+    np.testing.assert_array_equal(scored["c"], 0.0)
+    np.testing.assert_array_equal(scored["d"][2], 1.0)
+
+
 def test_lambda_kp_changes_the_actor_update_when_the_constraint_is_violated():
     ppo_lo = PPOConfig(n_envs=2, n_steps=8, n_epochs=1, n_minibatches=1,
                         cost_budget=0.0, lambda_kp=0.0)
@@ -169,6 +186,12 @@ def test_the_old_per_segment_mean_was_not_chunk_invariant():
 
 
 # --- requirement 3: tanh-squashed Gaussian action distribution --------------
+
+
+def test_exploration_cannot_inflate_entropy_with_saturated_controls():
+    log_std = nets._bounded_log_std(jnp.array([-0.5, 6.0, 9.0]), (2, 3))
+    np.testing.assert_array_equal(log_std, [[-0.5, 0.0, 0.0]] * 2)
+    assert np.all(np.asarray(nets.entropy(log_std)) <= 4.26)
 
 
 def test_actions_are_bounded_and_log_prob_is_finite_at_extremes():
