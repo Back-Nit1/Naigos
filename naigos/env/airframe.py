@@ -60,8 +60,8 @@ def decode_action(cfg: AirframeConfig, action: jax.Array, speed: jax.Array):
     phi_lim = jnp.arccos(1.0 / cfg.n_max)
     phi_cmd = a[..., 0] * phi_lim
 
-    # The same climb angle produces more vertical speed at higher airspeed.
-    # Limit the requested angle using the current speed before applying lag.
+    # The steepest climb depends on speed: climbing at a given angle gains height
+    # faster when flying faster. Cap the angle so the climb rate stays within roc_max.
     gamma_from_roc = jnp.arcsin(jnp.clip(cfg.roc_max / jnp.maximum(speed, cfg.v_stall), -1.0, 1.0))
     gamma_lim = jnp.minimum(cfg.gamma_max, gamma_from_roc)
     gamma_cmd = a[..., 1] * gamma_lim
@@ -86,9 +86,9 @@ def step(
     phi_cmd, gamma_cmd, speed_cmd = decode_action(cfg, action, st.speed)
 
     # first-order actuator lags
-    # Each actuator closes a fraction of the gap to its command per step.
-    # A full climb command can still leave gamma negative for several steps.
-    # The position update uses the resulting attitude and speed.
+    # Controls do not respond instantly (first-order lag). Each step, bank, climb
+    # angle and speed move only part of the way to their commands. After a "climb"
+    # command the aircraft can keep descending for several steps.
     phi = st.phi + (phi_cmd - st.phi) * jnp.minimum(dt / cfg.tau_bank, 1.0)
     gamma = st.gamma + (gamma_cmd - st.gamma) * jnp.minimum(dt / cfg.tau_gamma, 1.0)
     speed = st.speed + (speed_cmd - st.speed) * jnp.minimum(dt / cfg.tau_speed, 1.0)
@@ -98,9 +98,9 @@ def step(
     gamma = jnp.clip(gamma, -cfg.gamma_max, cfg.gamma_max)
 
     # coordinated turn
-    # At fixed bank, higher speed reduces heading change per second. The
-    # level-turn radius grows with speed squared, so a late turn near a
-    # boundary can run out of room even at maximum bank.
+    # Turn rate (coordinated turn). At the same bank angle, a faster aircraft turns
+    # more slowly. Turn radius grows with speed squared, so near the map edge a late
+    # turn may not fit.
     psi = st.psi + dt * (G0 * jnp.tan(phi) / jnp.maximum(speed, cfg.v_stall))
     psi = jnp.arctan2(jnp.sin(psi), jnp.cos(psi))
 
@@ -160,8 +160,8 @@ def step_atmosphere(
     air_vel = jnp.stack(
         [speed * cg * jnp.cos(psi), speed * cg * jnp.sin(psi), speed * jnp.sin(gamma)], axis=-1
     )
-    # Wind moves the aircraft over the map. A headwind or tailwind changes
-    # how far the plane travels during a pull-out at the same airspeed.
+    # Wind pushes the aircraft over the ground, so a headwind or tailwind changes how
+    # far it travels while pulling out of a dive.
     pos = st.pos + dt * (air_vel + mean_wind_enu + gust_enu)
     pos = pos.at[..., 2].set(jnp.minimum(pos[..., 2], cfg.ceiling))
 

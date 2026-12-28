@@ -137,8 +137,8 @@ def initial_state(cfg: EnvConfig, episode_key, hmap, start, objective, bounds) -
 
 
 def fuel_to_go(cfg: EnvConfig, air: AircraftState, target: jax.Array, burn_estimate: jax.Array) -> jax.Array:
-    # Estimate fuel for a straight horizontal trip at current speed. A positive
-    # margin can disappear if a detour adds distance or maneuvering raises burn.
+    # Fuel needed to fly straight to the target at the current speed. Detours and
+    # hard maneuvering use more than this.
     distance = jnp.linalg.norm(target[..., :2] - air.pos[..., None, :2], axis=-1)
     speed = jnp.maximum(air.speed[..., None], cfg.airframe.v_stall)
     return distance / speed * nominal_burn_rate(cfg, speed) * burn_estimate[..., None]
