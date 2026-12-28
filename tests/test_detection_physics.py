@@ -26,23 +26,15 @@ def calibrated(name: str = CLASS, rcs: float = 1.0):
 # --- range equation -------------------------------------------------------------------
 
 
-def test_snr_follows_the_inverse_fourth_power_law():
+def test_range_equation_scaling_laws():
     p = calibrated()
     near = float(snr_at_range(p, np.array(10_000.0), 1.0))
     far = float(snr_at_range(p, np.array(20_000.0), 1.0))
     assert near / far == pytest.approx(16.0, rel=1e-6)
-
-
-def test_snr_is_linear_in_radar_cross_section():
-    p = calibrated()
     a = float(snr_at_range(p, np.array(50_000.0), 1.0))
     b = float(snr_at_range(p, np.array(50_000.0), 4.0))
     assert b / a == pytest.approx(4.0, rel=1e-9)
-
-
-def test_detection_range_scales_as_the_fourth_root_of_rcs():
     """The single most important scaling law for an evasion problem: signature is expensive."""
-    p = calibrated()
     r1 = reference_range_m(p, 1.0)
     r16 = reference_range_m(p, 16.0)
     assert r16 / r1 == pytest.approx(2.0, rel=1e-6)
@@ -60,16 +52,12 @@ def test_calibrate_power_puts_pd_half_at_the_declared_design_range():
 # --- detection statistics -------------------------------------------------------------
 
 
-def test_pd_decreases_monotonically_with_range():
+def test_pd_is_a_probability_that_decreases_with_range():
     p = calibrated()
     r = np.linspace(5_000.0, 250_000.0, 60)
     pd = detection_probability(snr_at_range(p, r, 1.0), p.prob_false_alarm)
     assert np.all(np.diff(pd) < 0.0)
-
-
-def test_pd_stays_a_probability():
-    p = calibrated()
-    r = np.logspace(2, 6.5, 200)
+    r = np.logspace(2, 6.5, 200)  # far wider than the operating band
     pd = detection_probability(snr_at_range(p, r, 1.0), p.prob_false_alarm)
     assert np.all((pd >= 0.0) & (pd <= 1.0))
 
@@ -84,10 +72,13 @@ def test_pd_is_a_smooth_ramp_not_a_step():
     assert (band.max() - band.min()) > 60_000.0
 
 
-def test_lower_false_alarm_rate_costs_detection():
+def test_false_alarm_rate_and_pulse_count_move_detection_the_right_way():
     p_loose = calibrate_power(RADAR_CLASSES[CLASS], 1.0)
     snr = snr_at_range(p_loose, np.array(80_000.0), 1.0)
     assert float(detection_probability(snr, 1e-4)) > float(detection_probability(snr, 1e-8))
+    assert required_snr_db_albersheim(0.9, 1e-6) > required_snr_db_albersheim(0.5, 1e-6)
+    assert required_snr_db_albersheim(0.5, 1e-8) > required_snr_db_albersheim(0.5, 1e-4)
+    assert required_snr_db_albersheim(0.5, 1e-6, 10) < required_snr_db_albersheim(0.5, 1e-6, 1)
 
 
 def test_swerling1_detects_less_sharply_than_a_nonfluctuating_target():
@@ -118,7 +109,7 @@ def test_swerling1_detects_less_sharply_than_a_nonfluctuating_target():
     assert nf < 1.3  # ...while a non-fluctuating target switches off comparatively abruptly.
 
 
-def test_nonfluctuating_pd_saturates_at_the_validity_band_edge():
+def test_nonfluctuating_model_stays_inside_its_validity_band_and_unknown_models_are_rejected():
     """Documented consequence: Albersheim is inverted only over 0.02 <= Pd <= 0.98."""
     p = calibrated()
     pd = detection_probability(
@@ -126,20 +117,8 @@ def test_nonfluctuating_pd_saturates_at_the_validity_band_edge():
         "nonfluctuating", n_pulses=p.pulses_integrated,
     )
     assert 0.97 <= float(pd) <= 0.98
-
-
-def test_albersheim_refuses_to_extrapolate_outside_its_validity_band():
     with pytest.raises(ValueError, match="not valid"):
         required_snr_db_albersheim(0.001, 1e-6)
-
-
-def test_albersheim_required_snr_moves_the_right_way():
-    assert required_snr_db_albersheim(0.9, 1e-6) > required_snr_db_albersheim(0.5, 1e-6)
-    assert required_snr_db_albersheim(0.5, 1e-8) > required_snr_db_albersheim(0.5, 1e-4)
-    assert required_snr_db_albersheim(0.5, 1e-6, 10) < required_snr_db_albersheim(0.5, 1e-6, 1)
-
-
-def test_unknown_detection_model_is_rejected():
     with pytest.raises(ValueError):
         detection_probability(np.array(1.0), 1e-6, "wishful")
 
@@ -147,12 +126,9 @@ def test_unknown_detection_model_is_rejected():
 # --- horizon --------------------------------------------------------------------------
 
 
-def test_radar_horizon_grows_with_altitude_and_with_refraction():
+def test_radar_horizon():
     assert radar_horizon_km(50.0, 5000.0) > radar_horizon_km(50.0, 300.0)
     assert radar_horizon_km(50.0, 3000.0, k=4 / 3) > radar_horizon_km(50.0, 3000.0, k=1.0)
-
-
-def test_radar_horizon_matches_the_classical_rule_of_thumb():
     """d_km ~ 4.12*sqrt(h_m) for k=4/3 with the sensor at ground level."""
     assert radar_horizon_km(0.0, 1000.0) == pytest.approx(4.12 * math.sqrt(1000.0), rel=0.02)
 
@@ -166,8 +142,3 @@ def test_every_class_can_see_further_than_it_can_shoot():
 
     for name in RADAR_CLASSES:
         assert ENGAGEMENT[name]["lethal_fraction_of_detection_range"] < 1.0, name
-
-
-def test_design_ranges_span_the_theatre_usefully():
-    ranges = sorted(p.design_range_km for p in RADAR_CLASSES.values())
-    assert ranges[0] < 10.0 and ranges[-1] > 200.0

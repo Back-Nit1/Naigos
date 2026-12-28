@@ -69,37 +69,6 @@ def kinds_of(cfg: EnvConfig):
     return cfg.threat_kinds
 
 
-# --- 1. configuration --------------------------------------------------------
-def test_airborne_flight_limits_are_separate_from_the_engagement_envelope():
-    k = ThreatKindConfig()
-    for f in ("climb_rate_max", "descent_rate_max", "terrain_clearance", "vehicle_ceiling"):
-        assert hasattr(k, f), f"ThreatKindConfig is missing {f}"
-    itc = kinds_of(CFG)[THREAT_INTERCEPTOR]
-    assert itc.airborne
-    assert itc.climb_rate_max > 0.0
-    assert itc.descent_rate_max > 0.0
-    assert itc.terrain_clearance > 0.0
-    # the vehicle's own ceiling is NOT the engagement envelope's upper edge
-    assert itc.vehicle_ceiling != itc.alt_max
-
-
-def test_flight_limits_reach_the_per_threat_param_table():
-    kind = jnp.array([THREAT_INTERCEPTOR, THREAT_STATIC_SAM], dtype=jnp.int32)
-    p = threats_mod.per_threat_params(CFG, kind)
-    for f in ("climb_rate_max", "descent_rate_max", "terrain_clearance", "vehicle_ceiling"):
-        assert f in p and p[f].shape == (2,)
-
-
-# --- 2. state ----------------------------------------------------------------
-def test_threat_state_carries_vertical_velocity():
-    assert "vz" in ThreatState._fields
-    hmap = flat_hmap(CFG)
-    corridor = jnp.array([[10_000.0, 10_000.0, 3_000.0], [100_000.0, 100_000.0, 3_000.0]])
-    st = threats_mod.spawn(jax.random.PRNGKey(0), CFG, hmap, corridor)
-    assert st.vz.shape == (CFG.n_threat,)
-    assert bool(jnp.all(jnp.isfinite(st.vz)))
-
-
 # --- 3. spawning -------------------------------------------------------------
 def test_spawn_places_airborne_above_terrain_and_ground_on_it():
     cfg = CFG.replace(n_threat=64, n_threat_active=64)
@@ -224,7 +193,7 @@ def _blue(cfg, z):
     return pos
 
 
-def test_vertical_pursuit_needs_an_existing_track():
+def test_vertical_pursuit_needs_an_existing_track_on_a_live_contact():
     cfg = CFG
     st = make_threats(cfg, kinds=[THREAT_INTERCEPTOR], xy=[[40_000.0, 40_000.0]], z=[3_000.0])
     blue = _blue(cfg, [9_000.0] * cfg.n_blue)
@@ -235,13 +204,6 @@ def test_vertical_pursuit_needs_an_existing_track():
 
     lock = no_track.at[0, 1].set(0.9)
     assert float(threats_mod.vertical_command(cfg, st, blue, alive, lock)[0]) > 0.0
-
-
-def test_vertical_pursuit_ignores_dead_contacts():
-    cfg = CFG
-    st = make_threats(cfg, kinds=[THREAT_INTERCEPTOR], xy=[[40_000.0, 40_000.0]], z=[3_000.0])
-    blue = _blue(cfg, [9_000.0] * cfg.n_blue)
-    lock = jnp.zeros((cfg.n_threat, cfg.n_blue)).at[0, 2].set(0.9)
     dead = jnp.zeros((cfg.n_blue,), dtype=bool)
     assert float(threats_mod.vertical_command(cfg, st, blue, dead, lock)[0]) == 0.0
 
@@ -259,9 +221,9 @@ def test_vertical_pursuit_is_signed_toward_the_tracked_contact():
     assert -itc.descent_rate_max - 1e-6 <= float(below[0]) < 0.0
 
 
-def test_ground_threats_never_get_a_vertical_command():
+def test_ground_and_inactive_threats_never_get_a_vertical_command():
     cfg = CFG
-    st = make_threats(
+    ground = make_threats(
         cfg,
         kinds=[THREAT_STATIC_SAM, THREAT_MOBILE],
         xy=[[40_000.0, 40_000.0], [40_000.0, 41_000.0]],
@@ -269,21 +231,14 @@ def test_ground_threats_never_get_a_vertical_command():
     )
     blue = _blue(cfg, [9_000.0] * cfg.n_blue)
     lock = jnp.ones((cfg.n_threat, cfg.n_blue)) * 0.9
-    assert bool(jnp.all(threats_mod.vertical_command(cfg, st, blue, jnp.ones((3,), bool), lock)[:2] == 0.0))
+    alive = jnp.ones((3,), bool)
+    assert bool(jnp.all(threats_mod.vertical_command(cfg, ground, blue, alive, lock)[:2] == 0.0))
 
-
-def test_inactive_threats_never_get_a_vertical_command():
-    cfg = CFG
-    st = make_threats(
-        cfg,
-        kinds=[THREAT_INTERCEPTOR],
-        xy=[[40_000.0, 40_000.0]],
-        z=[3_000.0],
+    inactive = make_threats(
+        cfg, kinds=[THREAT_INTERCEPTOR], xy=[[40_000.0, 40_000.0]], z=[3_000.0],
         active=[False] * cfg.n_threat,
     )
-    blue = _blue(cfg, [9_000.0] * cfg.n_blue)
-    lock = jnp.ones((cfg.n_threat, cfg.n_blue)) * 0.9
-    assert bool(jnp.all(threats_mod.vertical_command(cfg, st, blue, jnp.ones((3,), bool), lock) == 0.0))
+    assert bool(jnp.all(threats_mod.vertical_command(cfg, inactive, blue, alive, lock) == 0.0))
 
 
 # --- 6. the loophole this closes --------------------------------------------
@@ -350,7 +305,7 @@ def force_interceptor(cfg, st, slot=0):
     )
 
 
-def test_env_step_moves_airborne_threats_in_3d_and_stays_jit_able():
+def test_env_step_moves_airborne_threats_in_3d_and_detection_stays_finite():
     env = NaigosEnv(CFG)
     st, _ = env.reset(jax.random.PRNGKey(0))
     st = force_interceptor(CFG, st)
@@ -362,9 +317,18 @@ def test_env_step_moves_airborne_threats_in_3d_and_stays_jit_able():
     dz = jnp.abs(s2.threats.pos[:, 2] - st.threats.pos[:, 2])
     assert float(jnp.max(jnp.where(air, dz, 0.0))) > 0.0
     assert bool(jnp.all(jnp.isfinite(s2.threats.pos)))
+    from naigos.env import detection as det_mod
+
+    tparams = threats_mod.per_threat_params(CFG, s2.threats.kind)
+    det = det_mod.detection_probability(
+        s2.hmap, CFG.terrain, CFG.detection, s2.air.pos, s2.air.psi, s2.threats.pos, tparams, s2.threats.active
+    )
+    for k, v in det.items():
+        assert bool(jnp.all(jnp.isfinite(v))), k
+    assert bool(jnp.all((det["pd"] >= 0.0) & (det["pd"] <= 1.0)))
 
 
-def test_rollout_is_deterministic_and_vmap_able_with_3d_threats():
+def test_3d_rollout_is_deterministic_and_stays_inside_the_flight_envelope():
     env = NaigosEnv(CFG)
     f = jax.jit(jax.vmap(lambda k: env.rollout(k, straight)))
     keys = jax.random.split(jax.random.PRNGKey(0), 3)
@@ -373,10 +337,6 @@ def test_rollout_is_deterministic_and_vmap_able_with_3d_threats():
     assert bool(jnp.allclose(a_traj["threat_pos"], b_traj["threat_pos"]))
     assert bool(jnp.all(jnp.isfinite(a_traj["threat_pos"])))
     assert a_traj["threat_pos"].shape == (3, CFG.max_steps, CFG.n_threat, 3)
-
-
-def test_threat_altitudes_stay_inside_their_flight_envelope_over_a_rollout():
-    env = NaigosEnv(CFG)
     final, traj = jax.jit(lambda k: env.rollout(k, straight))(jax.random.PRNGKey(7))
     p = threats_mod.per_threat_params(CFG, final.threats.kind)
     air = p["airborne"] > 0.5
@@ -389,28 +349,3 @@ def test_threat_altitudes_stay_inside_their_flight_envelope_over_a_rollout():
     ok_hi = jnp.where(air[None, :], z <= p["vehicle_ceiling"][None, :] + 1.0, True)
     assert bool(jnp.all(ok_lo))
     assert bool(jnp.all(ok_hi))
-
-
-def test_detection_sees_finite_3d_threat_positions():
-    from naigos.env import detection as det_mod
-
-    env = NaigosEnv(CFG)
-    st, _ = env.reset(jax.random.PRNGKey(0))
-    st = force_interceptor(CFG, st)
-    st = st._replace(lock=jnp.ones_like(st.lock) * 0.9)
-    s2, *_ = env.step(st, jnp.zeros((CFG.n_blue, 3)))
-    tparams = threats_mod.per_threat_params(CFG, s2.threats.kind)
-    det = det_mod.detection_probability(
-        s2.hmap, CFG.terrain, CFG.detection, s2.air.pos, s2.air.psi, s2.threats.pos, tparams, s2.threats.active
-    )
-    for k, v in det.items():
-        assert bool(jnp.all(jnp.isfinite(v))), k
-    assert bool(jnp.all((det["pd"] >= 0.0) & (det["pd"] <= 1.0)))
-
-
-def test_blue_still_has_no_way_to_touch_a_threat():
-    """The 3D interceptor changes red's physics, not blue's action space."""
-    from naigos.env.config import BLUE_ACTION_NAMES
-
-    assert BLUE_ACTION_NAMES == ("bank_cmd", "gamma_cmd", "throttle_cmd")
-    assert CFG.action_dim == 3

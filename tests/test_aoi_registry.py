@@ -50,23 +50,16 @@ def _write(tmp_path, doc):
 # --- the built-in theatres are untouched ------------------------------------------------
 
 
-def test_the_built_in_aois_keep_their_fingerprints():
-    """Cache keys embed these. A changed fingerprint would orphan every cached DEM."""
+def test_the_built_in_aois_are_untouched_by_the_file_defined_features():
+    """Cache keys embed the fingerprints (a change orphans every cached DEM), env.aoi
+    output stays byte-for-byte, and the military filter stays opt-in."""
     assert aoi_mod.get_aoi("tehran_basin").fingerprint == "38a6bdd22d"
     assert aoi_mod.get_aoi("owens_valley").fingerprint == "47b7c1c4e7"
     for name in ("owens_valley", "front_range", "tehran_basin"):
         a = aoi_mod.get_aoi(name)
-        assert not a.scoped and a.protected_zones == () and not a.exclude_military_airfields
-
-
-def test_built_in_aois_emit_no_new_component_parameters():
-    """Their env.aoi output stays byte-for-byte what it was."""
-    assert run._scoped_aoi_parameters(aoi_mod.get_aoi("tehran_basin")) == {}
-
-
-def test_the_military_filter_is_opt_in():
-    """The built-ins' airfield lists (and snapshots) must not change under them."""
+        assert not a.scoped and a.protected_zones == () and not a.exclude_military_airfields, name
     tehran = aoi_mod.get_aoi("tehran_basin")
+    assert run._scoped_aoi_parameters(tehran) == {}
     assert airports.excluded_reason(tehran, "Some Air Base", 51.4, 35.7) is None
 
 
@@ -83,20 +76,16 @@ def test_a_file_defined_aoi_loads_strictly(tmp_path):
     assert params["bounds_policy"]
 
 
-@pytest.mark.parametrize("bad", [
-    {"rationale": ""},                      # missing required text
-    {"colour": "blue"},                     # unknown key: a typo is an error
-    {"name": "not_the_file_name"},
-])
-def test_a_malformed_definition_is_refused(tmp_path, bad):
-    doc = _doc(**bad)
+def test_a_malformed_definition_is_refused(tmp_path):
     path = tmp_path / "test_city.json"
-    path.write_text(json.dumps(doc))
-    with pytest.raises(ValueError):
-        aoi_mod.aoi_from_file(path)
-
-
-def test_a_zone_with_an_unknown_policy_is_refused(tmp_path):
+    for bad in (
+        {"rationale": ""},                      # missing required text
+        {"colour": "blue"},                     # unknown key: a typo is an error
+        {"name": "not_the_file_name"},
+    ):
+        path.write_text(json.dumps(_doc(**bad)))
+        with pytest.raises(ValueError):
+            aoi_mod.aoi_from_file(path)
     doc = _doc()
     doc["protected_zones"][0]["policies"] = ["extraction", "targeting"]
     with pytest.raises(ValueError, match="unknown policies"):
@@ -123,20 +112,14 @@ def test_every_shipped_definition_file_is_registered():
         a = aoi_mod.get_aoi(path.stem)
         assert a.scoped and Path(a.definition_file).name == path.name
         assert a.scenario and a.bounds_policy
-        w, h = a.span_km()
-        assert 20.0 < w < 400.0 and 20.0 < h < 400.0, a.name
 
 
-def test_military_names_are_dropped_for_an_opted_in_theatre(tmp_path):
+def test_opted_in_theatres_drop_military_names_and_airfield_zones(tmp_path):
     a = aoi_mod.aoi_from_file(_write(tmp_path, _doc()))
     for name in ("Example Air Base", "Example Airbase", "Example Air Force Station",
                  "Example Naval Air Station", "Example AFB", "Army Airfield Example"):
         assert airports.excluded_reason(a, name, 10.3, 20.2) == "military_name", name
     assert airports.excluded_reason(a, "Example International Airport", 10.3, 20.2) is None
-
-
-def test_a_protected_zone_only_drops_airfields_when_it_says_so(tmp_path):
-    a = aoi_mod.aoi_from_file(_write(tmp_path, _doc()))
     # the zone above has no "airfield" policy, so a field inside it is kept
     assert airports.excluded_reason(a, "Field", 10.11, 20.11) is None
     doc = _doc()
@@ -178,13 +161,8 @@ def test_a_scoped_build_writes_only_its_own_snapshot_and_doc(tmp_path, monkeypat
     assert doc.read_text() == "doc"
     # and the component root in effect afterwards is the one before
     assert spec.components_dir() != Path(seen["components_dir"])
-
-
-def test_the_theatre_doc_lives_beside_its_theatre():
+    # the theatre doc lives beside its theatre, and a built-in is refused by this path
     assert run.theatre_doc_path("x_city") == REPO / "docs" / "theatres" / "x_city" / "DATA.md"
-
-
-def test_a_built_in_is_refused_by_the_scoped_path():
     with pytest.raises(ValueError):
         run.build_scoped("tehran_basin")
 

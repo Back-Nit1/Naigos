@@ -171,7 +171,7 @@ def test_unknown_admin_command_is_refused(h):
 # --- the CLI, offline ----------------------------------------------------------------------
 
 
-def test_cli_status_reads_the_remote_record_with_no_local_job_index(tmp_path):
+def test_cli_reads_status_lists_and_inspects_from_the_remote_record(tmp_path):
     h = Harness(tmp_path)
     _run_to_decision(h)
     out = _cli("--volume-dir", str(tmp_path), "status")
@@ -180,12 +180,8 @@ def test_cli_status_reads_the_remote_record_with_no_local_job_index(tmp_path):
     assert "completed" in out.stdout and "shadow" in out.stdout
     js = json.loads(_cli("--json", "--volume-dir", str(tmp_path), "status").stdout)
     assert js["candidates"][0]["decision"] == "eligible"
-    assert not (REPO / "runs" / ".pipeline").exists()
+    assert not (REPO / "runs" / ".pipeline").exists()  # no local job index
 
-
-def test_cli_lists_and_inspects(tmp_path):
-    h = Harness(tmp_path)
-    _run_to_decision(h)
     (cid,) = h.lay.candidate_ids()
     assert cid in _cli("--volume-dir", str(tmp_path), "list-candidates").stdout
     assert h.lay.snapshot_ids()[0] in _cli("--volume-dir", str(tmp_path), "list-snapshots").stdout
@@ -193,15 +189,11 @@ def test_cli_lists_and_inspects(tmp_path):
     assert doc["decision"]["action"] == "shadow"
 
 
-def test_cli_refuses_writes_against_a_local_copy(tmp_path):
+def test_cli_refuses_writes_to_a_local_copy_and_unconfirmed_unlock(tmp_path):
     Harness(tmp_path)
     for args in (["pause"], ["resume"], ["retry", "s-20260911-0123456789ab"], ["prune", "--apply"]):
         out = _cli("--volume-dir", str(tmp_path), *args)
         assert out.returncode != 0 and "read-only" in (out.stderr + out.stdout), args
-
-
-def test_cli_unlock_requires_explicit_confirmation(tmp_path):
-    Harness(tmp_path)
     out = _cli("--volume-dir", str(tmp_path), "unlock", "champion")
     assert out.returncode != 0 and "--yes" in out.stderr
 
@@ -230,36 +222,32 @@ def _decorated_functions(src: str) -> dict:
 SRC = (REPO / "naigos" / "rl" / "modal_pipeline.py").read_text()
 
 
-def test_the_binding_imports_without_modal_and_names_its_app():
+def test_the_binding_has_zero_retries_scheduled_crons_and_minimal_images():
     from naigos.rl import modal_pipeline as mp
 
     assert mp.APP_NAME == "naigos-pipeline" and mp.VOLUME_NAME == "naigos-runs"
     assert mp.MAX_RETRIES == 0
 
-
-def test_every_function_has_zero_retries_and_the_workers_are_separate():
     fns = _decorated_functions(SRC)
+    tick_kw = SRC.split("_tick_kw = dict(")[1].split(")")[0]
+    eval_kw = SRC.split("_eval_kw = dict(")[1].split(")")[0]
     assert {"snapshot_tick", "nightly_tick", "weekly_tick", "snapshot_worker", "train_candidate",
             "evaluate_candidate", "promote_candidate", "rollback_champion", "admin"} <= set(fns)
     for name, dec in fns.items():
         assert "retries=MAX_RETRIES" in dec or "**_tick_kw" in dec or "**_eval_kw" in dec, name
-    assert "retries=MAX_RETRIES" in SRC.split("_tick_kw = dict(")[1].split(")")[0]
-    assert "retries=MAX_RETRIES" in SRC.split("_eval_kw = dict(")[1].split(")")[0]
+    assert "retries=MAX_RETRIES" in tick_kw and "retries=MAX_RETRIES" in eval_kw
     assert "image=snapshot_image" in fns["snapshot_worker"]
     assert "image=train_image" in fns["train_candidate"] and "gpu=GPU_KIND" in fns["train_candidate"]
     assert "block_network=BLOCK_NETWORK" in fns["train_candidate"]
-    assert "block_network=BLOCK_NETWORK" in SRC.split("_eval_kw = dict(")[1].split(")")[0]
+    assert "block_network=BLOCK_NETWORK" in eval_kw
 
-
-def test_the_crons_come_from_the_checked_in_schedule():
-    fns = _decorated_functions(SRC)
+    # crons come from the checked-in schedule, one tick at a time
     for name, key in (("snapshot_tick", "snapshot_cron"), ("nightly_tick", "nightly_cron"),
                       ("weekly_tick", "weekly_cron")):
         assert f"modal.Cron(SCHEDULE['{key}'], timezone='UTC')" in fns[name]
-    assert "max_containers=1" in SRC.split("_tick_kw = dict(")[1].split(")")[0]
+    assert "max_containers=1" in tick_kw
 
-
-def test_the_training_image_bakes_no_data_and_the_snapshot_image_no_training_stack():
+    # the training image bakes no data; the snapshot image has no training stack
     images = SRC.split("app = modal.App(APP_NAME)")[0]
     calls = [ast.unparse(n) for n in ast.walk(ast.parse(SRC))
              if isinstance(n, ast.Call) and getattr(n.func, "attr", "") in ("add_local_dir", "add_local_file")]

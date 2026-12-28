@@ -65,7 +65,7 @@ def test_active_agent_mask_excludes_every_terminal_kind():
     np.testing.assert_array_equal(active_agent_mask(marked), False)
 
 
-def test_diversion_step_is_trained_once_and_post_terminal_samples_are_zero():
+def test_diversion_is_trained_and_counted_once_and_post_terminal_samples_are_zero():
     learner, train, rollout, key = _setup()
     traj, *_ = jax.jit(train.collect)(learner, rollout, key)
     live = np.asarray(traj["live"])
@@ -80,9 +80,6 @@ def test_diversion_step_is_trained_once_and_post_terminal_samples_are_zero():
     # The other aircraft keeps the world open; no auto-reset hides the bug.
     np.testing.assert_array_equal(np.asarray(traj["reset"]), 0.0)
 
-
-def test_episode_accounting_counts_each_diversion_once():
-    learner, train, rollout, key = _setup()
     updated, _, _ = jax.jit(train)(learner, rollout, key)
     assert float(updated.episode_accum) == PPO.n_envs
     assert float(updated.cost_accum) == 0.0

@@ -36,22 +36,22 @@ IDLE = dict(saved=0, outcome=d.JUSTIFIED_ABORT)  # the best that saving nobody c
 
 
 # --- the worked table in docs/DECISION_REWARD.md --------------------------------
-@pytest.mark.parametrize("saved, clean, dirty", [
-    (0, 0.309, 0.301), (1, 0.358, 0.341), (8, 0.702, 0.625), (10, 0.900, 0.806), (11, 0.920, 0.826),
-    (15, 1.000, 0.906)])
-def test_documented_table(saved, clean, dirty):
-    assert score(saved) == pytest.approx(clean, abs=6e-4)
-    assert score(saved, **DIRTY) == pytest.approx(dirty, abs=6e-4)
-    assert score(saved, lost=[2]) == 0.0
+def test_documented_table():
+    for saved, clean, dirty in [(0, 0.309, 0.301), (1, 0.358, 0.341), (8, 0.702, 0.625), (10, 0.900, 0.806),
+                                (11, 0.920, 0.826), (15, 1.000, 0.906)]:
+        assert score(saved) == pytest.approx(clean, abs=6e-4), saved
+        assert score(saved, **DIRTY) == pytest.approx(dirty, abs=6e-4), saved
+        assert score(saved, lost=[2]) == 0.0, saved
 
 
 # --- losses ----------------------------------------------------------------------
-@pytest.mark.parametrize("saved", [0, 8, 10, 20])
-@pytest.mark.parametrize("who", range(B))
-def test_one_loss_is_exactly_zero_whatever_was_achieved(saved, who):
-    assert score(saved, lost=[who]) == 0.0
-    parts = score_parts(tally(saved, lost=[who]), CFG)
-    assert all(float(parts[k]) == 0.0 for k in ("survival", "people", "goal_met", "quality", "overrun"))
+def test_one_loss_is_exactly_zero_whatever_was_achieved():
+    for saved in (0, 8, 10, 20):
+        for who in range(B):
+            assert score(saved, lost=[who]) == 0.0, (saved, who)
+            parts = score_parts(tally(saved, lost=[who]), CFG)
+            assert all(float(parts[k]) == 0.0 for k in ("survival", "people", "goal_met", "quality", "overrun")), (
+                saved, who)
 
 
 def test_loss_outcome_is_a_loss_even_if_the_latch_was_missed():
@@ -59,25 +59,24 @@ def test_loss_outcome_is_a_loss_even_if_the_latch_was_missed():
     assert float(trace_score(t._replace(outcome=t.outcome.at[3].set(d.LOSS)), CFG)) == 0.0
 
 
-@pytest.mark.parametrize("cause", ["shotdown", "terrain_violation", "building_collision", "bounds_violation",
-                                   "out_of_fuel"])
-def test_every_cause_of_loss_scores_zero(cause):
+def test_every_cause_of_loss_scores_zero():
     """Crashing must never be cheaper than being seen (naigos/rl/reward.py)."""
-    terms = RewardTerms(*[jnp.zeros(B)] * len(RewardTerms._fields))
-    terms = terms._replace(**{cause: jnp.zeros(B).at[1].set(1.0)})
-    assert float(trace_score(tally(15)._replace(lost=aircraft_lost(terms) > 0), CFG)) == 0.0
-    assert constraint_cost(terms).tolist() == [0.0, 1.0, 0.0, 0.0]  # still its own channel
+    for cause in ("shotdown", "terrain_violation", "building_collision", "bounds_violation", "out_of_fuel"):
+        terms = RewardTerms(*[jnp.zeros(B)] * len(RewardTerms._fields))
+        terms = terms._replace(**{cause: jnp.zeros(B).at[1].set(1.0)})
+        assert float(trace_score(tally(15)._replace(lost=aircraft_lost(terms) > 0), CFG)) == 0.0, cause
+        assert constraint_cost(terms).tolist() == [0.0, 1.0, 0.0, 0.0], cause  # still its own channel
 
 
 # --- people ----------------------------------------------------------------------
-@pytest.mark.parametrize("goal", [1, 2, 3, 7, 10, 50])
-@pytest.mark.parametrize("steps", [0, 20, FLOWN])
-def test_strictly_rises_with_people_to_the_cap_then_stays(goal, steps):
-    cap = goal + int(np.ceil(CFG.overrun_cap_frac * goal))
-    s = [score(n, goal=goal, available=cap + 5, tracked=steps) for n in range(cap + 4)]
-    assert all(b > a for a, b in zip(s[:cap], s[1:cap + 1]))
-    assert s[cap] == s[cap + 1] == s[cap + 3]
-    assert s[0] > 0.0 and s[-1] <= 1.0
+def test_strictly_rises_with_people_to_the_cap_then_stays():
+    for goal in (1, 2, 3, 7, 10, 50):
+        for steps in (0, 20, FLOWN):
+            cap = goal + int(np.ceil(CFG.overrun_cap_frac * goal))
+            s = [score(n, goal=goal, available=cap + 5, tracked=steps) for n in range(cap + 4)]
+            assert all(b > a for a, b in zip(s[:cap], s[1:cap + 1])), (goal, steps)
+            assert s[cap] == s[cap + 1] == s[cap + 3], (goal, steps)
+            assert s[0] > 0.0 and s[-1] <= 1.0, (goal, steps)
 
 
 def test_goal_missed_met_and_exceeded_are_ordered_with_a_jump_at_the_goal():
@@ -93,10 +92,11 @@ def test_people_not_in_the_scenario_earn_nothing():
     assert score(3, available=0) == score(0, available=0) and score(-5) == score(0)
 
 
-@pytest.mark.parametrize("goal", [1, 2, 10, 50, 200])
-def test_any_survived_rescue_beats_the_best_idle_at_any_exposure_or_ending(goal):
-    for outcome in (d.PRIMARY, d.SAFE_DIVERT, d.UNJUSTIFIED_ABORT, d.TIMEOUT):
-        assert score(1, goal=goal, available=goal, outcome=outcome, flown=10**6, tracked=10**6) > score(goal=goal, **IDLE)
+def test_any_survived_rescue_beats_the_best_idle_at_any_exposure_or_ending():
+    for goal in (1, 2, 10, 50, 200):
+        for outcome in (d.PRIMARY, d.SAFE_DIVERT, d.UNJUSTIFIED_ABORT, d.TIMEOUT):
+            rescue = score(1, goal=goal, available=goal, outcome=outcome, flown=10**6, tracked=10**6)
+            assert rescue > score(goal=goal, **IDLE), (goal, outcome)
 
 
 def test_alive_with_nobody_saved_beats_every_loss():
@@ -176,14 +176,18 @@ def test_degenerate_tallies():
     assert float(score_parts(tally(0, goal=0), CFG)["goal_met"]) == 0.0  # no goal is not a goal met
 
 
-@pytest.mark.parametrize("change", [
-    dict(survival=0.5), dict(survival=0.0, people=0.7), dict(exposure_ref_steps=0.0), dict(overrun_cap_frac=0.0),
-    dict(unauthorized_factor=1.0), dict(exposure_ref_steps=float("nan")), dict(overrun_cap_frac=float("inf")),
-    dict(quality=0.2, survival=0.2), dict(people=0.05, quality=0.1, survival=0.65),
-    dict(people=-0.1, survival=0.8)])
-def test_bad_configs_are_refused(change):
-    with pytest.raises(ValueError):
-        dataclasses.replace(CFG, **change)
+def test_bad_configs_are_refused():
+    for change in (
+        dict(survival=0.5), dict(survival=0.0, people=0.7), dict(exposure_ref_steps=0.0), dict(overrun_cap_frac=0.0),
+        dict(unauthorized_factor=1.0), dict(exposure_ref_steps=float("nan")), dict(overrun_cap_frac=float("inf")),
+        dict(quality=0.2, survival=0.2), dict(people=0.05, quality=0.1, survival=0.65),
+        dict(people=-0.1, survival=0.8),
+    ):
+        try:
+            dataclasses.replace(CFG, **change)
+        except ValueError:
+            continue
+        pytest.fail(f"bad config accepted: {change}")
 
 
 # --- training reward ---------------------------------------------------------------
@@ -198,20 +202,20 @@ def discounted(r, gamma=GAMMA):
     return float(jnp.sum(r * gamma ** jnp.arange(len(r))))
 
 
-@pytest.mark.parametrize("n", [1, 2, 128, 500])
-@pytest.mark.parametrize("end", [0.0, 0.625, 1.0])
-def test_discounted_sum_is_the_discounted_score_less_the_initial_potential(n, end):
+def test_discounted_sum_is_the_discounted_score_less_the_initial_potential():
     """t counts rewards from 0, so the last of n rewards carries gamma^(n-1)."""
-    phi = np.random.default_rng(n).random(n + 1).astype(np.float32)  # any potential, including a non-zero last one
-    got = discounted(episode(phi, end, 0))
-    assert got == pytest.approx(GAMMA ** (n - 1) * end - phi[0], abs=2e-5)
+    for n in (1, 2, 128, 500):
+        phi = np.random.default_rng(n).random(n + 1).astype(np.float32)  # any potential, non-zero last one too
+        for end in (0.0, 0.625, 1.0):
+            got = discounted(episode(phi, end, 0))
+            assert got == pytest.approx(GAMMA ** (n - 1) * end - phi[0], abs=2e-5), (n, end)
 
 
-@pytest.mark.parametrize("end", [0.4, 1.0])
-def test_horizon_factor_makes_the_return_independent_of_when_the_episode_ended(end):
+def test_horizon_factor_makes_the_return_independent_of_when_the_episode_ended():
     horizon = 500
-    got = [discounted(episode(np.zeros(n + 1, np.float32), end, horizon - n)) for n in (1, 50, 300, 500)]
-    np.testing.assert_allclose(got, GAMMA ** (horizon - 1) * end, rtol=1e-3)
+    for end in (0.4, 1.0):
+        got = [discounted(episode(np.zeros(n + 1, np.float32), end, horizon - n)) for n in (1, 50, 300, 500)]
+        np.testing.assert_allclose(got, GAMMA ** (horizon - 1) * end, rtol=1e-3, err_msg=f"end={end}")
 
 
 def test_without_the_horizon_factor_a_quick_abort_beats_a_slow_perfect_rescue():
@@ -234,18 +238,18 @@ def test_early_rescue_then_late_loss_is_worth_no_more_than_an_early_loss():
     assert clawback > 0.4
 
 
-@pytest.mark.parametrize("cut", [1, 128, 256])
-def test_truncated_rollouts_bootstrap_and_reproduce_the_whole_episode(cut):
+def test_truncated_rollouts_bootstrap_and_reproduce_the_whole_episode():
     """The trainer's own gae at lambda 1: cutting at a segment boundary changes nothing."""
     n, end = 400, 0.9
     phi = np.random.default_rng(3).random(n + 1).astype(np.float32)
     r, done = episode(phi, end, 0), jnp.zeros(n).at[-1].set(1.0)
     v = jnp.zeros(n)
     _, whole = gae(r, v, done, jnp.float32(0.0), GAMMA, 1.0)
-    _, tail = gae(r[cut:], v[cut:], done[cut:], jnp.float32(0.0), GAMMA, 1.0)
-    _, head = gae(r[:cut], v[:cut], done[:cut], tail[0], GAMMA, 1.0)
-    np.testing.assert_allclose(jnp.concatenate([head, tail]), whole, atol=2e-5)
     np.testing.assert_allclose(whole[0], GAMMA ** (n - 1) * end - phi[0], atol=2e-5)
+    for cut in (1, 128, 256):
+        _, tail = gae(r[cut:], v[cut:], done[cut:], jnp.float32(0.0), GAMMA, 1.0)
+        _, head = gae(r[:cut], v[:cut], done[:cut], tail[0], GAMMA, 1.0)
+        np.testing.assert_allclose(jnp.concatenate([head, tail]), whole, atol=2e-5, err_msg=f"cut={cut}")
 
 
 def test_a_rollout_boundary_pays_no_score_and_keeps_the_next_potential():

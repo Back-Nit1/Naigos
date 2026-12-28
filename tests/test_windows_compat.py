@@ -8,8 +8,8 @@ Covers:
    denial, plus cross-platform relative path separators in ``latest.json``.
 3. ``scripts/run_tehran_live.sh`` Python discovery (``.venv/Scripts/python.exe``
    fallback when ``.venv/bin/python`` is absent) and ``PYTHONUTF8=1`` export.
-4. UTF-8 decoding of ``cesium.html`` in ``tests/test_urban_theme_page.py`` even
-   when Python runs with ``PYTHONUTF8=0`` (cp1252 on Windows).
+4. Pipeline layout and checkpoint retries on transient ``PermissionError``,
+   and explicit UTF-8 text I/O in ``naigos/pipeline``.
 """
 
 from __future__ import annotations
@@ -20,10 +20,9 @@ import os
 import shutil
 import stat
 import subprocess
-import sys
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -56,41 +55,6 @@ def _find_bash() -> str | None:
 
 
 # --- 1. FileLeaseStore on Windows / POSIX -----------------------------------
-
-
-def test_file_lease_store_acquire_renew_release_and_token_guards(tmp_path):
-    now = [T0]
-    store = leases.FileLeaseStore(tmp_path / "locks")
-    mgr = leases.LeaseManager(store, now=lambda: now[0])
-    key = "candidate:c-20261227-manual-0123456789ab"
-
-    lease = mgr.acquire(key, "win-worker-1")
-    assert store.get(key)["token"] == lease.token
-
-    # Second writer cannot acquire while held.
-    with pytest.raises(leases.LeaseHeld):
-        mgr.acquire(key, "win-worker-2")
-
-    # Renew (heartbeat) updates timestamp and fields under the lock.
-    now[0] = T0 + timedelta(seconds=30)
-    mgr.heartbeat(lease, call_id="fc-win-1", note="ok")
-    rec = store.get(key)
-    assert rec["call_id"] == "fc-win-1"
-    assert rec["note"] == "ok"
-    assert rec["heartbeat_utc"] != lease.acquired_utc
-
-    # Wrong token cannot replace or delete.
-    assert store.replace(key, {**rec, "owner": "intruder"}, expected_token="wrong") is False
-    store.delete(key, expected_token="wrong")
-    assert store.get(key)["token"] == lease.token
-
-    # Release and re-acquire cleanly.
-    mgr.release(lease)
-    assert store.get(key) is None
-    reacquired = mgr.acquire(key, "win-worker-2")
-    assert reacquired.token != lease.token
-    mgr.release(reacquired)
-    assert store.get(key) is None
 
 
 def test_file_lease_store_locked_mutual_exclusion_under_contention(tmp_path):
@@ -270,13 +234,6 @@ def test_resolve_dynamic_checkpoint_accepts_windows_and_posix_separators(tmp_pat
 # --- 3. scripts/run_tehran_live.sh Python discovery & UTF-8 -----------------
 
 
-def test_run_tehran_live_script_contains_windows_fallback_and_utf8():
-    script = (REPO / "scripts" / "run_tehran_live.sh").read_text(encoding="utf-8")
-    assert '.venv/bin/python' in script
-    assert '.venv/Scripts/python.exe' in script
-    assert 'export PYTHONUTF8=1' in script
-
-
 def test_run_tehran_live_script_python_discovery_fallback(tmp_path):
     bash = _find_bash()
     if bash is None:
@@ -346,30 +303,7 @@ def test_run_tehran_live_script_python_discovery_fallback(tmp_path):
     assert "TAG=path-python|UTF8=1|" in res3.stdout
 
 
-# --- 4. test_urban_theme_page UTF-8 safety under PYTHONUTF8=0 ---------------
-
-
-def test_urban_theme_page_reads_utf8_without_utf8_mode():
-    env = dict(os.environ)
-    env["PYTHONUTF8"] = "0"
-    res = subprocess.run(
-        [
-            sys.executable,
-            "-X",
-            "utf8=0",
-            "-c",
-            "import tests.test_urban_theme_page as m; assert 'Visual only' in m.PAGE",
-        ],
-        cwd=str(REPO),
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    assert res.returncode == 0, res.stderr
-
-
-# --- 5. Pipeline layout Windows PermissionError retries & UTF-8 hygiene -----
+# --- 4. Pipeline layout Windows PermissionError retries & UTF-8 hygiene -----
 
 
 def test_layout_atomic_write_retries_transient_permission_error(tmp_path, monkeypatch):

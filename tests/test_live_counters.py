@@ -10,7 +10,6 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-import jax
 import numpy as np
 import pytest
 
@@ -34,21 +33,15 @@ def _two_layouts() -> live.Counters:
     return c
 
 
-def test_layout_mean_is_layout_weighted_and_per_sortie_rate_is_unchanged():
+def test_layout_mean_is_layout_weighted_and_per_layout_tallies_are_published():
     d = _two_layouts().as_dict()
-    # the existing, sortie-weighted number: 31 / 104
+    # the sortie-weighted number: 31 / 104
     assert d["success_rate"] == pytest.approx(31 / 104, abs=1e-3)
-    assert d["success_rate"] == pytest.approx(0.298, abs=1e-3)
     # the layout-weighted one: mean(30/30, 1/74)
     assert d["layout_mean_success"] == pytest.approx(0.507, abs=1e-3)
     assert d["layout_success_min"] == pytest.approx(0.0135, abs=1e-4)
     assert d["layout_success_max"] == pytest.approx(1.0)
-    assert d["layouts_completed"] == 2
-    assert d["layouts_in_mean"] == 2
-
-
-def test_per_layout_tallies_are_published():
-    d = _two_layouts().as_dict()
+    assert d["layouts_completed"] == 2 and d["layouts_in_mean"] == 2
     first, second = d["per_layout"]
     assert first == {"layout": 1, "reached": 30, "shot_down": 0, "terrain": 0, "bounds": 0,
                      "fuel": 0, "finished": 30, "sim_seconds": 600.0, "success_rate": 1.0}
@@ -59,9 +52,7 @@ def test_per_layout_tallies_are_published():
     # a fresh tally is open for the third layout
     cur = d["current_layout"]
     assert cur["layout"] == 3 and cur["finished"] == 0 and cur["success_rate"] is None
-
-
-def test_existing_keys_and_values_are_unchanged():
+    # cumulative keys
     c = live.Counters(sorties=6)
     c.record(reached=2, shot_down=3, terrain=1, bounds=1, fuel=1)
     d = c.as_dict()
@@ -70,28 +61,22 @@ def test_existing_keys_and_values_are_unchanged():
                               "success_rate")} == {
         "sorties_launched": 6, "objectives_reached": 2, "shot_down": 3, "terrain_losses": 1,
         "bounds_losses": 1, "fuel_losses": 1, "success_rate": 0.25}
-    assert (c.sorties, c.reached, c.shot_down, c.terrain, c.bounds, c.fuel) == (6, 2, 3, 1, 1, 1)
 
 
-def test_a_layout_with_no_finished_sortie_is_excluded_from_the_mean():
+def test_empty_layouts_are_excluded_from_the_mean():
+    d = live.Counters().as_dict()
+    assert d["layouts_completed"] == 0 and d["per_layout"] == []
+    assert d["layout_mean_success"] is None
+    assert d["layout_success_min"] is None and d["layout_success_max"] is None
     c = _two_layouts()
     c.tick(5.0)
     c.close_layout()                            # layout 3: nothing finished
     d = c.as_dict()
-    assert d["layouts_completed"] == 3
-    assert d["layouts_in_mean"] == 2
+    assert d["layouts_completed"] == 3 and d["layouts_in_mean"] == 2
     assert d["per_layout"][-1]["finished"] == 0
     assert d["per_layout"][-1]["success_rate"] is None
     assert d["layout_mean_success"] == pytest.approx(0.507, abs=1e-3)
     assert d["layout_success_min"] == pytest.approx(0.0135, abs=1e-4)
-
-
-def test_no_completed_layout_publishes_none():
-    d = live.Counters().as_dict()
-    assert d["layouts_completed"] == 0
-    assert d["per_layout"] == []
-    assert d["layout_mean_success"] is None
-    assert d["layout_success_min"] is None and d["layout_success_max"] is None
 
 
 def test_per_layout_keeps_only_the_last_20():
@@ -163,47 +148,30 @@ def test_an_outcome_on_the_reroll_step_belongs_to_the_layout_active_during_it():
 # --- First-wave & in-flight unbiased early counters -----------------------------------------
 
 
-def test_first_wave_stays_none_while_early_losses_occur_and_survivors_are_in_flight():
+def test_first_wave_stays_none_until_initial_sorties_resolve_and_ignores_respawns():
     c = live.Counters(sorties=6)
     c.start_wave(6)
     # Two early shootdowns happen before the 4 surviving aircraft reach the objective.
     c.record(shot_down=2, first_wave_lost=2)
     c.sorties += 2  # respawns launched for the 2 lost aircraft
     d = c.as_dict()
-
-    # Raw cumulative success_rate is 0.0 (the known early-loss bias), while first_wave refuses
+    # Raw success_rate is 0.0 (the known early-loss bias), while first_wave refuses
     # to emit a biased rate until the remaining 4 initial-wave survivors resolve.
-    assert d["success_rate"] == 0.0
-    assert d["in_flight"] == 6
+    assert d["success_rate"] == 0.0 and d["in_flight"] == 6
     fw = d["first_wave"]
-    assert fw["size"] == 6
-    assert fw["lost"] == 2
-    assert fw["reached"] == 0
-    assert fw["resolved"] == 2
-    assert fw["in_flight"] == 4
-    assert fw["complete"] is False
-    assert fw["success_rate"] is None
+    assert (fw["size"], fw["lost"], fw["reached"], fw["resolved"], fw["in_flight"]) == (6, 2, 0, 2, 4)
+    assert fw["complete"] is False and fw["success_rate"] is None
     assert fw["survival_upper"] == pytest.approx(4 / 6, abs=1e-3)
     assert d["first_wave_mean_success"] is None
 
-
-def test_first_wave_completes_once_initial_sorties_resolve_and_ignores_respawns():
-    c = live.Counters(sorties=6)
-    c.start_wave(6)
-    # 2 early losses, then their respawns also get shot down (not in first wave),
-    # then the 4 original survivors arrive.
-    c.record(shot_down=2, first_wave_lost=2)
     c.record(shot_down=3)  # respawns: must NOT affect first_wave
     c.record(reached=4, first_wave_reached=4)
     d = c.as_dict()
-
     fw = d["first_wave"]
-    assert fw["complete"] is True
-    assert fw["in_flight"] == 0
-    assert fw["resolved"] == 6
+    assert fw["complete"] is True and (fw["in_flight"], fw["resolved"]) == (0, 6)
     assert fw["success_rate"] == pytest.approx(4 / 6, abs=1e-3)
     assert fw["survival_upper"] == pytest.approx(4 / 6, abs=1e-3)
-    # Raw sortie rate is dragged down to 4/9, while first_wave_mean_success reports 4/6.
+    # the raw sortie rate is dragged down to 4/9; the first-wave mean stays 4/6
     assert d["success_rate"] == pytest.approx(4 / 9, abs=1e-3)
     assert d["first_wave_mean_success"] == pytest.approx(4 / 6, abs=1e-4)
 

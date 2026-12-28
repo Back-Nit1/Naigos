@@ -78,19 +78,17 @@ def test_cost_is_a_declared_timeout_upper_bound_not_a_runtime_guess():
     assert plan["upper_bound_cost_usd"] == pytest.approx(plan["job_count"] * hourly * 0.5)
 
 
-@pytest.mark.parametrize(
-    "change,match",
-    [
+def test_ambiguous_or_unbounded_inputs_fail_closed():
+    for change, match in (
         ({"theatres": ["x", "x"]}, "theatres contains duplicates"),
         ({"seeds": [1, 1]}, "seeds contains duplicates"),
         ({"policies": [{"family": "deepsets", "version": "1"}] * 2}, "duplicate entry"),
         ({"dataset_sha256": "nope"}, "dataset_sha256"),
         ({"timeout_s": 0}, "positive integer"),
-    ],
-)
-def test_ambiguous_or_unbounded_inputs_fail_closed(change, match):
-    with pytest.raises(em.MatrixError, match=match):
-        em.build_plan(_config(**change), code=CODE)
+    ):
+        with pytest.raises(em.MatrixError, match=match):
+            em.build_plan(_config(**change), code=CODE)
+            pytest.fail(f"accepted {change}")
 
 
 def test_plan_hash_rejects_editing_after_review():
@@ -146,18 +144,6 @@ def test_matrix_resume_preserves_and_compares_the_full_experiment_identity(monke
     verdict = runmeta.resume_compatibility(recorded, changed)
     assert not verdict["ok"]
     assert "config.experiment" in verdict["changes"]
-
-
-def test_unsupported_cells_can_be_planned_but_never_mislabeled_as_submittable():
-    plan = em.build_plan(_config(
-        theatres=["owens_valley"], seeds=[0],
-        resources=[{"name": "resource-world-v1", "config": {"endurance": True}}],
-        hyperparameters=[{"name": "default", "profile_overrides": {}}],
-    ), code=CODE)
-    exp = plan["experiments"][0]
-    assert em.submission_problems(exp)
-    with pytest.raises(em.MatrixError, match="baseline-v0"):
-        em.remote_spec(exp)
 
 
 def test_noncanonical_scenario_suite_cannot_be_recorded_as_if_it_executed():
@@ -437,23 +423,25 @@ def test_verified_smoke_gate_requires_exact_clean_provenance():
     ) is None
 
 
-@pytest.mark.parametrize(
-    "family,resource,submittable",
-    [
-        ("deepsets", {"name": "baseline-v0", "config": {}}, True),
-        ("recurrent", {"name": "baseline-v0", "config": {}}, False),
-        ("deepsets", {"name": "resource-world-v1", "config": {"endurance": True}}, False),
-        ("recurrent", {"name": "resource-world-v1", "config": {"endurance": True}}, False),
-    ],
-)
-def test_modal_submission_stays_closed_for_every_gru_or_resource_cell(family, resource, submittable):
-    plan = em.build_plan(_config(
-        theatres=["owens_valley"], seeds=[0],
-        policies=[{"family": family, "version": "1"}], resources=[resource],
-        hyperparameters=[{"name": "default", "profile_overrides": {}}],
-    ), code=CODE)
-    exp = plan["experiments"][0]
-    assert (not em.submission_problems(exp)) is submittable
-    if not submittable:
-        with pytest.raises(em.MatrixError):
-            em.remote_spec(exp)
+def test_modal_submission_stays_closed_for_every_gru_or_resource_cell():
+    """Unsupported cells can be planned, but never mislabeled as submittable."""
+    baseline = {"name": "baseline-v0", "config": {}}
+    resource_world = {"name": "resource-world-v1", "config": {"endurance": True}}
+    for family, resource, submittable in (
+        ("deepsets", baseline, True),
+        ("recurrent", baseline, False),
+        ("deepsets", resource_world, False),
+        ("recurrent", resource_world, False),
+    ):
+        cell = (family, resource["name"])
+        plan = em.build_plan(_config(
+            theatres=["owens_valley"], seeds=[0],
+            policies=[{"family": family, "version": "1"}], resources=[resource],
+            hyperparameters=[{"name": "default", "profile_overrides": {}}],
+        ), code=CODE)
+        exp = plan["experiments"][0]
+        assert (not em.submission_problems(exp)) is submittable, cell
+        if not submittable:
+            match = "baseline-v0" if resource is resource_world else None
+            with pytest.raises(em.MatrixError, match=match):
+                em.remote_spec(exp)

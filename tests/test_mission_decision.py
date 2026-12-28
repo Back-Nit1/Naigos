@@ -32,7 +32,7 @@ AT = dict(at_commit=jnp.ones(4, bool))
 NO, YES = jnp.bool_(False), jnp.bool_(True)
 
 
-@pytest.mark.parametrize("context, good, changed, expected", [
+FLIPS = [
     ({}, d.CONTINUE, dict(support=NO), d.HOLD),
     ({}, d.CONTINUE, dict(weather=NO), d.HOLD),
     (AT, d.COMMIT, dict(support=NO), d.HOLD),
@@ -44,16 +44,20 @@ NO, YES = jnp.bool_(False), jnp.bool_(True)
     ({}, d.CONTINUE, dict(hold_s=jnp.float32(180.0)), d.ABORT),
     ({}, d.CONTINUE, dict(own_lock=jnp.full(4, 0.6)), d.REROUTE),
     (dict(elapsed_s=jnp.float32(0.0)), d.CONTINUE, dict(primary_margin=jnp.full(4, -0.1)), d.REPORT_UNABLE),
-])
-def test_one_fact_flips_the_choice(context, good, changed, expected):
-    assert (choose(**context) == good).all()
-    assert (choose(**(context | changed)) == expected).all()
+
+]
 
 
-@pytest.mark.parametrize("plan", ["CONTINUE", "HOLD", "ABORT"])
-def test_lost_comms_follows_the_card(plan):
-    card = dataclasses.replace(CARD, lost_comms_plan=plan)
-    assert (choose(card, comms=NO) == d.CHOICES.index(plan)).all()
+def test_one_fact_flips_the_choice():
+    for context, good, changed, expected in FLIPS:
+        assert (choose(**context) == good).all(), (context, changed)
+        assert (choose(**(context | changed)) == expected).all(), (context, changed)
+
+
+def test_lost_comms_follows_the_card():
+    for plan in ("CONTINUE", "HOLD", "ABORT"):
+        card = dataclasses.replace(CARD, lost_comms_plan=plan)
+        assert (choose(card, comms=NO) == d.CHOICES.index(plan)).all(), plan
 
 
 def test_risk_limit_is_per_mission():
@@ -98,14 +102,11 @@ def test_outcomes_are_exclusive_and_judged_on_observable_facts():
                             d.SAFE_DIVERT, d.LOSS, d.TIMEOUT]
 
 
-@pytest.mark.parametrize("kw", [dict(min_team=5), dict(min_team=0), dict(risk_limit=0.0), dict(hold_max_s=0.0),
-                                dict(lost_comms_plan="PRAY"), dict(commit_radius_m=5_000.0)])
-def test_bad_cards_are_refused(kw):
-    assert d.card_problems(dataclasses.replace(d.MissionCard(), **kw), 4, 3_000.0)
-
-
-def test_default_card_is_valid():
+def test_card_validation_accepts_the_default_and_refuses_bad_cards():
     assert d.card_problems(d.MissionCard(), 4, 3_000.0) == []
+    for kw in (dict(min_team=5), dict(min_team=0), dict(risk_limit=0.0), dict(hold_max_s=0.0),
+               dict(lost_comms_plan="PRAY"), dict(commit_radius_m=5_000.0)):
+        assert d.card_problems(dataclasses.replace(d.MissionCard(), **kw), 4, 3_000.0), kw
 
 
 def test_finished_aircraft_still_count_toward_the_team():

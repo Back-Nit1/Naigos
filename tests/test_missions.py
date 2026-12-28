@@ -44,20 +44,20 @@ def _state(cfg):
     return mission.initial_state(cfg, jax.random.PRNGKey(4), start, objective, recovery, active, 2.0)
 
 
-@pytest.mark.parametrize("family,count", [("transit", 1), ("multi_leg", 3), ("survey_corridor", 4)])
-def test_ordered_stage_families_complete_only_after_the_last_stage(family, count):
-    cfg = _cfg(family)
-    st = _state(cfg)
-    assert np.all(np.asarray(st.stage_mask.sum(axis=1)) == count)
-    for i in range(count):
-        pos = mission.current_target(st)
-        st, completed, recovered, timeout = mission.advance(
-            cfg, st, pos, 2.0, jnp.int32(i + 1), jnp.zeros(2, bool), jnp.zeros(2, bool)
-        )
-        assert not bool(np.any(recovered)) and not bool(np.any(timeout))
-        assert bool(np.all(completed)) == (i == count - 1)
-        assert np.all(np.asarray(st.current_stage) == min(i + 1, count - 1))
-    assert bool(np.all(st.completed)) and np.all(np.asarray(st.outcome) == mission.OUTCOME_PRIMARY)
+def test_ordered_stage_families_complete_only_after_the_last_stage():
+    for family, count in (("transit", 1), ("multi_leg", 3), ("survey_corridor", 4)):
+        cfg = _cfg(family)
+        st = _state(cfg)
+        assert np.all(np.asarray(st.stage_mask.sum(axis=1)) == count), family
+        for i in range(count):
+            pos = mission.current_target(st)
+            st, completed, recovered, timeout = mission.advance(
+                cfg, st, pos, 2.0, jnp.int32(i + 1), jnp.zeros(2, bool), jnp.zeros(2, bool)
+            )
+            assert not bool(np.any(recovered)) and not bool(np.any(timeout)), family
+            assert bool(np.all(completed)) == (i == count - 1), (family, i)
+            assert np.all(np.asarray(st.current_stage) == min(i + 1, count - 1)), (family, i)
+        assert bool(np.all(st.completed)) and np.all(np.asarray(st.outcome) == mission.OUTCOME_PRIMARY), family
 
 
 def test_time_on_station_requires_consecutive_dwell_and_resets_outside():

@@ -37,16 +37,12 @@ def _setup(seed: int = 0):
     return env, learner, step, init_rollout(env, PPO, k_roll), k_run
 
 
-def test_critic_inputs_shape():
-    env, *_ = _setup()
+def test_critic_gives_each_aircraft_its_own_value():
+    env, learner, *_ = _setup()
     _, obs = env.reset(jax.random.PRNGKey(3))
     g = flatten_global(obs).shape[0]
     assert critic_inputs(obs).shape == (SAFE.n_blue, g + SAFE.ego_dim + SAFE.n_blue)
 
-
-def test_critic_gives_each_aircraft_its_own_value():
-    env, learner, *_ = _setup()
-    _, obs = env.reset(jax.random.PRNGKey(3))
     assert float(jnp.abs(obs.ego[0] - obs.ego[1]).max()) > 0.0  # same world, different egos
     v, vc = jax.vmap(nets.Critic().apply, in_axes=(None, 0))(learner.critic.params, critic_inputs(obs))
     assert v.shape == vc.shape == (SAFE.n_blue,)

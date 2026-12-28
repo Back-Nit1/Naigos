@@ -5,7 +5,6 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
 
 from naigos.env import flight_env, terrain as terrain_mod, threats as threats_mod
 from naigos.env.config import EnvConfig
@@ -40,29 +39,24 @@ def _assert_no_blue_in_lethal_envelope(cfg: EnvConfig, state: flight_env.EnvStat
     )
 
 
-@pytest.mark.parametrize("route_mode", ["legacy", "diverse"])
-def test_synthetic_spawn_separation_multi_seed(route_mode: str):
-    cfg = EnvConfig(route_mode=route_mode)
-    env = NaigosEnv(cfg)
-    reset_jit = jax.jit(env.reset)
-    for seed in range(25):
-        state, _ = reset_jit(jax.random.PRNGKey(seed))
-        _assert_no_blue_in_lethal_envelope(cfg, state, f"synthetic/{route_mode}/seed={seed}")
+def test_spawn_separation_synthetic_multi_seed():
+    for route_mode in ("legacy", "diverse"):
+        cfg = EnvConfig(route_mode=route_mode)
+        reset_jit = jax.jit(NaigosEnv(cfg).reset)
+        for seed in range(25):
+            state, _ = reset_jit(jax.random.PRNGKey(seed))
+            _assert_no_blue_in_lethal_envelope(cfg, state, f"synthetic/{route_mode}/seed={seed}")
 
 
-@pytest.mark.parametrize("route_mode", ["legacy", "diverse"])
-def test_tehran_spawn_separation_multi_seed(route_mode: str):
+def test_spawn_separation_tehran_on_reset_reroll_and_reset_route():
     cfg_base, hmap, _ = env_from_theatre(aoi="tehran_basin")
-    cfg = cfg_base.replace(route_mode=route_mode)
-    env = NaigosEnv(cfg, hmap=hmap)
-    reset_jit = jax.jit(env.reset)
-    for seed in range(25):
-        state, _ = reset_jit(jax.random.PRNGKey(100 + seed))
-        _assert_no_blue_in_lethal_envelope(cfg, state, f"tehran/{route_mode}/seed={seed}")
+    for route_mode in ("legacy", "diverse"):
+        cfg = cfg_base.replace(route_mode=route_mode)
+        reset_jit = jax.jit(NaigosEnv(cfg, hmap=hmap).reset)
+        for seed in range(25):
+            state, _ = reset_jit(jax.random.PRNGKey(100 + seed))
+            _assert_no_blue_in_lethal_envelope(cfg, state, f"tehran/{route_mode}/seed={seed}")
 
-
-def test_reroll_threats_and_reset_route_preserve_separation():
-    cfg_base, hmap, _ = env_from_theatre(aoi="tehran_basin")
     env = NaigosEnv(cfg_base, hmap=hmap)
     route = jnp.array([jnp.deg2rad(135.0), 6.0], dtype=jnp.float32)
     state, _ = jax.jit(env.reset_route)(jax.random.PRNGKey(7), route)
@@ -72,8 +66,7 @@ def test_reroll_threats_and_reset_route_preserve_separation():
     _assert_no_blue_in_lethal_envelope(cfg_base, state2, "tehran/reroll_threats")
 
 
-@pytest.mark.parametrize("route_mode", ["legacy", "diverse"])
-def test_respawn_avoids_threat_near_default_spawn(route_mode: str):
+def _respawn_escapes_threat_near_default_spawn(route_mode: str):
     cfg = EnvConfig(route_mode=route_mode)
     env = NaigosEnv(cfg)
     state, _ = env.reset(jax.random.PRNGKey(0))
@@ -108,6 +101,11 @@ def test_respawn_avoids_threat_near_default_spawn(route_mode: str):
         f"respawn({route_mode}) did not escape threat envelope: slant={slant:.1f} m, "
         f"required>{eff_lethal + cfg.spawn_threat_clearance_m:.1f} m"
     )
+
+
+def test_respawn_avoids_threat_near_default_spawn():
+    for route_mode in ("legacy", "diverse"):
+        _respawn_escapes_threat_near_default_spawn(route_mode)
 
 
 def test_low_agl_dive_signal():

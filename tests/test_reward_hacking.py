@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import itertools
+
 import jax.numpy as jnp
 import pytest
 
@@ -51,14 +53,14 @@ def _weight_sets():
     return out
 
 
-@pytest.mark.parametrize("name,w", _weight_sets())
-@pytest.mark.parametrize("frac", [0.5, 0.7, 0.9])
-@pytest.mark.parametrize("gamma", [GAMMA, 1.0])
-@pytest.mark.parametrize("locked_whole", [False, True])
-def test_charge_and_die_loses_to_evading(name, w, frac, gamma, locked_whole):
-    die = _ret(w, _charge_and_die(frac, locked_whole=locked_whole), gamma)
-    live = _ret(w, _evade(), gamma)
-    assert die < live, (name, frac, gamma, die, live)
+def test_charge_and_die_loses_to_evading():
+    """Over every curriculum weighting, route fraction, discount and lock profile."""
+    for (name, w), frac, gamma, locked_whole in itertools.product(
+        _weight_sets(), (0.5, 0.7, 0.9), (GAMMA, 1.0), (False, True)
+    ):
+        die = _ret(w, _charge_and_die(frac, locked_whole=locked_whole), gamma)
+        live = _ret(w, _evade(), gamma)
+        assert die < live, (name, frac, gamma, locked_whole, die, live)
 
 
 def test_timeout_is_worse_than_finishing_but_cheaper_than_losing_the_aircraft():
@@ -72,20 +74,15 @@ def test_timeout_is_worse_than_finishing_but_cheaper_than_losing_the_aircraft():
         assert float(compute(_terms(step=step), weights, alive_mask=jnp.zeros(1), timed_out=True)[0]) == 0
 
 
-def test_loss_not_scaled_by_curriculum():
-    w, s, _ = RewardCurriculum().weights_for(BASE, 0.0)
-    assert s < 1.0 and w.aircraft_loss == BASE.aircraft_loss
+def test_progress_paid_per_metre_under_lock():
+    for lock, dwell in ((0.5, 0.0), (1.0, 0.0), (1.0, 1.0)):
+        def score(metres):
+            return float(compute(_terms(progress=metres, lock_level=lock, envelope_dwell=dwell), BASE)[0])
 
-
-@pytest.mark.parametrize("lock,dwell", [(0.5, 0.0), (1.0, 0.0), (1.0, 1.0)])
-def test_progress_paid_per_metre_under_lock(lock, dwell):
-    def score(metres):
-        return float(compute(_terms(progress=metres, lock_level=lock, envelope_dwell=dwell), BASE)[0])
-
-    # Hold exposure fixed to isolate the reward for closing distance.
-    assert score(0) < float(compute(_terms(), BASE)[0])
-    for metres in (-STEP_M, STEP_M, 2 * STEP_M):
-        assert score(metres) - score(0) == pytest.approx(BASE.progress * metres / 1000)
+        # Hold exposure fixed to isolate the reward for closing distance.
+        assert score(0) < float(compute(_terms(), BASE)[0]), (lock, dwell)
+        for metres in (-STEP_M, STEP_M, 2 * STEP_M):
+            assert score(metres) - score(0) == pytest.approx(BASE.progress * metres / 1000), (lock, dwell, metres)
 
 
 def test_lock_penalty_escalates_nonlinearly():

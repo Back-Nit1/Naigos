@@ -24,7 +24,7 @@ REPO = Path(__file__).resolve().parents[1]
 # --- cost profiles ----------------------------------------------------------
 
 
-def test_every_profile_is_positively_sized():
+def test_the_profile_table_is_sized_ordered_and_publishable():
     for name, p in rm.PROFILES.items():
         assert p.name == name
         assert p.purpose
@@ -33,40 +33,28 @@ def test_every_profile_is_positively_sized():
             assert getattr(p, field) > 0, f"{name}.{field}"
         assert p.cell_m > 0
 
-
-def test_the_smoke_profile_is_strictly_the_cheapest():
-    """The gate before an expensive run has to be cheap or it is not a gate."""
-    smoke = rm.PROFILES["smoke"]
-    for name in ("short", "full"):
-        assert smoke.total_env_steps < rm.PROFILES[name].total_env_steps
-    assert rm.PROFILES["short"].total_env_steps < rm.PROFILES["full"].total_env_steps
-    # a couple of minutes of plumbing check, not a training run
+    # The gate before an expensive run has to be cheap or it is not a gate.
+    smoke, short, full = (rm.PROFILES[n] for n in ("smoke", "short", "full"))
+    assert smoke.total_env_steps < short.total_env_steps < full.total_env_steps
     assert smoke.iterations <= 5
 
-
-def test_publishable_profiles_use_the_corrected_terrain_fidelity():
-    """1500 m cells over-report visibility by ~50% relative at low altitude
-    (DEVLOG). Anything whose numbers could be reported must run at 500 m."""
-    for name in ("short", "full"):
-        assert rm.PROFILES[name].cell_m == 500.0
+    # 1500 m cells over-report visibility by ~50% relative at low altitude (DEVLOG).
+    for p in (short, full):
+        assert p.cell_m == 500.0, p.name
 
 
-def test_work_per_iteration_counts_agents_and_worlds():
+def test_resolve_profile_applies_overrides_counts_work_and_rejects_nonsense():
     p = rm.resolve_profile("smoke", n_envs=16, n_steps=32)
     assert p.env_steps_per_iteration == 512
     assert p.agent_steps_per_iteration == 512 * p.n_blue
     assert p.total_env_steps == 512 * p.iterations
 
-
-def test_resolve_profile_applies_overrides_and_records_them():
     p = rm.resolve_profile("full", iterations=10, n_envs=None)
     assert p.iterations == 10
     assert p.n_envs == rm.PROFILES["full"].n_envs  # None means "leave it alone"
     assert p.overrides == ("iterations",)
     assert rm.PROFILES["full"].iterations != 10, "the profile table was mutated"
 
-
-def test_resolve_profile_rejects_unknown_names_and_fields_and_nonsense_sizes():
     with pytest.raises(ValueError, match="unknown profile"):
         rm.resolve_profile("enormous")
     with pytest.raises(ValueError, match="cannot override"):
@@ -95,29 +83,21 @@ def test_profile_kwargs_match_the_dataclasses_they_are_passed_to():
 # --- run names and isolation -------------------------------------------------
 
 
-@pytest.mark.parametrize("name", ["a", "smoke-s0-20260101T000000Z", "full.2", "A_b-1"])
-def test_valid_run_names_are_accepted(name):
-    assert rm.validate_run_name(name) == name
-
-
-@pytest.mark.parametrize("name", [
-    "", "/abs", "a/b", "..", ".", "../escape", ".hidden", "-leading", "x" * 65,
-    "has space", "semi;colon", "quote'", "star*",
-])
-def test_run_names_that_could_escape_or_collide_are_refused(name):
+def test_run_names_cannot_escape_or_collide():
     """A run name becomes a directory on a shared Volume. Path traversal and
     shell metacharacters are rejected here, not at the filesystem."""
-    with pytest.raises(rm.RunNameError):
-        rm.validate_run_name(name)
+    for name in ("a", "smoke-s0-20260101T000000Z", "full.2", "A_b-1"):
+        assert rm.validate_run_name(name) == name
+    for name in ("", "/abs", "a/b", "..", ".", "../escape", ".hidden", "-leading", "x" * 65,
+                 "has space", "semi;colon", "quote'", "star*"):
+        with pytest.raises(rm.RunNameError):
+            rm.validate_run_name(name)
+            pytest.fail(f"accepted run name {name!r}")
 
-
-def test_run_dir_cannot_escape_the_runs_root():
     assert rm.run_dir("/runs", "abc") == Path("/runs/abc")
     with pytest.raises(rm.RunNameError):
         rm.run_dir("/runs", "../../etc")
 
-
-def test_default_run_name_is_unique_per_profile_seed_and_second():
     t1 = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
     assert rm.default_run_name("full", 7, t1) == "full-s7-20260102T030405Z"
     assert rm.default_run_name("full", 8, t1) != rm.default_run_name("full", 7, t1)
@@ -151,44 +131,40 @@ def test_metadata_records_the_configuration_and_the_commit(tmp_path):
 
 def test_metadata_never_captures_the_process_environment():
     """A machine that has run `modal token set` or exported an ion token would
-    otherwise write credentials into a file that sits next to results."""
-    blob = json.dumps(_meta(), default=str).lower()
-    for leak in ("modal_token", "aws_", "cesium_ion", "api_key", "secret", "password"):
-        assert leak not in blob
+    otherwise write credentials into files that sit next to results."""
+    meta = json.dumps(_meta(synthetic=False, aoi="owens_valley"), default=str)
+    manifest = json.dumps(rm.build_manifest(
+        run_name="r1", job_id="fc-1", profile="smoke", gpu="A10G", timeout_s=1800, max_retries=0,
+        checkpoint_every=3, code={"commit": "abc", "dirty": False}, config={"iterations": 3}))
+    assert "environ" not in meta
+    for blob in (meta.lower(), manifest.lower()):
+        for leak in ("modal_token", "aws_", "cesium_ion", "api_key", "secret", "password"):
+            assert leak not in blob, leak
 
 
-def test_metadata_is_written_once_and_a_rerun_of_the_same_run_is_a_no_op(tmp_path):
+def test_metadata_is_written_once_and_only_the_same_run_may_reopen_the_directory(tmp_path):
+    """Two runs sharing a directory interleave their checkpoints and their history."""
     meta = _meta()
     written, fresh = rm.write_metadata(tmp_path, meta)
     assert fresh and written == meta
     again, fresh2 = rm.write_metadata(tmp_path, _meta())
     assert not fresh2 and again["created_utc"] == meta["created_utc"]
 
+    for match, other in (
+        ("config", _meta(profile=rm.resolve_profile("smoke", iterations=99))),
+        ("config", _meta(seed=1)),
+        ("config", _meta(policy_family="recurrent")),
+        ("code", _meta(code={"commit": "def", "dirty": False})),
+    ):
+        with pytest.raises(rm.RunCollision, match=match):
+            rm.write_metadata(tmp_path, other)
+    assert rm.read_metadata(tmp_path) == meta
 
-def test_a_different_run_cannot_overwrite_an_existing_run_directory(tmp_path):
-    """Two runs sharing a directory interleave their checkpoints and their
-    history, and the second reads as a continuation of the first."""
-    rm.write_metadata(tmp_path, _meta())
-    with pytest.raises(rm.RunCollision, match="config"):
-        rm.write_metadata(tmp_path, _meta(profile=rm.resolve_profile("smoke", iterations=99)))
-
-
-def test_a_different_commit_is_also_a_collision(tmp_path):
-    rm.write_metadata(tmp_path, _meta())
-    with pytest.raises(rm.RunCollision, match="code"):
-        rm.write_metadata(tmp_path, _meta(code={"commit": "def", "dirty": False}))
-
-
-def test_policy_family_is_part_of_immutable_run_identity(tmp_path):
-    rm.write_metadata(tmp_path, _meta())
-    with pytest.raises(rm.RunCollision, match="config"):
-        rm.write_metadata(tmp_path, _meta(policy_family="recurrent"))
-
-
-def test_a_different_device_is_not_a_collision(tmp_path):
-    """The same run relaunched onto another GPU is the same run specification."""
-    rm.write_metadata(tmp_path, {**_meta(), "runtime": {"platform": "cpu"}})
-    _, fresh = rm.write_metadata(tmp_path, {**_meta(), "runtime": {"platform": "gpu"}})
+    # The same run relaunched onto another GPU is the same run specification.
+    other_dir = tmp_path / "device"
+    other_dir.mkdir()
+    rm.write_metadata(other_dir, {**_meta(), "runtime": {"platform": "cpu"}})
+    _, fresh = rm.write_metadata(other_dir, {**_meta(), "runtime": {"platform": "gpu"}})
     assert not fresh
 
 
@@ -203,25 +179,18 @@ def test_write_json_leaves_no_half_written_file(tmp_path):
 # --- the smoke gate ----------------------------------------------------------
 
 
-def test_the_smoke_profile_is_never_gated():
-    assert rm.smoke_gate("smoke", None, "abc") is None
-
-
-def test_an_expensive_profile_needs_a_smoke_run_first():
+def test_expensive_profiles_need_a_smoke_run_for_this_commit():
+    assert rm.smoke_gate("smoke", None, "abc") is None  # never gated
     msg = rm.smoke_gate("full", None, "abc")
-    assert msg and "--profile smoke" in msg
+    assert "no smoke run is recorded" in msg and "--profile smoke" in msg
 
-
-def test_a_smoke_run_against_another_commit_does_not_count():
     marker = rm.smoke_marker_payload("smoke-s0", {"commit": "aaaa1111", "dirty": False})
     assert rm.smoke_gate("full", marker, "aaaa1111") is None
     msg = rm.smoke_gate("full", marker, "bbbb2222")
-    assert msg and "aaaa1111"[:12] in msg
+    assert "Re-run" in msg and "aaaa1111"[:12] in msg
 
-
-def test_the_gate_does_not_block_when_the_commit_is_unknowable():
-    marker = rm.smoke_marker_payload("smoke-s0", {"commit": None, "dirty": None})
-    assert rm.smoke_gate("full", marker, None) is None
+    unknowable = rm.smoke_marker_payload("smoke-s0", {"commit": None, "dirty": None})
+    assert rm.smoke_gate("full", unknowable, None) is None
 
 
 # --- output verification -----------------------------------------------------
@@ -259,82 +228,55 @@ def _good_run(tmp_path: Path, *, iterations=4, launcher="modal", platform="gpu",
     return d
 
 
-def test_a_complete_run_verifies_clean(tmp_path):
-    assert rm.verify_run_dir(_good_run(tmp_path)) == []
-
-
-def test_a_truncated_run_does_not_read_as_a_completed_one(tmp_path):
-    d = _good_run(tmp_path, iterations=1000)
-    rm.write_json(d / rm.HISTORY_FILENAME, [{"iter": 0}, {"iter": 25}])
-    (d / "ckpt_001000").rename(d / "ckpt_000025")
-    problems = rm.verify_run_dir(d)
-    assert any("truncated" in p for p in problems)
-    assert any("last checkpoint" in p for p in problems)
-
-
-def test_a_modal_run_that_actually_ran_on_cpu_is_reported(tmp_path):
-    """JAX falls back to CPU silently. The loop still finishes and the timings
-    still look like timings, which is exactly how a CPU number gets published
-    as a GPU number."""
-    problems = rm.verify_run_dir(_good_run(tmp_path, platform="cpu"))
-    assert any("ran on 'cpu'" in p for p in problems)
-
-
-def test_a_local_cpu_run_is_not_accused_of_anything(tmp_path):
-    assert rm.verify_run_dir(_good_run(tmp_path, launcher="local", platform="cpu")) == []
-
-
-def test_a_directory_with_no_metadata_cannot_describe_itself(tmp_path):
+def test_complete_runs_verify_clean_and_summarise(tmp_path):
     d = _good_run(tmp_path)
-    (d / rm.META_FILENAME).unlink()
-    assert any("does not record what produced it" in p for p in rm.verify_run_dir(d))
-
-
-def test_metadata_belonging_to_a_different_run_is_caught(tmp_path):
-    d = _good_run(tmp_path)
-    meta = json.loads((d / rm.META_FILENAME).read_text())
-    meta["run_name"] = "somebody-elses-run"
-    rm.write_json(d / rm.META_FILENAME, meta)
-    assert any("does not match" in p for p in rm.verify_run_dir(d))
-
-
-def test_two_runs_interleaved_into_one_directory_show_up_as_non_monotonic(tmp_path):
-    d = _good_run(tmp_path)
-    rm.write_json(d / rm.HISTORY_FILENAME, [{"iter": 0}, {"iter": 100}, {"iter": 4}])
-    assert any("not monotonic" in p for p in rm.verify_run_dir(d))
-
-
-def test_missing_checkpoints_history_and_perf_are_each_reported(tmp_path):
-    d = _good_run(tmp_path)
-    (d / "ckpt_000004").unlink()
-    (d / rm.HISTORY_FILENAME).unlink()
-    (d / rm.PERF_FILENAME).unlink()
-    problems = " | ".join(rm.verify_run_dir(d))
-    assert "no checkpoints" in problems
-    assert rm.HISTORY_FILENAME in problems
-    assert rm.PERF_FILENAME in problems
-
-
-def test_a_real_theatre_run_must_carry_its_data_provenance(tmp_path):
-    d = _good_run(tmp_path, synthetic=False)
-    (d / rm.THEATRE_FILENAME).unlink()
-    assert any("provenance" in p for p in rm.verify_run_dir(d))
-
-
-def test_a_dirty_tree_is_reported_as_not_reproducible(tmp_path):
-    assert any("dirty" in p for p in rm.verify_run_dir(_good_run(tmp_path, dirty=True)))
-
-
-def test_corrupt_json_is_reported_rather_than_raised(tmp_path):
-    d = _good_run(tmp_path)
-    (d / rm.HISTORY_FILENAME).write_text("{not json")
-    assert any("does not parse" in p for p in rm.verify_run_dir(d))
-
-
-def test_summarize_run_survives_a_missing_or_partial_directory(tmp_path):
-    assert rm.summarize_run(tmp_path / "nope")["run_name"] == "nope"
-    s = rm.summarize_run(_good_run(tmp_path))
+    assert rm.verify_run_dir(d) == []
+    s = rm.summarize_run(d)
     assert s["platform"] == "gpu" and s["checkpoints"] == [4]
+    assert rm.summarize_run(tmp_path / "nope")["run_name"] == "nope"
+
+    local = tmp_path / "local"
+    local.mkdir()
+    assert rm.verify_run_dir(_good_run(local, launcher="local", platform="cpu")) == []
+
+
+def test_each_defect_in_a_run_directory_is_reported(tmp_path):
+    def truncate(d):
+        rm.write_json(d / rm.HISTORY_FILENAME, [{"iter": 0}, {"iter": 25}])
+        (d / "ckpt_001000").rename(d / "ckpt_000025")
+
+    def rename_run(d):
+        meta = json.loads((d / rm.META_FILENAME).read_text())
+        meta["run_name"] = "somebody-elses-run"
+        rm.write_json(d / rm.META_FILENAME, meta)
+
+    def interleave(d):
+        rm.write_json(d / rm.HISTORY_FILENAME, [{"iter": 0}, {"iter": 100}, {"iter": 4}])
+
+    def strip_outputs(d):
+        for name in ("ckpt_000004", rm.HISTORY_FILENAME, rm.PERF_FILENAME):
+            (d / name).unlink()
+
+    cases = {
+        "truncated": (dict(iterations=1000), truncate, ["truncated", "last checkpoint"]),
+        # JAX falls back to CPU silently; a CPU number must not be published as a GPU one.
+        "cpu": (dict(platform="cpu"), None, ["ran on 'cpu'"]),
+        "no-metadata": ({}, lambda d: (d / rm.META_FILENAME).unlink(), ["does not record what produced it"]),
+        "other-run": ({}, rename_run, ["does not match"]),
+        "interleaved": ({}, interleave, ["not monotonic"]),
+        "outputs": ({}, strip_outputs, ["no checkpoints", rm.HISTORY_FILENAME, rm.PERF_FILENAME]),
+        "provenance": (dict(synthetic=False), lambda d: (d / rm.THEATRE_FILENAME).unlink(), ["provenance"]),
+        "dirty": (dict(dirty=True), None, ["dirty"]),
+        "corrupt": ({}, lambda d: (d / rm.HISTORY_FILENAME).write_text("{not json"), ["does not parse"]),
+    }
+    for label, (kwargs, damage, expected) in cases.items():
+        (tmp_path / label).mkdir()
+        d = _good_run(tmp_path / label, **kwargs)
+        if damage:
+            damage(d)
+        problems = " | ".join(rm.verify_run_dir(d))
+        for needle in expected:
+            assert needle in problems, f"{label}: {needle!r} not in {problems!r}"
 
 
 # --- credentials -------------------------------------------------------------

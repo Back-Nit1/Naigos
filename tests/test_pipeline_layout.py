@@ -23,22 +23,19 @@ def _utc(*a):
 # --- ids and paths -----------------------------------------------------------
 
 
-@pytest.mark.parametrize("bad", [
-    "../etc", "s-20260911-../../x", "s-20260911-ABCDEF123456", "s-2026091-abcdef123456",
-    "s-20260911-abcdef12345", "/abs", "", None, 7, "s-20260911-abcdef123456/..",
-])
-def test_snapshot_ids_are_strict(bad):
-    with pytest.raises(layout.LayoutError):
-        layout.validate_snapshot_id(bad)
-
-
-@pytest.mark.parametrize("bad", [
-    "c-20260911-nightly-../../../x", "c-20260911-evil-abcdef123456", "pipeline",
-    "c-20260911-nightly-abcdef123456/../../s", "c-20260911-nightly-abcdef12345g",
-])
-def test_candidate_ids_are_strict(bad):
-    with pytest.raises(layout.LayoutError):
-        layout.validate_candidate_id(bad)
+def test_snapshot_and_candidate_ids_are_strict():
+    for validate, bad_ids in (
+        (layout.validate_snapshot_id, (
+            "../etc", "s-20260911-../../x", "s-20260911-ABCDEF123456", "s-2026091-abcdef123456",
+            "s-20260911-abcdef12345", "/abs", "", None, 7, "s-20260911-abcdef123456/..")),
+        (layout.validate_candidate_id, (
+            "c-20260911-nightly-../../../x", "c-20260911-evil-abcdef123456", "pipeline",
+            "c-20260911-nightly-abcdef123456/../../s", "c-20260911-nightly-abcdef12345g")),
+    ):
+        for bad in bad_ids:
+            with pytest.raises(layout.LayoutError):
+                validate(bad)
+                pytest.fail(f"{validate.__name__} accepted {bad!r}")
 
 
 def test_generated_ids_are_valid_run_names():
@@ -95,7 +92,7 @@ def test_atomic_write_replaces_and_leaves_no_temporaries(tmp_path):
     assert [p.name for p in tmp_path.iterdir()] == ["current.json"]
 
 
-def test_tree_digest_names_the_bytes_it_vouches_for(tmp_path):
+def test_digests_name_the_bytes_they_vouch_for_and_ignore_key_order(tmp_path):
     (tmp_path / "a").mkdir()
     (tmp_path / "a" / "x.bin").write_bytes(b"x")
     (tmp_path / "y.json").write_text("{}")
@@ -106,45 +103,39 @@ def test_tree_digest_names_the_bytes_it_vouches_for(tmp_path):
     d2 = layout.tree_digest(tmp_path)
     assert d1["sha256"] != d2["sha256"]
     assert d1["files"]["y.json"] == d2["files"]["y.json"]
-
-
-def test_digest_is_key_order_independent():
     assert layout.digest({"a": 1, "b": [1, 2]}) == layout.digest({"b": [1, 2], "a": 1})
 
 
 # --- cron --------------------------------------------------------------------
 
 
-def test_cron_windows_are_stable_across_duplicate_invocations():
+def test_cron_fire_times_and_field_syntax():
     daily = "0 6 * * *"
     first = schedule.previous_fire(daily, _utc(2026, 9, 11, 6, 0, 20))
     late = schedule.previous_fire(daily, _utc(2026, 9, 11, 17, 45))
-    assert first == late == _utc(2026, 9, 11, 6, 0)
+    assert first == late == _utc(2026, 9, 11, 6, 0)  # duplicate invocations share a window
     assert schedule.window_label(first) == "20260911"
     assert schedule.previous_fire(daily, _utc(2026, 9, 11, 5, 59)) == _utc(2026, 9, 10, 6, 0)
     assert schedule.next_fire(daily, _utc(2026, 9, 11, 6, 0)) == _utc(2026, 9, 12, 6, 0)
 
-
-def test_weekly_cron_on_sunday():
     weekly = "0 10 * * 0"
     assert schedule.next_fire(weekly, _utc(2026, 9, 11, 12, 0)) == _utc(2026, 9, 13, 10, 0)
     assert schedule.previous_fire(weekly, _utc(2026, 9, 11, 12, 0)) == _utc(2026, 9, 6, 10, 0)
     assert schedule.parse_cron("0 10 * * 7").weekdays == frozenset({0})
 
-
-def test_cron_steps_lists_and_ranges():
     c = schedule.parse_cron("*/15 1-3,22 * * 1-5")
     assert c.minutes == frozenset({0, 15, 30, 45})
     assert c.hours == frozenset({1, 2, 3, 22})
     assert c.weekdays == frozenset({1, 2, 3, 4, 5})
 
 
-@pytest.mark.parametrize("bad", ["", "* * * *", "61 * * * *", "* 24 * * *", "a b c d e",
-                                 "*/0 * * * *", "5-1 * * * *", "0 0 31 2 *"])
-def test_bad_cron_is_refused(bad):
-    with pytest.raises(schedule.CronError):
-        c = schedule.parse_cron(bad)
-        schedule.next_fire(c, _utc(2026, 1, 1))
+def test_bad_cron_is_refused():
+    for bad in ("", "* * * *", "61 * * * *", "* 24 * * *", "a b c d e",
+                "*/0 * * * *", "5-1 * * * *", "0 0 31 2 *"):
+        with pytest.raises(schedule.CronError):
+            c = schedule.parse_cron(bad)
+            schedule.next_fire(c, _utc(2026, 1, 1))
+            pytest.fail(f"accepted cron {bad!r}")
 
 
 # --- configuration -----------------------------------------------------------
@@ -165,30 +156,32 @@ def test_the_shipped_default_is_valid_and_conservative():
     assert cfg["evaluation"]["verifier_episodes"] >= 1
 
 
-@pytest.mark.parametrize("mutate, message", [
-    (lambda d: d.update(surprise=1), "unknown key"),
-    (lambda d: d.pop("gates"), "missing key"),
-    (lambda d: d.update(auto_promote="yes"), "true/false"),
-    (lambda d: d.update(aoi="somewhere_else"), "config.aoi"),
-    (lambda d: d["snapshot"].update(refresh_sources=["some_random_blog"]), "not fetchable"),
-    (lambda d: d["snapshot"].update(refresh_sources=["radar_theory"]), "not fetchable"),
-    (lambda d: d["training"]["nightly"].update(profile="huge"), "profile"),
-    (lambda d: d["training"]["nightly"].update(overrides={"iterations": -1}), "positive"),
-    (lambda d: d["training"]["nightly"].update(overrides={"learning_rate": 1}), "cannot override"),
-    (lambda d: d["evaluation"].update(heldout_seeds=[0, 5]), "overlap training seeds"),
-    (lambda d: d["evaluation"].update(heldout_seeds=[5, 5]), "duplicate"),
-    (lambda d: d["evaluation"].update(heldout_seeds=[]), "1-256"),
-    (lambda d: d["evaluation"].update(verifier_episodes=0), "verifier_episodes"),
-    (lambda d: d["gates"].update(min_survival_rate=1.5), "min_survival_rate"),
-    (lambda d: d["gates"]["champion_tolerance"].pop("shootdown_rate"), "missing key"),
-    (lambda d: d.update(version=True), "config.version"),
-    (lambda d: d.update(schedule={"snapshot_cron": "0 6 * * *"}), "deployment-defined"),
-])
-def test_invalid_volume_configs_are_refused(mutate, message):
-    doc = _volume_doc()
-    mutate(doc)
-    with pytest.raises(pcfg.ConfigError, match=message):
-        pcfg.validate(doc, source="volume")
+def test_invalid_volume_configs_are_refused():
+    cases = [
+        (lambda d: d.update(surprise=1), "unknown key"),
+        (lambda d: d.pop("gates"), "missing key"),
+        (lambda d: d.update(auto_promote="yes"), "true/false"),
+        (lambda d: d.update(aoi="somewhere_else"), "config.aoi"),
+        (lambda d: d["snapshot"].update(refresh_sources=["some_random_blog"]), "not fetchable"),
+        (lambda d: d["snapshot"].update(refresh_sources=["radar_theory"]), "not fetchable"),
+        (lambda d: d["training"]["nightly"].update(profile="huge"), "profile"),
+        (lambda d: d["training"]["nightly"].update(overrides={"iterations": -1}), "positive"),
+        (lambda d: d["training"]["nightly"].update(overrides={"learning_rate": 1}), "cannot override"),
+        (lambda d: d["evaluation"].update(heldout_seeds=[0, 5]), "overlap training seeds"),
+        (lambda d: d["evaluation"].update(heldout_seeds=[5, 5]), "duplicate"),
+        (lambda d: d["evaluation"].update(heldout_seeds=[]), "1-256"),
+        (lambda d: d["evaluation"].update(verifier_episodes=0), "verifier_episodes"),
+        (lambda d: d["gates"].update(min_survival_rate=1.5), "min_survival_rate"),
+        (lambda d: d["gates"]["champion_tolerance"].pop("shootdown_rate"), "missing key"),
+        (lambda d: d.update(version=True), "config.version"),
+        (lambda d: d.update(schedule={"snapshot_cron": "0 6 * * *"}), "deployment-defined"),
+    ]
+    for mutate, message in cases:
+        doc = copy.deepcopy(_volume_doc())
+        mutate(doc)
+        with pytest.raises(pcfg.ConfigError, match=message):
+            pcfg.validate(doc, source="volume")
+            pytest.fail(f"accepted a config that should fail with {message!r}")
 
 
 def test_the_default_must_carry_a_valid_schedule():
@@ -222,7 +215,7 @@ def test_effective_config_falls_back_to_default_only_when_absent(tmp_path):
         pcfg.load_effective(lay)
 
 
-def test_pause_does_not_change_any_idempotency_digest():
+def test_stage_digests_follow_only_their_own_inputs_and_ignore_pause():
     cfg = pcfg.load_default()
     paused = copy.deepcopy(cfg)
     paused.update(paused=True, pause_reason="budget", version=9)
@@ -230,9 +223,6 @@ def test_pause_does_not_change_any_idempotency_digest():
         assert pcfg.stage_digest(cfg, stage) == pcfg.stage_digest(paused, stage)
     assert pcfg.config_digest(cfg) == pcfg.config_digest(paused)
 
-
-def test_stage_digests_follow_only_their_own_inputs():
-    cfg = pcfg.load_default()
     gates = copy.deepcopy(cfg)
     gates["gates"]["min_survival_rate"] = 0.9
     assert pcfg.stage_digest(cfg, "nightly") == pcfg.stage_digest(gates, "nightly")

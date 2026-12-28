@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import math
 
-import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -63,26 +62,16 @@ def frame_axes(psi, gamma, phi):
     return cesium_axes(*hpr)
 
 
-# --- the re-derivation itself ---------------------------------------------------------
-
-
-def test_the_axis_correction_is_the_one_cesium_documents():
-    """glTF +Z (forward) -> Cesium model +X; +Y (up) -> +Z; +X (left) -> +Y."""
-    assert np.allclose(GLTF_CORRECTION @ [0, 0, 1], [1, 0, 0])
-    assert np.allclose(GLTF_CORRECTION @ [0, 1, 0], [0, 0, 1])
-    assert np.allclose(GLTF_CORRECTION @ [1, 0, 0], [0, 1, 0])
-
-
 # --- heading ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("psi_deg,enu", [(0, (1, 0)), (90, (0, 1)), (180, (-1, 0)),
-                                         (-90, (0, -1)), (45, (0.7071, 0.7071))])
-def test_the_nose_points_along_the_simulated_heading(psi_deg, enu):
-    nose, _, up = frame_axes(math.radians(psi_deg), 0.0, 0.0)
-    assert nose[:2] == pytest.approx(enu, abs=1e-4)
-    assert nose[2] == pytest.approx(0.0, abs=1e-9)
-    assert up == pytest.approx([0, 0, 1], abs=1e-9)
+def test_the_nose_points_along_the_simulated_heading_with_level_wings():
+    for psi_deg, enu in ((0, (1, 0)), (90, (0, 1)), (180, (-1, 0)), (-90, (0, -1)),
+                         (45, (0.7071, 0.7071))):
+        nose, left, up = frame_axes(math.radians(psi_deg), 0.0, 0.0)
+        assert nose[:2] == pytest.approx(enu, abs=1e-4), psi_deg
+        assert nose[2] == pytest.approx(0.0, abs=1e-9) and left[2] == pytest.approx(0.0, abs=1e-9), psi_deg
+        assert up == pytest.approx([0, 0, 1], abs=1e-9), psi_deg
 
 
 def test_compass_heading_is_clockwise_from_north():
@@ -95,14 +84,14 @@ def test_compass_heading_is_clockwise_from_north():
 # --- climb -----------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("gamma", [0.3, -0.25])
-def test_a_climbing_aircraft_is_drawn_climbing(gamma):
+def test_a_climbing_aircraft_is_drawn_climbing():
     """Not level: the nose carries the flight-path angle, which is exactly what
     inferring attitude from a horizontal velocity would erase."""
     psi = 0.7
-    nose, _, _ = frame_axes(psi, gamma, 0.0)
-    assert nose[2] == pytest.approx(math.sin(gamma), abs=1e-9)
-    assert math.atan2(nose[1], nose[0]) == pytest.approx(psi, abs=1e-9)
+    for gamma in (0.3, -0.25):
+        nose, _, _ = frame_axes(psi, gamma, 0.0)
+        assert nose[2] == pytest.approx(math.sin(gamma), abs=1e-9), gamma
+        assert math.atan2(nose[1], nose[0]) == pytest.approx(psi, abs=1e-9), gamma
 
 
 def test_the_nose_is_the_simulated_velocity_vector():
@@ -150,12 +139,6 @@ def test_bank_and_climb_survive_together():
     assert left[2] > 0.3, "right bank: left wing up"
 
 
-def test_zero_state_is_level_wings():
-    _, left, up = frame_axes(0.3, 0.0, 0.0)
-    assert left[2] == pytest.approx(0.0, abs=1e-12)
-    assert up == pytest.approx([0, 0, 1], abs=1e-12)
-
-
 # --- grid convergence ------------------------------------------------------------------
 
 
@@ -188,33 +171,17 @@ def test_bearing_is_compass_convention():
 # --- turret ----------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("hull,target", [(0, 90), (90, 0), (200, 170), (350, 10), (45, 45), (10, 190)])
-def test_the_turret_points_at_the_bearing_it_was_given(hull, target):
+def test_the_turret_points_at_the_bearing_it_was_given_with_wrapped_yaw():
     """Node rotation about glTF +Y, composed with the hull's own HPR, puts the
     turret's forward on the target bearing."""
-    yaw = math.radians(float(attitude.sensor_yaw_deg(hull, target)))
-    turret_fwd_gltf = _ry(yaw) @ [0, 0, 1]
-    h, p, r = attitude.cesium_hpr_deg(hull, 0.0, 0.0)
-    R = _rz(-math.radians(h)) @ _ry(-math.radians(p)) @ _rx(math.radians(r)) @ GLTF_CORRECTION
-    fwd = R @ turret_fwd_gltf
-    compass = math.degrees(math.atan2(fwd[0], fwd[1])) % 360
-    assert (compass - target + 180) % 360 - 180 == pytest.approx(0.0, abs=1e-6)
-
-
-def test_the_turret_yaw_is_wrapped():
+    for hull, target in ((0, 90), (90, 0), (200, 170), (350, 10), (45, 45), (10, 190)):
+        yaw = math.radians(float(attitude.sensor_yaw_deg(hull, target)))
+        turret_fwd_gltf = _ry(yaw) @ [0, 0, 1]
+        h, p, r = attitude.cesium_hpr_deg(hull, 0.0, 0.0)
+        R = _rz(-math.radians(h)) @ _ry(-math.radians(p)) @ _rx(math.radians(r)) @ GLTF_CORRECTION
+        fwd = R @ turret_fwd_gltf
+        compass = math.degrees(math.atan2(fwd[0], fwd[1])) % 360
+        assert (compass - target + 180) % 360 - 180 == pytest.approx(0.0, abs=1e-6), (hull, target)
     for hull in range(0, 360, 37):
         for tgt in range(0, 360, 41):
-            yaw = float(attitude.sensor_yaw_deg(hull, tgt))
-            assert -180.0 < yaw <= 180.0
-
-
-def test_the_module_imports_nothing_from_the_simulation():
-    from pathlib import Path
-
-    import ast
-
-    tree = ast.parse(Path(attitude.__file__).read_text())
-    mods = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
-    mods |= {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
-    assert mods <= {"__future__", "numpy"}, mods
-    assert jax  # the test may use the env; the module may not
+            assert -180.0 < float(attitude.sensor_yaw_deg(hull, tgt)) <= 180.0

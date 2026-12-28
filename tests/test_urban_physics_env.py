@@ -135,8 +135,7 @@ def test_presentation_payload_is_ignored_when_urban_physics_is_disabled():
     np.testing.assert_array_equal(oa.ego, ob.ego)
 
 
-@pytest.mark.parametrize("aoi", ["nyc_harbor", "los_angeles_basin"])
-def test_city_theatre_constructs_with_its_validated_artifact(aoi):
+def _city_theatre_constructs_with_its_validated_artifact(aoi):
     from naigos.env.theatre_bridge import env_from_theatre
 
     with offline_theatre(aoi):
@@ -156,3 +155,8 @@ def test_city_theatre_constructs_with_its_validated_artifact(aoi):
     st, obs, terms, *_ = env.step(st, jnp.zeros((1, 3)))
     assert env.urban_surface.content_sha256 == notes["urban_obstacle_evidence"]["content_sha256"]
     assert np.isfinite(np.asarray(st.air.pos)).all() and np.isfinite(np.asarray(obs.ego)).all()
+
+
+def test_city_theatres_construct_with_their_validated_artifacts():
+    for aoi in ("nyc_harbor", "los_angeles_basin"):
+        _city_theatre_constructs_with_its_validated_artifact(aoi)

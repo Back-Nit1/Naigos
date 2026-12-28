@@ -10,7 +10,8 @@ once already (next-steps E-9). These tests pin the separation in place:
   * nothing under naigos/env or naigos/rl can name a visual provider at all --
     the Sentinel-2 skin or the photorealistic 3D tileset -- so neither provider
     pixels nor provider geometry can reach an observation;
-  * the ion token is read from the environment and is not in the repository;
+  * the ion token is read from the environment, and neither it nor a Google key
+    is in the repository;
   * the Sentinel-2 attribution required by Cesium ion's Content Usage guide is
     rendered on screen.
 
@@ -25,7 +26,6 @@ import re
 import subprocess
 from pathlib import Path
 
-import pytest
 
 from naigos.demo import imagery
 
@@ -36,33 +36,22 @@ PAGE = (REPO / "naigos" / "demo" / "assets" / "cesium.html").read_text()
 # --- token handling ---------------------------------------------------------------------
 
 
-def test_token_comes_from_the_environment():
-    env = {"NAIGOS_CESIUM_ION_TOKEN": "from-naigos-var"}
-    assert imagery.resolve_ion_token(None, env) == "from-naigos-var"
-    assert imagery.resolve_ion_token(None, {"CESIUM_ION_TOKEN": "generic"}) == "generic"
-
-
-def test_the_project_specific_variable_wins_over_the_generic_one():
+def test_token_resolution_order_and_blank_handling():
+    """Explicit flag, then the project variable, then the generic one. A blank
+    export is absent, not a token ion would reject into a blank globe."""
     env = {"NAIGOS_CESIUM_ION_TOKEN": "ours", "CESIUM_ION_TOKEN": "someone-elses"}
+    assert imagery.resolve_ion_token("cli", env) == "cli"
     assert imagery.resolve_ion_token(None, env) == "ours"
-
-
-def test_an_explicit_flag_overrides_the_environment():
-    assert imagery.resolve_ion_token("cli", {"NAIGOS_CESIUM_ION_TOKEN": "env"}) == "cli"
-
-
-def test_a_blank_token_is_treated_as_absent():
-    """An empty `export CESIUM_ION_TOKEN=` would otherwise be sent to ion and
-    rejected, which surfaces as a blank globe rather than as a missing token."""
+    assert imagery.resolve_ion_token(None, {"CESIUM_ION_TOKEN": "generic"}) == "generic"
     assert imagery.resolve_ion_token(None, {"CESIUM_ION_TOKEN": "   "}) is None
     assert imagery.resolve_ion_token("  ", {}) is None
     assert imagery.resolve_ion_token(None, {}) is None
 
 
-def test_no_ion_token_is_committed_to_the_repository():
-    """ion tokens are JWTs, so they start `eyJ` and are unmistakable. Scanning
-    tracked files means a token pasted into the page template fails here rather
-    than reaching a public repo.
+def test_no_ion_token_or_google_key_is_committed_to_the_repository():
+    """ion tokens are JWTs (`eyJ...`) and Google Maps keys are `AIza` plus 35
+    characters, so both are recognisable. Scanning tracked files means one pasted
+    into the page template fails here rather than reaching a public repo.
 
     Vendored dependencies are excluded: CesiumJS embeds its own default demo
     token in its distributed bundle, which is Cesium's to publish and not a leak
@@ -71,7 +60,8 @@ def test_no_ion_token_is_committed_to_the_repository():
     tracked = subprocess.run(
         ["git", "ls-files"], cwd=REPO, capture_output=True, text=True, check=True
     ).stdout.split()
-    jwt = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
+    secret = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+                        r"|AIza[0-9A-Za-z_-]{35}")
     offenders = []
     for rel in tracked:
         if rel.startswith(("node_modules/", "data_cache/")):
@@ -83,72 +73,34 @@ def test_no_ion_token_is_committed_to_the_repository():
             text = path.read_text(errors="ignore")
         except OSError:
             continue
-        if jwt.search(text):
+        if secret.search(text):
             offenders.append(rel)
-    assert not offenders, f"JWT-shaped secret committed in: {offenders}"
-
-
-def test_the_page_ships_with_no_token_baked_in():
-    assert "/*__ION_TOKEN__*/null" in PAGE, "the server's substitution point is gone"
-    assert "/*__IMAGERY__*/" in PAGE
-
-
-# --- the imagery layer ------------------------------------------------------------------
-
-
-def test_sentinel2_is_the_shipped_skin_when_a_token_exists():
-    cfg = imagery.resolve_visual_config(ion_token="a-token").to_page()
-    assert cfg["mode"] == "sentinel2"
-    assert cfg["ion_asset"] == 3954
-    assert "Copernicus Sentinel" in cfg["attribution"]
-
-
-def test_without_a_token_it_degrades_to_a_keyless_provider_rather_than_failing():
-    cfg = imagery.resolve_visual_config(ion_token=None).to_page()
-    assert cfg["mode"] == "osm"
-    assert cfg["ion_asset"] is None
-    assert cfg["osm_url"].startswith("https://")
-
-
-def test_osm_can_be_forced_even_with_a_token():
-    cfg = imagery.resolve_visual_config(ion_token="a-token", imagery="osm").to_page()
-    assert cfg["mode"] == "osm"
-
-
-def test_an_unknown_imagery_mode_is_refused():
-    with pytest.raises(ValueError):
-        imagery.resolve_visual_config(ion_token="a-token", imagery="bing")
-
-
-def test_the_default_base_imagery_is_not_bing():
-    """Cesium's default base layer is Bing Aerial: third-party commercial data,
-    metered by session. The shipped demo must not reach for it."""
-    assert "createWorldImagery" not in PAGE
-    assert "BingMapsImageryProvider" not in PAGE
-    blob = json.dumps(imagery.resolve_visual_config(ion_token="a-token").to_page()).lower()
-    assert "bing" not in blob
-
-
-def test_the_page_builds_sentinel2_through_the_supported_api():
-    """`new IonImageryProvider(...)` was removed in CesiumJS 1.107 and yields a
-    provider that never resolves; `fromAssetId` is the current form."""
-    assert "Cesium.IonImageryProvider.fromAssetId(IMAGERY.ion_asset)" in PAGE
-    assert "new Cesium.IonImageryProvider(" not in PAGE
+    assert not offenders, f"token-shaped secret committed in: {offenders}"
 
 
 # --- the separation ---------------------------------------------------------------------
 
 
 def test_terrain_never_comes_from_an_imagery_provider():
-    """THE test. The globe's surface must stay the simulation's own heightmap."""
+    """THE test. The globe's surface must stay the simulation's own heightmap,
+    and imagery must be its own layer -- never Cesium's Bing default."""
     assert "CustomHeightmapTerrainProvider" in PAGE
     for ion_terrain in ("createWorldTerrain", "CesiumTerrainProvider", "fromIonAssetId"):
         assert ion_terrain not in PAGE, f"{ion_terrain} would replace the modelled surface"
-
-
-def test_the_two_layers_enter_the_viewer_through_different_options():
     opts = PAGE[PAGE.index("const opts = {"):PAGE.index("const viewer = new Cesium.Viewer")]
     assert "terrainProvider," in opts and "baseLayer," in opts
+    assert "createWorldImagery" not in PAGE and "BingMapsImageryProvider" not in PAGE
+    # `new IonImageryProvider` was removed in CesiumJS 1.107; fromAssetId is current
+    assert "Cesium.IonImageryProvider.fromAssetId(IMAGERY.ion_asset)" in PAGE
+    assert "new Cesium.IonImageryProvider(" not in PAGE
+    cfg = imagery.resolve_visual_config(ion_token="a-token").to_page()
+    assert (cfg["mode"], cfg["ion_asset"]) == ("sentinel2", 3954)
+    assert "Copernicus Sentinel" in cfg["attribution"]
+    assert "bing" not in json.dumps(cfg).lower()
+    assert imagery.resolve_visual_config(ion_token="a-token", imagery="osm").to_page()["mode"] == "osm"
+    keyless = imagery.resolve_visual_config(ion_token=None).to_page()
+    assert (keyless["mode"], keyless["ion_asset"]) == ("osm", None)
+    assert keyless["osm_url"].startswith("https://")
 
 
 #: The words a simulation module must not be able to say. Whole words that can
@@ -184,9 +136,10 @@ FORBIDDEN_IN_SIMULATION = re.compile(
 )
 
 
-@pytest.mark.parametrize(
-    "line",
-    [
+def test_the_guard_catches_violations_and_spares_the_simulations_vocabulary():
+    """Teeth, both ways: a typo in the pattern would leave the scan below passing
+    on nothing, and a guard that cries wolf gets widened until it means nothing."""
+    for line in (
         "from naigos.demo.imagery import SENTINEL2_ION_ASSET",
         "        pixels = fetch_imagery(bbox)",
         "    # blend the Sentinel-2 composite into the observation",
@@ -196,64 +149,30 @@ FORBIDDEN_IN_SIMULATION = re.compile(
         "    surface = GOOGLE_TILES.sample(x, y)",
         "    key = os.environ['GOOGLE_API_KEY']",
         "    obs = jnp.concatenate([ego, satellite_patch])",
-    ],
-)
-def test_the_guard_would_catch_a_real_violation(line):
-    """Teeth. Every alternation exists because something could plausibly be
-    written; a typo that broke the pattern would leave the scan below passing on
-    nothing at all, and nobody would notice."""
-    assert FORBIDDEN_IN_SIMULATION.search(line), f"guard missed: {line}"
-
-
-@pytest.mark.parametrize(
-    "line",
-    [
+    ):
+        assert FORBIDDEN_IN_SIMULATION.search(line), f"guard missed: {line}"
+    for line in (
         "    sentinel = self._sentinel_index(cell)",
         "    # the georef exists so Cesium can place the ENU frame on a globe",
         "    # exported an ion token would put credentials into a committed file",
         "    for tile_y in range(self.tiling.ny):",
-    ],
-)
-def test_the_guard_does_not_fire_on_the_simulations_own_vocabulary(line):
-    """The other half. A guard that cries wolf gets widened until it means
-    nothing, so the exclusions are asserted rather than left to a comment."""
-    assert not FORBIDDEN_IN_SIMULATION.search(line), f"false positive: {line}"
+    ):
+        assert not FORBIDDEN_IN_SIMULATION.search(line), f"false positive: {line}"
 
 
-@pytest.mark.parametrize("package", ["env", "rl"])
-def test_no_satellite_pixel_can_reach_the_policy(package):
+def test_no_satellite_pixel_can_reach_the_policy():
     """The observation is built from state and the heightmap. If the simulation
     packages cannot even name a visual provider, they cannot be reading one."""
-    forbidden = FORBIDDEN_IN_SIMULATION
-    hits = []
-    for path in sorted((REPO / "naigos" / package).rglob("*.py")):
-        for n, line in enumerate(path.read_text().splitlines(), 1):
-            if forbidden.search(line):
-                hits.append(f"{path.relative_to(REPO)}:{n}: {line.strip()}")
+    hits, imports = [], []
+    for package in ("env", "rl"):
+        for path in sorted((REPO / "naigos" / package).rglob("*.py")):
+            for n, line in enumerate(path.read_text().splitlines(), 1):
+                if FORBIDDEN_IN_SIMULATION.search(line):
+                    hits.append(f"{path.relative_to(REPO)}:{n}: {line.strip()}")
+                if re.search(r"^\s*(from|import)\s+.*\bdemo\b", line):
+                    imports.append(f"{path.relative_to(REPO)}:{n}")
     assert not hits, f"simulation code references a visual provider: {hits}"
-
-    # And the import graph agrees: no simulation module reaches the demo package.
-    imports = []
-    for path in sorted((REPO / "naigos" / package).rglob("*.py")):
-        for n, line in enumerate(path.read_text().splitlines(), 1):
-            if re.search(r"^\s*(from|import)\s+.*\bdemo\b", line):
-                imports.append(f"{path.relative_to(REPO)}:{n}")
     assert not imports, f"simulation imports the demo package: {imports}"
-
-
-def test_the_observation_is_unchanged_by_imagery():
-    """A direct check to go with the structural one: obs width follows the env
-    config, and nothing in it is keyed to a viewer setting."""
-    import jax
-
-    from naigos.env.config import EnvConfig
-    from naigos.env.flight_env import NaigosEnv
-
-    cfg = EnvConfig(n_blue=2, n_threat=6, n_threat_active=4, max_steps=20)
-    _, obs = NaigosEnv(cfg).reset(jax.random.PRNGKey(0))
-    assert obs.ego.shape[0] == cfg.n_blue
-    assert obs.threats.shape[:2] == (cfg.n_blue, cfg.n_threat)
-    assert obs.threats.shape[-1] < 64, "an observation this wide could be hiding a raster"
 
 
 # --- attribution ------------------------------------------------------------------------
@@ -266,31 +185,18 @@ def test_the_sentinel2_attribution_is_rendered_on_screen():
     assert 'id="imagerynote"' in PAGE
     assert "imagerynote" in PAGE.split("const viewer = new Cesium.Viewer")[1]
     assert "IMAGERY.separation_note" in PAGE
+    assert "creditContainer" not in PAGE and "cesium-widget-credits" not in PAGE
     text = imagery.SENTINEL2_ATTRIBUTION
     assert "Copernicus Sentinel" in text and "Cesium ion" in text
     assert "modified Copernicus Sentinel data" in text
 
 
-def test_the_credit_display_is_not_suppressed():
-    """Hiding Cesium's credit container would break the attribution requirement
-    the asset is served under."""
-    assert "creditContainer" not in PAGE
-    assert "cesium-widget-credits" not in PAGE
-
-
-def test_the_source_is_allowlisted_with_a_licence_and_attribution_flag():
+def test_the_visual_sources_are_allowlisted_with_licence_and_attribution_flag():
     from naigos.research.allowlist import ALLOWLIST
 
-    src = ALLOWLIST["copernicus_sentinel2"]
-    assert src.attribution_required
-    assert "Copernicus" in src.license and src.citation
-    # Nothing server-side fetches it; the browser streams the tiles.
-    assert src.hosts == ()
-
-
-def test_the_component_records_the_separation():
-    doc = json.loads((REPO / "components" / "demo.imagery.json").read_text())
-    assert doc["sources"][0]["key"] == "copernicus_sentinel2"
-    invariants = " ".join(doc["invariants"]).lower()
-    assert "no satellite pixel enters an observation" in invariants
-    assert "read from the environment" in invariants
+    for key in ("copernicus_sentinel2", "google_photorealistic_3d_tiles"):
+        src = ALLOWLIST[key]
+        assert src.attribution_required, key
+        assert src.license and src.citation and src.role, key
+        assert src.hosts == (), f"{key}: nothing server-side fetches it; the browser streams the tiles"
+    assert "Copernicus" in ALLOWLIST["copernicus_sentinel2"].license

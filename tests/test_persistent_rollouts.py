@@ -75,8 +75,8 @@ def _timeout_segment():
     return cfg, traj, v_last, rollout
 
 
-def test_a_finished_world_is_reset_inside_the_segment():
-    cfg, traj, _, (state, _) = _timeout_segment()
+def test_a_timed_out_world_is_done_for_every_agent_and_reset_inside_the_segment():
+    cfg, traj, v_last, (state, _) = _timeout_segment()
     reset = np.asarray(traj["reset"])  # (S, n_envs)
     np.testing.assert_array_equal(reset[cfg.max_steps - 1], 1.0)
     assert reset.sum() == PPO.n_envs  # exactly once per world
@@ -88,9 +88,6 @@ def test_a_finished_world_is_reset_inside_the_segment():
     spawn_x = cfg.spawn_inset_frac * cfg.terrain.extent_x
     assert float(np.max(np.abs(np.asarray(state.air.pos[..., 0]) - spawn_x))) < 4.0 * cfg.airframe.v_max
 
-
-def test_done_flag_is_set_for_every_agent_when_the_episode_times_out():
-    cfg, traj, v_last, _ = _timeout_segment()
     d = np.asarray(traj["d"])  # (S, n_envs, n_blue)
     end = cfg.max_steps - 1
     # every aircraft is alive and short of the objective, yet its stream ends

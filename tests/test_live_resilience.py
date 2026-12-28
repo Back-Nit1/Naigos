@@ -18,7 +18,6 @@ from __future__ import annotations
 import time
 
 import numpy as np
-import pytest
 
 from naigos.data.geodetic import GeoRef
 from naigos.demo import live
@@ -34,18 +33,13 @@ CFG = EnvConfig(n_blue=3, n_threat=8, n_threat_active=6, max_steps=120)
 # --- camera: every plane's seed must render ------------------------------------------------
 
 
-@pytest.mark.parametrize("plane", range(6))
-def test_camera_renders_for_every_plane_seed(plane):
+def test_camera_renders_for_every_plane_seed_and_far_from_origin():
     """The live loop seeds plane i with `seed + i * 31` (csar.py); the hash used to
     overflow int32 for every i >= 1."""
     cam = DownwardCamera()
-    frame = cam.render([45_000.0, 52_000.0, 1400.0], 0.3, 0.0, 1200.0, groups=[],
-                       seed=plane * 31)
-    assert frame.shape == (160, 160, 3) and frame.dtype == np.uint8
-
-
-def test_camera_handles_a_large_seed_and_far_from_origin_positions():
-    cam = DownwardCamera()
+    for plane in range(6):
+        frame = cam.render([45_000.0, 52_000.0, 1400.0], 0.3, 0.0, 1200.0, groups=[], seed=plane * 31)
+        assert frame.shape == (160, 160, 3) and frame.dtype == np.uint8, plane
     frame = cam.render([-9.0e6, 9.0e6, 900.0], -1.0, 0.1, 700.0, groups=[], seed=2**31 - 1)
     assert frame.shape == (160, 160, 3)
 
@@ -60,6 +54,7 @@ def _sim(**kw):
 
 def test_a_worker_crash_is_published_not_swallowed(capsys):
     sim = _sim()
+    assert sim.error is None and "sim_error" not in sim.latest()   # healthy: no banner
 
     def boom(*a, **k):
         raise RuntimeError("camera exploded")
@@ -74,12 +69,6 @@ def test_a_worker_crash_is_published_not_swallowed(capsys):
     assert "aircraft" in frame
     err = capsys.readouterr().err
     assert "simulation worker stopped" in err and "camera exploded" in err
-
-
-def test_a_healthy_worker_publishes_no_error():
-    sim = _sim()
-    assert sim.error is None
-    assert "sim_error" not in sim.latest()
 
 
 # --- worker: a stall is not repaid as a sprint ---------------------------------------------

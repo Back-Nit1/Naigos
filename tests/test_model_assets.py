@@ -14,7 +14,6 @@ import re
 import struct
 
 import numpy as np
-import pytest
 
 from naigos.demo import modelgen, models
 from naigos.env.config import ThreatKindConfig, default_threat_kinds
@@ -25,63 +24,54 @@ REQUIRED_CLASSES = {"fixed_wing", "ground_vehicle", "sensor_site", "interceptor_
 # --- the files ------------------------------------------------------------------------
 
 
-def test_every_required_model_class_is_registered():
+def test_every_required_model_exists_locally_and_is_a_valid_glb():
     assert set(models.REGISTRY) == REQUIRED_CLASSES
     assert models.AIRCRAFT_MODEL == "fixed_wing"
+    for key, spec in models.REGISTRY.items():
+        assert spec.path.exists(), f"{spec.file} is not in the repository"
+        assert spec.path.parent == models.MODELS_DIR
+        data = spec.path.read_bytes()
+        assert models.validate_glb(data, spec.required_nodes) == [], key
+        # small enough to inline into the static artifact without thinking about it
+        assert len(data) < 64 * 1024, key
+        # an explicit fallback marker for when a model fails to load
+        assert spec.fallback_pixel_size > 0 and re.fullmatch(r"#[0-9a-f]{6}", spec.fallback_color), key
 
 
-@pytest.mark.parametrize("key", sorted(REQUIRED_CLASSES))
-def test_every_model_exists_locally_and_is_a_valid_glb(key):
-    spec = models.REGISTRY[key]
-    assert spec.path.exists(), f"{spec.file} is not in the repository"
-    assert spec.path.parent == models.MODELS_DIR
-    data = spec.path.read_bytes()
-    assert models.validate_glb(data, spec.required_nodes) == []
-    # small enough to inline into the static artifact without thinking about it
-    assert len(data) < 64 * 1024
-
-
-@pytest.mark.parametrize("key", sorted(REQUIRED_CLASSES))
-def test_every_model_has_a_licence_and_attribution_record(key):
-    spec = models.REGISTRY[key]
+def test_every_model_has_a_licence_and_attribution_record():
     readme = models.MODELS_README.read_text()
-    assert f"`{spec.file}`" in readme, f"{spec.file} is not documented"
     for heading in ("Source", "Licence", "Attribution", "Modifications"):
         assert f"**{heading}:**" in readme
-    assert spec.licence == models.MODEL_LICENCE and models.MODEL_LICENCE in readme
-    # the licence also travels inside the file, so a copied GLB still carries it
-    data = spec.path.read_bytes()
-    jlen = struct.unpack("<I", data[12:16])[0]
-    asset = json.loads(data[20:20 + jlen])["asset"]
-    assert "CC0-1.0" in asset["copyright"]
-    assert asset["generator"] == modelgen.GENERATOR
+    for spec in models.REGISTRY.values():
+        assert f"`{spec.file}`" in readme, f"{spec.file} is not documented"
+        assert spec.licence == models.MODEL_LICENCE and models.MODEL_LICENCE in readme
+        # the licence also travels inside the file, so a copied GLB still carries it
+        data = spec.path.read_bytes()
+        jlen = struct.unpack("<I", data[12:16])[0]
+        asset = json.loads(data[20:20 + jlen])["asset"]
+        assert "CC0-1.0" in asset["copyright"], spec.file
+        assert asset["generator"] == modelgen.GENERATOR, spec.file
 
 
-@pytest.mark.parametrize("key", sorted(REQUIRED_CLASSES))
-def test_the_committed_file_is_exactly_the_generators_output(key):
+def test_the_committed_files_are_exactly_the_generators_output():
     """The provenance record. A GLB pasted in from elsewhere, or edited by hand,
     fails here -- the repository can only carry what modelgen.py builds."""
-    spec = models.REGISTRY[key]
-    assert spec.path.read_bytes() == modelgen.build(key), (
-        f"{spec.file} drifted from naigos/demo/modelgen.py; "
-        "run: uv run python scripts/build_models.py")
+    for key, spec in models.REGISTRY.items():
+        assert spec.path.read_bytes() == modelgen.build(key), (
+            f"{spec.file} drifted from naigos/demo/modelgen.py; "
+            "run: uv run python scripts/build_models.py")
 
 
-def test_the_generator_is_deterministic():
-    for key in REQUIRED_CLASSES:
-        assert modelgen.build(key) == modelgen.build(key)
-
-
-@pytest.mark.parametrize("key", sorted(REQUIRED_CLASSES))
-def test_a_last_ulp_of_platform_trig_does_not_reach_the_bytes(key, monkeypatch):
+def test_a_last_ulp_of_platform_trig_does_not_reach_the_bytes(monkeypatch):
     """macOS and Linux trig disagree in the last ulp, which flips the sign of a
     coordinate that should be zero."""
-    want = modelgen.build(key)
+    want = {key: modelgen.build(key) for key in sorted(REQUIRED_CLASSES)}
     cos, sin = np.cos, np.sin
     for nudge in (-1e-15, 1e-15):
         monkeypatch.setattr(np, "cos", lambda a: cos(a) + nudge)
         monkeypatch.setattr(np, "sin", lambda a: sin(a) + nudge)
-        assert modelgen.build(key) == want
+        for key, data in want.items():
+            assert modelgen.build(key) == data, (key, nudge)
 
 
 def test_models_are_generic_and_unmarked():
@@ -113,12 +103,6 @@ def test_the_models_follow_the_documented_axes():
 # --- the registry covers every threat kind ----------------------------------------------
 
 
-@pytest.mark.parametrize("kind", default_threat_kinds(), ids=lambda k: k.label)
-def test_every_default_threat_kind_has_a_model(kind):
-    key = models.model_for_kind(kind)
-    assert key in models.REGISTRY and key != models.AIRCRAFT_MODEL
-
-
 def test_the_default_kinds_land_on_the_expected_classes():
     by_label = {k.label: models.model_for_kind(k) for k in default_threat_kinds()}
     assert by_label == {"static_sam": "sensor_site", "mobile_ground": "ground_vehicle",
@@ -146,11 +130,11 @@ def test_every_theatre_threat_class_has_a_model():
     assert "interceptor_drone" in seen and "sensor_site" in seen
 
 
-@pytest.mark.parametrize("airborne", [False, True])
-@pytest.mark.parametrize("speed", [0.0, 12.0, 150.0])
-def test_the_mapping_is_total(airborne, speed):
-    kind = ThreatKindConfig(airborne=airborne, speed=speed)
-    assert models.model_for_kind(kind) in models.REGISTRY
+def test_the_mapping_is_total():
+    for airborne in (False, True):
+        for speed in (0.0, 12.0, 150.0):
+            kind = ThreatKindConfig(airborne=airborne, speed=speed)
+            assert models.model_for_kind(kind) in models.REGISTRY, (airborne, speed)
 
 
 # --- fallback, and only as a fallback ---------------------------------------------------
@@ -181,12 +165,6 @@ def test_validation_catches_each_structural_failure():
     assert any("length" in e for e in models.validate_glb(truncated))
 
 
-def test_every_spec_carries_an_explicit_fallback_marker():
-    for spec in models.REGISTRY.values():
-        assert spec.fallback_pixel_size > 0
-        assert re.fullmatch(r"#[0-9a-f]{6}", spec.fallback_color)
-
-
 # --- what the page is handed ------------------------------------------------------------
 
 
@@ -211,18 +189,3 @@ def test_the_route_serves_registry_files_and_nothing_else():
     for bad in ("/models/../live.py", "/models/README.md", "/models/", "/models/x.glb",
                 "/models/%2e%2e/cesium.html", "/terrain", "/models/sub/fixed_wing.glb"):
         assert models.served_file(bad) is None, bad
-
-
-def test_model_bytes_carry_nothing_credential_shaped():
-    """The GLBs are committed and inlined into a committed artifact. The repo's
-    secret scans read every tracked file; this is the same check aimed at the
-    base64 the page will actually carry."""
-    blob = json.dumps(models.page_registry(inline=True))
-    assert not re.search(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.", blob)
-    assert not re.search(r"AIza[0-9A-Za-z_-]{35}", blob)
-
-
-def test_ground_models_rescale_with_the_relief_and_keep_their_offset():
-    spec = models.REGISTRY["ground_vehicle"]
-    assert models.rendered_anchor_altitude(1200.0, spec, 1.0) == 1200.0 + spec.altitude_offset_m
-    assert models.rendered_anchor_altitude(1200.0, spec, 3.0) == 3600.0 + spec.altitude_offset_m

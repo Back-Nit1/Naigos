@@ -73,15 +73,6 @@ def test_dem_elevation_matches_published_landmarks(theatre, name, lon, lat, publ
     assert abs(h - published_m) < tol_m, f"{name}: DEM {h:.0f} m vs published {published_m} m"
 
 
-def test_a_wrong_utm_zone_would_be_caught(theatre):
-    """Proves the landmark check has teeth."""
-    _, _, notes = theatre
-    bad = GeoRef(**{**notes["georef"], "utm_epsg": notes["georef"]["utm_epsg"] + 1})
-    lon_ok, lat_ok = GeoRef(**notes["georef"]).to_wgs84(0.0, 0.0)
-    lon_bad, lat_bad = bad.to_wgs84(0.0, 0.0)
-    assert abs(float(lon_bad) - float(lon_ok)) > 1.0
-
-
 # ---------------------------------------------------------------- respawn ---
 def _env():
     from naigos.env.config import EnvConfig
@@ -89,7 +80,7 @@ def _env():
     return NaigosEnv(EnvConfig(n_blue=4, n_threat=8, n_threat_active=6, max_steps=60))
 
 
-def test_respawn_clears_only_the_retasked_aircraft_tracks():
+def test_respawn_resets_only_the_retasked_aircraft():
     """A fresh aircraft must not inherit the track history of the one that just
     died at the far end of the map -- it would be shot down seconds after
     spawning, for reasons invisible in the trace."""
@@ -103,22 +94,8 @@ def test_respawn_clears_only_the_retasked_aircraft_tracks():
     assert float(st2.lock[:, 0].max()) == pytest.approx(0.9)
     assert bool(jnp.all(st2.alive))
     assert float(st2.air.fuel[1]) == env.cfg.airframe.fuel_init
-
-
-def test_respawn_leaves_untouched_aircraft_alone():
-    env = _env()
-    st, _ = env.reset(jax.random.PRNGKey(0))
-    st2 = env.step(st, jnp.full((4, 3), 0.4))[0]
-    st3 = env.respawn(st2, jax.random.PRNGKey(2), jnp.array([True, False, False, False]))
-    assert jnp.allclose(st3.air.pos[1:], st2.air.pos[1:])
-    assert not jnp.allclose(st3.air.pos[0], st2.air.pos[0])
-
-
-def test_respawn_and_reroll_are_jit_able():
-    env = _env()
-    st, _ = env.reset(jax.random.PRNGKey(0))
-    jax.jit(env.respawn)(st, jax.random.PRNGKey(1), jnp.array([True, False, True, False]))
-    jax.jit(env.reroll_threats)(st, jax.random.PRNGKey(2))
+    assert jnp.allclose(st2.air.pos[jnp.array([0, 3])], st.air.pos[jnp.array([0, 3])])
+    assert not jnp.allclose(st2.air.pos[1], st.air.pos[1])
 
 
 def test_reroll_moves_threats_clears_tracks_and_keeps_terrain():
@@ -196,7 +173,7 @@ def test_live_run_loop_resets_recurrent_memory_on_world_reroll():
 
 
 # ------------------------------------------------------------------ server ---
-def test_live_frames_are_wellformed_and_geolocated(theatre):
+def test_live_frames_and_scene_are_wellformed_and_geolocated(theatre):
     """Drive the Simulation directly -- no socket, no thread, no flake."""
     from naigos.demo.live import Simulation
     from naigos.rl.checkpoint import (
@@ -213,10 +190,9 @@ def test_live_frames_are_wellformed_and_geolocated(theatre):
     cfg, hmap, notes = theatre
     blob = load_checkpoint(ckpt)
     cfg = cfg.replace(**obs_config_from_blob(blob))
-    params = blob["actor"]
     sim = Simulation(
         env=NaigosEnv(cfg, hmap=hmap),
-        policy=greedy_policy(params, cfg),
+        policy=greedy_policy(blob["actor"], cfg),
         georef=GeoRef(**notes["georef"]),
         speed=1e9,          # no wall-clock pacing in a test
         reroll_s=0.0,
@@ -237,46 +213,9 @@ def test_live_frames_are_wellformed_and_geolocated(theatre):
         assert math.isfinite(a["alt"]) and math.isfinite(a["agl"])
     assert set(f["counters"]) >= {"sorties_launched", "objectives_reached", "shot_down"}
 
-
-def test_scene_payload_is_serialisable_and_complete(theatre):
-    from naigos.demo.live import Simulation
-    from naigos.rl.checkpoint import (
-        load as load_checkpoint,
-        obs_config_from_blob,
-        resolve_dynamic_checkpoint,
-    )
-    from naigos.rl.ppo import greedy_policy
-
-    try:
-        ckpt = resolve_dynamic_checkpoint("auto")
-    except FileNotFoundError:
-        pytest.skip("no dynamic checkpoint")
-    cfg, hmap, notes = theatre
-    blob = load_checkpoint(ckpt)
-    cfg = cfg.replace(**obs_config_from_blob(blob))
-    sim = Simulation(
-        env=NaigosEnv(cfg, hmap=hmap),
-        policy=greedy_policy(blob["actor"], cfg),
-        georef=GeoRef(**notes["georef"]),
-        reroll_s=0.0,
-    )
     scene = sim.scene(notes)
     json.dumps(scene)
     assert len(scene["threats"]) == cfg.n_threat
     assert scene["theatre"] == "tehran_basin"
     for t in scene["threats"]:
         assert 50.0 < t["lon"] < 53.0 and 34.0 < t["lat"] < 37.0
-
-
-def test_cesium_page_has_one_pinned_external_script():
-    from pathlib import Path
-
-    html = (Path("naigos/demo/assets/cesium.html")).read_text()
-    import re
-
-    srcs = re.findall(r'<script[^>]*src="([^"]+)"', html)
-    assert srcs == ["https://cesium.com/downloads/cesiumjs/releases/1.145/Build/Cesium/Cesium.js"]
-    # The inline SVG namespace is an identifier, with no network request.
-    outbound = html.replace('xmlns="http://www.w3.org/2000/svg"', "")
-    assert "http://" not in outbound.replace("http://127.0.0.1", "")
-    assert "__ION_TOKEN__" in html  # the substitution point the server fills

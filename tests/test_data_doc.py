@@ -26,41 +26,26 @@ REPO = Path(__file__).resolve().parents[1]
 DATA_MD = (REPO / "docs" / "DATA.md").read_text()
 
 
-@pytest.mark.parametrize("key", sorted(ALLOWLIST))
-def test_every_allowlisted_source_is_listed_in_the_provenance_doc(key):
-    """The Sources table is the index of everything the project is allowed to
-    touch. A source that can be fetched but is not named here is un-provenanced
-    data in a repo whose whole claim is that there is none."""
-    src = ALLOWLIST[key]
-    assert f"| {src.name} | {src.license} |" in DATA_MD
-
-
-@pytest.mark.parametrize(
-    "key", sorted(k for k, s in ALLOWLIST.items() if s.attribution_required)
-)
-def test_every_source_requiring_attribution_is_credited(key):
-    """The obligation is to display the credit, and the doc is where the project
-    states it. Missing rows here are the licence breach, not a stale file."""
-    src = ALLOWLIST[key]
-    assert f"| {src.name} | {src.citation} |" in DATA_MD
+def test_every_allowlisted_source_is_listed_and_credited_in_the_provenance_doc():
+    """A source that can be fetched but is not named in the Sources table is
+    un-provenanced data; a missing credit row for one requiring attribution is
+    the licence breach, not a stale file."""
+    unlisted = [k for k, s in ALLOWLIST.items() if f"| {s.name} | {s.license} |" not in DATA_MD]
+    uncredited = [k for k, s in ALLOWLIST.items()
+                  if s.attribution_required and f"| {s.name} | {s.citation} |" not in DATA_MD]
+    assert not unlisted and not uncredited, (unlisted, uncredited)
 
 
 def test_the_committed_tables_match_what_the_allowlist_generates_today():
-    """The per-source tests above catch an absent source. This one catches an
-    edited one: a citation reworded in `ALLOWLIST` and not regenerated, or a row
-    hand-patched into `DATA.md` and not put back into the allowlist."""
-    assert "\n".join(source_sections()) in DATA_MD, (
-        "docs/DATA.md is stale against ALLOWLIST; run `naigos-research --refresh-docs`"
-    )
-
-
-def test_the_sections_generate_without_a_cache_or_a_network():
-    """The point of splitting them out. If this ever needs a manifest, the doc
-    goes back to being refreshable only by a full run, and the tests above stop
-    being enforceable in CI."""
+    """Catches an edited source: a citation reworded in `ALLOWLIST` and not
+    regenerated, or a row hand-patched into `DATA.md`. The sections must generate
+    with no cache, or this stops being enforceable in CI."""
     lines = source_sections()
     assert lines[0] == "## Sources"
     assert "## Cached artifacts" not in lines, "a cache-dependent section leaked in"
+    assert "\n".join(lines) in DATA_MD, (
+        "docs/DATA.md is stale against ALLOWLIST; run `naigos-research --refresh-docs`"
+    )
 
 
 def test_the_photorealistic_provider_is_named_as_presentation_only_where_it_is_credited():

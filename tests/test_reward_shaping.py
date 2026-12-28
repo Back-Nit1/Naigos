@@ -25,9 +25,10 @@ def _terms(**kw):
     return RewardTerms(**d)
 
 
-def test_every_way_of_losing_the_airframe_costs_the_same():
+def test_every_way_of_losing_the_airframe_costs_the_same_and_only_once():
     """MEASURED FAILURE: with terrain priced below shootdown the policy learned
-    to dive into a ridge to break radar lock. A loss is a loss."""
+    to dive into a ridge to break radar lock. A loss is a loss, counted once, so
+    'expected violations per agent-episode <= budget' reads as a rate."""
     r_shot = float(compute(_terms(shotdown=1.0), W)[0])
     r_terr = float(compute(_terms(terrain_violation=1.0), W)[0])
     r_building = float(compute(_terms(building_collision=1.0), W)[0])
@@ -35,12 +36,13 @@ def test_every_way_of_losing_the_airframe_costs_the_same():
     r_dry = float(compute(_terms(out_of_fuel=1.0), W)[0])
     assert r_shot == r_terr == r_building == r_oob == r_dry
 
-
-def test_simultaneous_losses_are_not_double_counted():
     one = float(compute(_terms(shotdown=1.0), W)[0])
     both = float(compute(_terms(shotdown=1.0, terrain_violation=1.0), W)[0])
     assert one == both
     assert float(aircraft_lost(_terms(shotdown=1.0, terrain_violation=1.0))[0]) == 1.0
+
+    t = _terms(shotdown=1.0, terrain_violation=1.0, bounds_violation=1.0, out_of_fuel=1.0)
+    assert float(constraint_cost(t)[0]) == 1.0
 
 
 def test_integrated_shaping_stays_under_the_achievable_task_return():
@@ -91,7 +93,9 @@ def test_edge_proximity_is_zero_at_spawn():
     assert float(terms.edge_proximity.max()) == 0.0
 
 
-def test_constraint_cost_is_separate_from_the_reward():
+def test_cost_channel_is_terminal_only_and_separate_from_the_reward():
+    """Mixing a per-step indicator with a once-per-episode terminal event makes
+    the CMDP budget unmeetable and turns the multiplier into a ratchet."""
     t = _terms(shotdown=1.0, envelope_dwell=1.0)
     # the cost channel is terminal only; dwell is shaping (see below)
     assert float(constraint_cost(t)[0]) == 1.0
@@ -102,6 +106,13 @@ def test_constraint_cost_is_separate_from_the_reward():
     assert float(constraint_cost(t)[0]) == 1.0
     assert float(compute(t, heavy)[0]) != float(compute(t, W)[0])
 
+    dwell = float(constraint_cost(_terms(envelope_dwell=1.0))[0])
+    lost = float(constraint_cost(_terms(shotdown=1.0))[0])
+    assert dwell == 0.0, "per-step dwell must be shaping, not a hard constraint"
+    assert lost == 1.0
+
+    assert float(compute(_terms(envelope_dwell=1.0), W)[0]) < float(compute(_terms(), W)[0])
+
 
 def test_curriculum_moves_survival_first_then_efficiency():
     cur = RewardCurriculum()
@@ -110,7 +121,8 @@ def test_curriculum_moves_survival_first_then_efficiency():
     assert e_hot == 0.0 and e_cool == 1.0
     assert s_hot > s_cool  # survival weight relaxes only after survival is achieved
     assert cool.fuel > hot.fuel  # efficiency terms fade IN
-    assert cool.aircraft_loss == hot.aircraft_loss  # loss never anneals (reward-hacking guard)
+    # loss never anneals (reward-hacking guard), even once survival weight relaxes
+    assert s_cool < 1.0 and cool.aircraft_loss == hot.aircraft_loss == W.aircraft_loss
 
 
 def test_red_curriculum_promotes_on_survival_not_on_shootdown_rate():
@@ -136,22 +148,3 @@ def test_curriculum_demotes_when_survival_collapses():
     assert cur.update(0.5, survival_rate=0.10) < 0.5
     assert cur.update(0.0, survival_rate=0.10) == 0.0  # clamped
     assert cur.update(1.0, survival_rate=0.95) == 1.0
-
-
-def test_cost_channel_is_terminal_only():
-    """Mixing a per-step indicator with a once-per-episode terminal event makes
-    the CMDP budget unmeetable and turns the multiplier into a ratchet."""
-    dwell = float(constraint_cost(_terms(envelope_dwell=1.0))[0])
-    lost = float(constraint_cost(_terms(shotdown=1.0))[0])
-    assert dwell == 0.0, "per-step dwell must be shaping, not a hard constraint"
-    assert lost == 1.0
-
-
-def test_cost_per_episode_is_bounded_by_one():
-    """So 'expected violations per agent-episode <= budget' reads as a rate."""
-    t = _terms(shotdown=1.0, terrain_violation=1.0, bounds_violation=1.0, out_of_fuel=1.0)
-    assert float(constraint_cost(t)[0]) == 1.0
-
-
-def test_envelope_dwell_is_still_penalised_as_shaping():
-    assert float(compute(_terms(envelope_dwell=1.0), W)[0]) < float(compute(_terms(), W)[0])

@@ -44,16 +44,12 @@ def test_assumptions_are_declared_not_hidden():
     assert "assumptions (not measured)" in describe(NOTES)
 
 
-def test_env_runs_on_the_real_theatre():
+def test_env_runs_on_the_real_theatre_with_a_clean_spawn():
     env = NaigosEnv(CFG, hmap=HMAP)
     st, o = env.reset(jax.random.PRNGKey(0))
     assert bool(jnp.all(jnp.isfinite(o.ego)))
     s2, o2, terms, done, info = env.step(st, jnp.zeros((CFG.n_blue, 3)))
     assert bool(jnp.all(jnp.isfinite(s2.air.pos)))
-
-
-def test_aircraft_and_threats_spawn_above_the_terrain():
-    env = NaigosEnv(CFG, hmap=HMAP)
     st, _ = env.reset(jax.random.PRNGKey(1))
     from naigos.env.terrain import sample_height
 
@@ -61,11 +57,7 @@ def test_aircraft_and_threats_spawn_above_the_terrain():
     assert bool(jnp.all(st.air.pos[:, 2] > g))
     gt = sample_height(HMAP, CFG.terrain, st.threats.pos[:, 0], st.threats.pos[:, 1])
     assert bool(jnp.all(st.threats.pos[:, 2] >= gt - 1e-3))
-
-
-def test_spawn_is_outside_the_boundary_ramp_on_this_theatre():
     """The fixed-metre version of this ramp put every aircraft inside it here."""
-    env = NaigosEnv(CFG, hmap=HMAP)
     st, _ = env.reset(jax.random.PRNGKey(0))
     _, _, terms, _, _ = env.step(st, jnp.zeros((CFG.n_blue, 3)))
     assert float(terms.edge_proximity.max()) == 0.0

@@ -110,14 +110,23 @@ def _per_world(arrays):
 # --- end to end: real rollout -> dataset -> reopen -> compare ------------------
 
 
-def test_smoke_dataset_arrays_match_the_original_rollout(cell):
+def test_recorded_dataset_matches_the_rollout_and_recording_changes_nothing(cell):
+    from naigos.rl.reward import constraint_cost
+
     final, traj, entry, reader = cell.off
     data = reader.read_all()
     assert entry["complete"] and entry["content_sha256"] == reader.report.content_sha256
+
+    # exact episode and step ordering
+    worlds = _per_world(data)
+    assert len(worlds) == N_WORLDS
     done = np.asarray(traj["done"])
-    for w, rows in enumerate(_per_world(data)):
+    for w, rows in enumerate(worlds):
         keep = int(np.flatnonzero(done[w])[0]) + 1 if done[w].any() else done.shape[1]
         assert len(rows) == keep
+        assert (data["episode/id"][rows] == w).all()
+        np.testing.assert_array_equal(data["step/index"][rows], np.arange(len(rows)))
+        assert data["status/reset"][rows][0] and not data["status/reset"][rows][1:].any()
         np.testing.assert_array_equal(data["action/executed"][rows], np.asarray(traj["action"])[w, :keep])
         np.testing.assert_array_equal(data["resource/fuel_after"][rows], np.asarray(traj["fuel"])[w, :keep])
         np.testing.assert_array_equal(data["status/alive"][rows], np.asarray(traj["alive"])[w, :keep])
@@ -126,27 +135,54 @@ def test_smoke_dataset_arrays_match_the_original_rollout(cell):
             np.testing.assert_array_equal(
                 data[f"reward/{name}"][rows], np.asarray(getattr(traj["terms"], name))[w, :keep]
             )
+        # outcomes and termination causes agree, one nonzero cause per agent per episode
+        causes = data["status/termination_cause"][rows] != 0
+        np.testing.assert_array_equal(causes.any(axis=0), data["resource/outcome"][rows][-1] != 0)
+        assert (causes.sum(axis=0) <= 1).all()
 
+    want = np.concatenate([
+        np.asarray(constraint_cost(jax.tree.map(lambda x: x[w], traj["terms"])))[: len(r)]
+        for w, r in enumerate(worlds)
+    ])
+    np.testing.assert_array_equal(data["constraint_cost/aircraft_loss"], want)
 
-def test_trace_keeps_executed_alias_and_adds_requested(cell):
-    _, traj, _, _ = cell.off
+    # no CBF: requested equals executed and every step is feasible
+    np.testing.assert_array_equal(data["action/requested"], data["action/executed"])
+    assert data["cbf/feasible"].all() and not data["cbf/intervention_l2"].any()
     np.testing.assert_array_equal(np.asarray(traj["action"]), np.asarray(traj["action_executed"]))
     assert traj["action_requested"].shape == traj["action"].shape
+
+    # schema: no new action dimension and no offensive control
+    schema = reader.metadata.schema
+    assert schema.dimension_map["action"] == 3
+    actions = [f for f in schema.fields if f.name.startswith("action/")]
+    assert [f.name for f in actions] == ["action/requested", "action/executed"]
+    assert all(f.components == ACTION_COMPONENTS for f in actions)
+    assert not [f.name for f in schema.fields if any(w in f.name for w in ("fire", "target", "engage", "weapon"))]
+
+    # bounded multi-chunk writing; chunking is storage only
+    sizes = [len(c["episode/id"]) for c in reader.iter_chunks()]
+    assert entry["chunks"] == len(sizes) > 1
+    assert max(sizes) <= 16 and all(s == 16 for s in sizes[:-1])
+    assert sum(sizes) == entry["records"]
+    _, _, _, tiny = cell.record("tiny-chunks", chunk_steps=5)
+    assert all(len(c["episode/id"]) <= 5 for c in tiny.iter_chunks())
+    np.testing.assert_array_equal(tiny.read_all()["action/executed"], data["action/executed"])
+
+    # recording off: no evidence in the trace and the identical run
+    final0, traj0 = _rollout(cell.env, cell.pol, cell.key, record=False)
+    assert "evidence" not in traj0
+    for name in ("pos", "fuel", "action", "alive", "reached", "done"):
+        np.testing.assert_array_equal(np.asarray(traj0[name]), np.asarray(traj[name]))
+    jax.tree.map(np.testing.assert_array_equal, final0, final)
 
 
 # --- requested vs executed, CBF ------------------------------------------------
 
 
-def test_no_cbf_requested_equals_executed_and_feasible(cell):
-    data = cell.off[3].read_all()
-    np.testing.assert_array_equal(data["action/requested"], data["action/executed"])
-    assert data["cbf/feasible"].all() and not data["cbf/intervention_l2"].any()
-
-
-def test_cbf_on_records_requested_executed_and_exact_intervention(cell):
-    final, traj, entry, reader = cell.on
+def test_action_filters_and_terminal_steps_are_recorded_faithfully(cell):
+    final, traj, _, reader = cell.on
     data = reader.read_all()
-    done = np.asarray(traj["done"])
     for w, rows in enumerate(_per_world(data)):
         np.testing.assert_array_equal(data["action/executed"][rows], np.asarray(traj["action"])[w, : len(rows)])
         np.testing.assert_array_equal(
@@ -157,13 +193,11 @@ def test_cbf_on_records_requested_executed_and_exact_intervention(cell):
     )
     np.testing.assert_allclose(data["cbf/intervention_l2"], want, rtol=1e-5, atol=1e-6)
     assert np.abs(data["action/executed"]).max() <= 1.0 + 1e-6
-    assert done.shape[0] == N_WORLDS
 
-
-def test_a_modifying_filter_separates_requested_from_executed(cell):
+    # a filter that certainly modifies separates requested from executed
     n = cell.cfg.n_blue
     halve = lambda state, obs, a: (0.5 * a, jnp.ones((n,), dtype=bool))  # noqa: E731
-    final, traj, entry, reader = cell.record("halved", afilter=halve)
+    _, traj, _, reader = cell.record("halved", afilter=halve)
     data = reader.read_all()
     np.testing.assert_allclose(data["action/executed"], 0.5 * data["action/requested"], atol=1e-7)
     np.testing.assert_allclose(
@@ -173,98 +207,9 @@ def test_a_modifying_filter_separates_requested_from_executed(cell):
     np.testing.assert_array_equal(np.asarray(traj["action"]), np.asarray(traj["action_executed"]))
     assert not np.array_equal(np.asarray(traj["action_requested"]), np.asarray(traj["action"]))
 
-
-# --- ordering, chunks ---------------------------------------------------------
-
-
-def test_exact_episode_and_step_ordering(cell):
-    data = cell.off[3].read_all()
-    assert len(_per_world(data)) == N_WORLDS
-    for w, rows in enumerate(_per_world(data)):
-        assert (data["episode/id"][rows] == w).all()
-        np.testing.assert_array_equal(data["step/index"][rows], np.arange(len(rows)))
-        assert data["status/reset"][rows][0] and not data["status/reset"][rows][1:].any()
-
-
-def test_bounded_multi_chunk_writing(cell):
-    _, _, entry, reader = cell.off
-    sizes = [len(c["episode/id"]) for c in reader.iter_chunks()]
-    assert entry["chunks"] == len(sizes) > 1
-    assert max(sizes) <= 16 and all(s == 16 for s in sizes[:-1])
-    assert sum(sizes) == entry["records"]
-
-
-def test_a_small_chunk_bound_is_respected(cell):
-    _, _, entry, reader = cell.record("tiny-chunks", chunk_steps=5)
-    assert all(len(c["episode/id"]) <= 5 for c in reader.iter_chunks())
-    ref = cell.off[3].read_all()
-    got = reader.read_all()
-    np.testing.assert_array_equal(got["action/executed"], ref["action/executed"])  # chunking is storage only
-
-
-# --- resource fields and outcomes --------------------------------------------
-
-
-def test_resource_schema_fields_follow_the_world(cell):
-    names = set(cell.off[3].metadata.schema.field_map)
-    l1 = cell.resource_name == "l1-endurance"
-    for name in ("resource/observation", "resource/reserve_fuel", "resource/diversion_pos", "privileged/burn_multiplier"):
-        assert (name in names) == l1
-    assert {"resource/outcome", "resource/diverted", "reward/diverted", "extension/route"} <= names
-
-
-def test_l1_resource_values_and_privileged_latent_stay_out_of_actor_inputs(cell):
-    if cell.resource_name != "l1-endurance":
-        pytest.skip("L1 only")
-    final, traj, _, reader = cell.off
-    data = reader.read_all()
-    base = 14 if cell.cfg.obs_edge_features else 10
-    assert data["observation/ego"].shape[-1] == base
-    assert data["resource/observation"].shape[-1] == cell.cfg.resource.observation_dim
-    # the actor input is ego ++ resource block; check it against a fresh reset at step 0
-    k0 = jax.random.split(jax.random.split(cell.key, N_WORLDS)[0])[0]
-    _, obs0 = cell.env.reset(k0)
-    rows = _per_world(data)[0]
-    actor_in = np.concatenate([data["observation/ego"][rows[0]], data["resource/observation"][rows[0]]], axis=-1)
-    np.testing.assert_allclose(actor_in, np.asarray(obs0.ego), atol=1e-6)
-    # privileged: audited, namespaced, and not present inside any observation block
-    spec = cell.off[3].metadata.schema.field_map["privileged/burn_multiplier"]
-    assert "never an actor input" in spec.description
-    burn = np.asarray(traj["burn_multiplier"])[:, 0]
-    for w, rows in enumerate(_per_world(data)):
-        np.testing.assert_array_equal(data["privileged/burn_multiplier"][rows][:, 0], np.full(len(rows), burn[w, 0]))
-    np.testing.assert_array_equal(
-        data["resource/outcome"], np.concatenate(
-            [np.asarray(traj["outcome"])[w, : len(r)] for w, r in enumerate(_per_world(data))]
-        ),
-    )
-
-
-def test_outcomes_and_termination_causes_agree(cell):
-    data = cell.off[3].read_all()
-    for rows in _per_world(data):
-        final_outcome = data["resource/outcome"][rows][-1]
-        ever = (data["status/termination_cause"][rows] != 0).any(axis=0)
-        np.testing.assert_array_equal(ever, final_outcome != 0)
-        # one nonzero cause per agent per episode (also enforced by the reader)
-        assert ((data["status/termination_cause"][rows] != 0).sum(axis=0) <= 1).all()
-
-
-def test_constraint_cost_matches_the_environment_cost_channel(cell):
-    from naigos.rl.reward import constraint_cost
-
-    final, traj, _, reader = cell.off
-    data = reader.read_all()
-    want = np.concatenate([
-        np.asarray(constraint_cost(jax.tree.map(lambda x: x[w], traj["terms"])))[: len(r)]
-        for w, r in enumerate(_per_world(data))
-    ])
-    np.testing.assert_array_equal(data["constraint_cost/aircraft_loss"], want)
-
-
-def test_a_dive_terminates_once_and_frozen_steps_are_not_recorded(cell):
+    # a dive terminates each agent once and frozen steps are not recorded
     dive = lambda obs, k: jnp.tile(jnp.array([0.0, -1.0, 0.6]), (cell.cfg.n_blue, 1))  # noqa: E731
-    final, traj = _rollout(cell.env, dive, cell.key)
+    _, traj = _rollout(cell.env, dive, cell.key)
     ev = traj.pop("evidence")
     entry = trec.record_rollouts(
         _rec(cell.tmp / "dive"), cell.env, ev, label="dive", seed=2, policy=cell.identity
@@ -277,15 +222,42 @@ def test_a_dive_terminates_once_and_frozen_steps_are_not_recorded(cell):
         assert not (c[-1] == 0).all()  # the world ended on a terminal step, nothing frozen after it
 
 
-# --- recurrent memory ---------------------------------------------------------
+# --- resource fields and outcomes --------------------------------------------
 
 
-def test_recurrent_memory_is_carried_and_reset_only_for_gru(cell):
-    schema = cell.off[3].metadata.schema.field_map
+def test_resource_and_memory_fields_follow_the_world_and_policy(cell):
+    final, traj, _, reader = cell.off
+    schema = reader.metadata.schema.field_map
+    data = reader.read_all()
+    l1 = cell.resource_name == "l1-endurance"
+    for name in ("resource/observation", "resource/reserve_fuel", "resource/diversion_pos", "privileged/burn_multiplier"):
+        assert (name in schema) == l1
+    assert {"resource/outcome", "resource/diverted", "reward/diverted", "extension/route"} <= set(schema)
+
+    if l1:
+        base = 14 if cell.cfg.obs_edge_features else 10
+        assert data["observation/ego"].shape[-1] == base
+        assert data["resource/observation"].shape[-1] == cell.cfg.resource.observation_dim
+        # the actor input is ego ++ resource block; check it against a fresh reset at step 0
+        k0 = jax.random.split(jax.random.split(cell.key, N_WORLDS)[0])[0]
+        _, obs0 = cell.env.reset(k0)
+        rows = _per_world(data)[0]
+        actor_in = np.concatenate([data["observation/ego"][rows[0]], data["resource/observation"][rows[0]]], axis=-1)
+        np.testing.assert_allclose(actor_in, np.asarray(obs0.ego), atol=1e-6)
+        # privileged: audited, namespaced, and not present inside any observation block
+        assert "never an actor input" in schema["privileged/burn_multiplier"].description
+        burn = np.asarray(traj["burn_multiplier"])[:, 0]
+        for w, rows in enumerate(_per_world(data)):
+            np.testing.assert_array_equal(data["privileged/burn_multiplier"][rows][:, 0], np.full(len(rows), burn[w, 0]))
+        np.testing.assert_array_equal(
+            data["resource/outcome"], np.concatenate(
+                [np.asarray(traj["outcome"])[w, : len(r)] for w, r in enumerate(_per_world(data))]
+            ),
+        )
+
     if not cell.recurrent:
         assert not any(n.startswith("extension/memory") for n in schema)
         return
-    data = cell.off[3].read_all()
     for rows in _per_world(data):
         before, after, reset = (data[f"extension/memory_{k}"][rows] for k in ("before", "after", "reset"))
         assert not before[0].any()  # fresh sortie
@@ -293,6 +265,9 @@ def test_recurrent_memory_is_carried_and_reset_only_for_gru(cell):
         assert after[:-1][~reset[:-1]].any()  # a live GRU actually holds state
         assert reset[-1].any()  # the episode-ending step zeroed it
         np.testing.assert_array_equal(reset, ~after.any(axis=-1))
+
+
+# --- recurrent memory ---------------------------------------------------------
 
 
 def test_requested_actions_reconstruct_from_checkpointed_params_and_recorded_inputs(cell, tmp_path):
@@ -385,28 +360,7 @@ def test_index_is_atomic_and_never_downgrades_a_finalized_dataset(cell, tmp_path
         trec.update_index(index, [{**entry, "complete": False, "content_sha256": None}])
 
 
-# --- no new action dimensions / offensive controls -----------------------------
-
-
-def test_schema_adds_no_action_dimension_or_offensive_control(cell):
-    schema = cell.off[3].metadata.schema
-    assert schema.dimension_map["action"] == 3
-    actions = [f for f in schema.fields if f.name.startswith("action/")]
-    assert [f.name for f in actions] == ["action/requested", "action/executed"]
-    assert all(f.components == ACTION_COMPONENTS for f in actions)
-    assert not [f.name for f in schema.fields if any(w in f.name for w in ("fire", "target", "engage", "weapon"))]
-
-
 # --- default-off equivalence ----------------------------------------------------
-
-
-def test_default_trace_has_no_evidence_and_matches_the_recorded_run(cell):
-    final0, traj0 = _rollout(cell.env, cell.pol, cell.key, record=False)
-    assert "evidence" not in traj0
-    final1, traj1, _, _ = cell.off
-    for name in ("pos", "fuel", "action", "alive", "reached", "done"):
-        np.testing.assert_array_equal(np.asarray(traj0[name]), np.asarray(traj1[name]))
-    jax.tree.map(np.testing.assert_array_equal, final0, final1)
 
 
 def test_evaluate_metrics_are_identical_with_and_without_recording(cell, tmp_path):
@@ -510,33 +464,30 @@ def _ev(done=False, alive=True, reached=False, diverted=False, t=1, b=1):
             "done": np.full((t,), done)}
 
 
-@pytest.mark.parametrize("raw,alive,reached,expected", [
-    (dict(shotdown=1), False, False, "shot_down"),
-    (dict(terrain_violation=1), False, False, "terrain"),
-    (dict(bounds_violation=1), False, False, "out_of_bounds"),
-    (dict(arrived=1), True, True, "reached"),
-    (dict(shotdown=1, terrain_violation=1, bounds_violation=1), False, False, "terrain"),
-    (dict(shotdown=1, bounds_violation=1), False, False, "out_of_bounds"),
-    (dict(shotdown=1, arrived=1), False, True, "shot_down"),
-    (dict(terrain_violation=1, arrived=1), False, True, "terrain"),
-])
-def test_simultaneous_raw_events_have_one_primary_cause(raw, alive, reached, expected):
-    got = trec.termination_causes(_terms(**raw), _ev(alive=alive, reached=reached), resource_enabled=True)
-    assert got.item() == CAUSE[expected]
+def test_termination_causes_have_one_primary_cause_and_never_repeat():
+    for raw, alive, reached, expected in [
+        (dict(shotdown=1), False, False, "shot_down"),
+        (dict(terrain_violation=1), False, False, "terrain"),
+        (dict(bounds_violation=1), False, False, "out_of_bounds"),
+        (dict(arrived=1), True, True, "reached"),
+        (dict(shotdown=1, terrain_violation=1, bounds_violation=1), False, False, "terrain"),
+        (dict(shotdown=1, bounds_violation=1), False, False, "out_of_bounds"),
+        (dict(shotdown=1, arrived=1), False, True, "shot_down"),
+        (dict(terrain_violation=1, arrived=1), False, True, "terrain"),
+    ]:
+        got = trec.termination_causes(_terms(**raw), _ev(alive=alive, reached=reached), resource_enabled=True)
+        assert got.item() == CAUSE[expected], raw
 
-
-def test_fuel_exhaustion_is_terminal_only_under_l1_and_loses_to_physical_losses():
+    # fuel exhaustion is terminal only under L1 and loses to physical losses
     t, e = _terms(out_of_fuel=1), _ev(alive=False)
     assert trec.termination_causes(t, e, resource_enabled=True).item() == CAUSE["out_of_fuel"]
     assert trec.termination_causes(t, _ev(alive=True), resource_enabled=False).item() == 0  # baseline-v0: a cost
     both = _terms(out_of_fuel=1, shotdown=1)
     assert trec.termination_causes(both, e, resource_enabled=True).item() == CAUSE["shot_down"]
 
-
-def test_diversion_timeout_and_frozen_steps():
+    # diversion, timeout and frozen steps
     assert trec.termination_causes(_terms(diverted=1), _ev(diverted=True), True).item() == trec.CAUSE_DIVERTED
-    active = _ev(done=True)
-    assert trec.termination_causes(_terms(), active, True).item() == CAUSE["timeout"]
+    assert trec.termination_causes(_terms(), _ev(done=True), True).item() == CAUSE["timeout"]
     assert trec.termination_causes(_terms(), _ev(done=False), True).item() == 0  # not the last step
     for frozen in (_ev(done=True, alive=False), _ev(done=True, reached=True), _ev(done=True, diverted=True)):
         assert trec.termination_causes(_terms(), frozen, True).item() == 0  # no repeated outcome
@@ -572,13 +523,22 @@ def test_trajectory_package_stays_framework_neutral():
                 assert m.split(".")[0] in allowed, f"{path.name} imports {m}"
 
 
-def test_recording_config_is_off_by_default_and_validates():
+def test_recording_is_opt_in_validated_and_off_by_default():
+    import argparse
+
     assert trec.RecordingConfig().enabled is False and not trec.is_recording(None)
     with pytest.raises(trec.RecordingError):
         trec.RecordingConfig(chunk_steps=0)
     with pytest.raises(trec.RecordingError):
         trec.RecordingConfig(enabled=True).resolved(None)
     assert TrainConfig().recording is None
+
+    p = argparse.ArgumentParser()
+    trec.add_cli_args(p)
+    assert trec.config_from_args(p.parse_args([])) is None
+    cfg = trec.config_from_args(p.parse_args(["--record-trajectories", "--record-chunk-steps", "32"]))
+    assert cfg.enabled and cfg.root is None and cfg.chunk_steps == 32
+    assert trec.config_from_args(p.parse_args(["--record-trajectories", "/x"])).root == "/x"
 
 
 def test_make_train_without_record_returns_three_values():
@@ -670,14 +630,3 @@ def test_pipeline_evaluation_records_the_candidate(tmp_path):
     assert plain["candidate"] == rec["candidate"] and plain["baselines"] == rec["baselines"]
     index = json.loads((tmp_path / "idx.json").read_text())["datasets"]
     assert [d["label"] for d in index] == ["pipeline-candidate"]
-
-
-def test_cli_flags_are_opt_in():
-    import argparse
-
-    p = argparse.ArgumentParser()
-    trec.add_cli_args(p)
-    assert trec.config_from_args(p.parse_args([])) is None
-    cfg = trec.config_from_args(p.parse_args(["--record-trajectories", "--record-chunk-steps", "32"]))
-    assert cfg.enabled and cfg.root is None and cfg.chunk_steps == 32
-    assert trec.config_from_args(p.parse_args(["--record-trajectories", "/x"])).root == "/x"

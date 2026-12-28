@@ -21,9 +21,8 @@ def _outcome(**flags):
     return int(R.outcome_update(jnp.zeros((1,), jnp.uint8), *args)[0])
 
 
-@pytest.mark.parametrize(
-    "flags, expected",
-    [
+def test_simultaneous_events_resolve_by_documented_precedence():
+    for flags, expected in (
         ({"shot": 1, "terrain": 1, "bounds": 1, "dry": 1}, R.OUTCOME_SHOTDOWN),
         ({"shot": 1, "building": 1, "terrain": 1}, R.OUTCOME_SHOTDOWN),
         ({"building": 1, "terrain": 1, "bounds": 1}, R.OUTCOME_BUILDING),
@@ -34,10 +33,8 @@ def _outcome(**flags):
         ({"diverted": 1, "timeout": 1}, R.OUTCOME_DIVERTED),
         ({"timeout": 1}, R.OUTCOME_TIMEOUT),
         ({}, R.OUTCOME_ONGOING),
-    ],
-)
-def test_simultaneous_events_resolve_by_documented_precedence(flags, expected):
-    assert _outcome(**flags) == expected
+    ):
+        assert _outcome(**flags) == expected, flags
 
 
 def test_first_outcome_is_never_overwritten():

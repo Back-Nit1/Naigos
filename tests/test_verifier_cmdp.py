@@ -32,15 +32,23 @@ def _trace(seed=0, cfg=CFG):
     return final, out, cfg
 
 
-@pytest.mark.parametrize("seed", [0, 1, 2])
-def test_verifier_agrees_with_the_env(seed):
-    final, traj, cfg = _trace(seed)
-    rep = verifier.verify_trace(
-        cfg, np.asarray(final.hmap), traj,
-        np.asarray(final.threats.kind), np.asarray(final.threats.active),
-    )
-    assert rep.ok, str(rep)
-    assert rep.max_pd_error < 1e-3, f"detection probability drifted: {rep.max_pd_error}"
+def test_verifier_agrees_with_the_env_and_counts_only_terminal_violations():
+    """The cost channel must match reward.constraint_cost, which is terminal-only:
+    envelope dwell is observed and reported but never summed into total_cost."""
+    dwell_steps = 0
+    for seed in (0, 1, 2):
+        final, traj, cfg = _trace(seed)
+        rep = verifier.verify_trace(
+            cfg, np.asarray(final.hmap), traj,
+            np.asarray(final.threats.kind), np.asarray(final.threats.active),
+        )
+        assert rep.ok, (seed, str(rep))
+        assert rep.max_pd_error < 1e-3, f"seed {seed}: detection probability drifted: {rep.max_pd_error}"
+        assert rep.total_cost == pytest.approx(
+            rep.shootdowns + rep.terrain_violations + rep.bounds_violations
+        ), seed
+        dwell_steps += rep.envelope_dwell_steps
+    assert dwell_steps > 0, "no dwell in any trace: the exclusion above proves nothing"
 
 
 def test_verifier_reports_no_shootdown_without_a_firing_solution():
@@ -70,38 +78,7 @@ def test_verifier_is_pure_numpy():
     src = inspect.getsource(verifier)
     assert "import jax" not in src
     assert "jax.numpy" not in src
-
-
-def test_cost_channel_counts_every_hard_violation():
-    final, traj, cfg = _trace(1)
-    rep = verifier.verify_trace(
-        cfg, np.asarray(final.hmap), traj,
-        np.asarray(final.threats.kind), np.asarray(final.threats.active),
-    )
-    # must match reward.constraint_cost, which is terminal-only
-    assert rep.total_cost == pytest.approx(
-        rep.shootdowns + rep.terrain_violations + rep.bounds_violations
-    )
-
-
-def test_verifier_cost_channel_matches_the_optimised_one():
-    """If these drift apart the verifier is checking a different constraint from
-    the one PPO-Lagrangian is pricing."""
-    import inspect
-
-    from naigos.env.flight_env import RewardTerms
-    from naigos.rl import reward
-
-    # behavioural, not textual: the docstring legitimately explains why
-    # envelope_dwell was REMOVED from the channel.
-    import jax.numpy as jnp
-
-    zero = {f: jnp.zeros(1) for f in RewardTerms._fields}
-    dwell_only = reward.constraint_cost(RewardTerms(**{**zero, "envelope_dwell": jnp.ones(1)}))
-    assert float(dwell_only[0]) == 0.0
-
-    src = inspect.getsource(verifier.verify_trace)
-    assert "shoot + terr + bounds)" in src, "verifier must not sum dwell into total_cost"
+    assert "from ..env import resource" not in src
 
 
 def test_bilinear_sampler_matches_the_jax_one():

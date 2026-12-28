@@ -55,7 +55,7 @@ def test_flag_off_rollout_matches_the_grid_extent_env():
     np.testing.assert_allclose(np.asarray(traj["terms"].edge_proximity.sum(0)), [0.0, 0.0, 4.340307, 0.0], rtol=1e-5)
 
 
-def test_flag_on_boxes_are_valid_and_varied():
+def test_flag_on_boxes_are_valid_varied_and_contain_starts_and_objectives():
     st = _resets(ON)
     b = np.asarray(st.bounds, dtype=np.float64)
     x0, x1, y0, y1 = b.T
@@ -74,15 +74,6 @@ def test_flag_on_boxes_are_valid_and_varied():
     assert w.std() > 5_000.0 and aspect.std() > 0.1 and x0.std() > 1_000.0
     assert not np.any(np.all(b == [0.0, EX, 0.0, EY], axis=-1))
 
-
-def _inside(xy, bounds):
-    b = np.asarray(bounds)[:, None, :]
-    x, y = np.asarray(xy)[..., 0], np.asarray(xy)[..., 1]
-    return (x >= b[..., 0]) & (x <= b[..., 1]) & (y >= b[..., 2]) & (y <= b[..., 3])
-
-
-def test_flag_on_starts_and_objectives_inside_the_box():
-    st = _resets(ON)
     assert np.all(_inside(st.air.pos[..., :2], st.bounds))
     assert np.all(_inside(st.objective[..., :2], st.bounds))
     # the start/objective inset is relative to the box, not the grid
@@ -90,6 +81,12 @@ def test_flag_on_starts_and_objectives_inside_the_box():
     w = b[:, 1] - b[:, 0]
     np.testing.assert_allclose(np.asarray(st.air.pos[:, 0, 0]), b[:, 0] + ON.spawn_inset_frac * w, rtol=1e-5)
     np.testing.assert_allclose(np.asarray(st.objective[:, 0, 0]), b[:, 0] + (1 - ON.spawn_inset_frac) * w, rtol=1e-5)
+
+
+def _inside(xy, bounds):
+    b = np.asarray(bounds)[:, None, :]
+    x, y = np.asarray(xy)[..., 0], np.asarray(xy)[..., 1]
+    return (x >= b[..., 0]) & (x <= b[..., 1]) & (y >= b[..., 2]) & (y <= b[..., 3])
 
 
 def test_respawn_stays_inside_the_box():

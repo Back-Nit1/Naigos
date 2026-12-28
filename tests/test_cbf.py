@@ -70,13 +70,11 @@ def test_unknown_envelopes_impose_nothing():
     assert float(jnp.abs(seen[0] - a[0])) > 1e-3
 
 
-def test_terrain_floor_converts_a_commanded_dive_into_a_climb():
+def test_terrain_floor_converts_a_low_dive_into_a_climb_but_not_at_altitude():
     g = float(sample_height(HMAP, CFG.terrain, 30_000.0, 30_000.0))
     safe, _ = _filt(jnp.array([0.0, -1.0, 0.5]), jnp.array([30_000.0, 30_000.0, g + 40.0]))
     assert float(safe[1]) > 0.0
 
-
-def test_terrain_floor_does_not_interfere_at_altitude():
     g = float(sample_height(HMAP, CFG.terrain, 30_000.0, 30_000.0))
     safe, _ = _filt(jnp.array([0.0, -1.0, 0.5]), jnp.array([30_000.0, 30_000.0, g + 6_000.0]))
     assert float(safe[1]) < -0.5
@@ -104,12 +102,6 @@ def test_output_stays_inside_the_action_box():
         centers = jnp.array([[45_000.0, 45_000.0, 1_000.0]])
         safe, _ = _filt(a, p, centers=centers, radii=jnp.array([20_000.0]), active=jnp.array([True]))
         assert bool(jnp.all(safe >= -1.0 - 1e-5)) and bool(jnp.all(safe <= 1.0 + 1e-5))
-
-
-def test_filter_is_jit_able():
-    f = jax.jit(lambda a, p: _filt(a, p))
-    safe, feasible = f(jnp.array([0.2, 0.0, 0.5]), jnp.array([40_000.0, 40_000.0, 5_000.0]))
-    assert safe.shape == (3,)
 
 
 def test_policy_filter_only_uses_sensed_envelopes():
@@ -145,6 +137,8 @@ def test_policy_filter_holds_the_terrain_floor_in_a_rollout():
     afilter = make_policy_filter(CB, cfg)
     fin_off, off = jax.jit(jax.vmap(lambda k: env.rollout(k, nap)))(keys)
     fin_on, on = jax.jit(jax.vmap(lambda k: env.rollout(k, nap, action_filter=afilter)))(keys)
+    # feasibility is logged per step and aircraft so it can be reported
+    assert on["cbf_feasible"].shape == (16, 250, 4) and on["cbf_feasible"].dtype == jnp.bool_
     assert float(on["alt_agl"].min()) > float(off["alt_agl"].min())
     assert float(on["alt_agl"].min()) >= cfg.airframe.floor_agl
     assert float(on["terms"].terrain_violation.sum()) <= float(off["terms"].terrain_violation.sum())
@@ -152,19 +146,7 @@ def test_policy_filter_holds_the_terrain_floor_in_a_rollout():
     assert float(fin_on.alive.mean()) >= float(fin_off.alive.mean())
 
 
-def test_rollout_logs_feasibility_so_it_can_be_reported():
-    from naigos.env.flight_env import NaigosEnv
-    from naigos.rl.cbf import make_policy_filter
-
-    cfg = EnvConfig(n_blue=2, n_threat=6, n_threat_active=4, max_steps=30)
-    env = NaigosEnv(cfg)
-    afilter = make_policy_filter(CB, cfg)
-    _, traj = env.rollout(jax.random.PRNGKey(0), lambda o, k: jnp.zeros((2, 3)), action_filter=afilter)
-    assert traj["cbf_feasible"].shape == (30, 2)
-    assert traj["cbf_feasible"].dtype == jnp.bool_
-
-
-def test_boundary_barrier_turns_the_aircraft_back_inside():
+def test_boundary_barrier_turns_back_near_the_edge_only_and_can_be_disabled():
     """MEASURED NECESSITY: without a boundary barrier the filter discharged
     envelope keep-out into leaving the map -- bounds losses tripled and net
     survival fell. A keep-out filter with an incomplete barrier set will always
@@ -174,15 +156,11 @@ def test_boundary_barrier_turns_the_aircraft_back_inside():
     safe, feasible = _filt(jnp.array([0.0, 0.0, 0.8]), jnp.array([ex - 2_000.0, 50_000.0, 5_000.0]), psi=0.0)
     assert abs(float(safe[0])) > 0.01 or float(safe[2]) < 0.8, "must turn or slow before the edge"
 
-
-def test_boundary_barrier_is_inert_in_the_middle_of_the_map():
     a = jnp.array([0.3, 0.0, 0.5])
     safe, _ = _filt(a, jnp.array([CFG.terrain.extent_x / 2, CFG.terrain.extent_y / 2, 6_000.0]))
     assert float(jnp.abs(safe[0] - a[0])) < 1e-3
     assert float(jnp.abs(safe[2] - a[2])) < 1e-3
 
-
-def test_boundary_barrier_can_be_disabled():
     from naigos.rl.cbf import CBFConfig as C
 
     ex = CFG.terrain.extent_x

@@ -149,38 +149,27 @@ def test_a_resumed_run_reports_the_same_metrics_where_it_can(runs):
             assert ref[key] == pytest.approx(b[it][key], abs=0.0, rel=0.0), (it, key)
 
 
-def test_the_resumed_run_continues_from_the_next_iteration(runs):
+def test_a_resumed_run_continues_the_history_and_says_it_was_resumed(runs):
+    """`history.json` is rewritten from memory at every eval boundary, so a resume
+    that started with an empty list would silently discard the first half of the
+    curve. The output must also say it was resumed, and from where."""
     iters = [r["iter"] for r in runs["resumed_history"]]
     assert iters == sorted(iters), "a resumed history must stay monotonic"
     assert iters[-1] == ITERATIONS
     assert rm.checkpoint_iteration(runs["resumed_ckpt"]) == INTERRUPT_AT
 
-
-def test_resuming_carries_the_earlier_history_rather_than_truncating_it(runs):
-    """`history.json` is rewritten from memory at every eval boundary. A resume
-    that started with an empty list would silently discard the first half of the
-    curve while leaving a file that looks complete."""
     a = [r["iter"] for r in runs["straight_history"]]
     b = [r["iter"] for r in runs["resumed_history"]]
     assert a == b
 
-
-# --- what the resumed run says about itself ----------------------------------
-
-
-def test_resumed_output_is_marked_as_resumed(runs):
     perf = rm.summarize_run(runs["broken_dir"])
     assert perf["resumed"] is True
     assert perf["resumed_from_iteration"] == INTERRUPT_AT
     rows = [r for r in runs["resumed_history"] if r["iter"] > INTERRUPT_AT]
     assert rows and all(r["resumed_from_iteration"] == INTERRUPT_AT for r in rows)
 
-
-def test_an_uninterrupted_run_is_not_marked_as_resumed(runs):
     assert rm.summarize_run(runs["straight_dir"])["resumed"] is False
 
-
-def test_the_resume_chain_records_every_continuation(runs):
     blob = ck.load(runs["broken_dir"] / f"ckpt_{ITERATIONS:06d}")
     chain = blob["recovery"]["resumed_from"]
     assert len(chain) == 1
@@ -188,10 +177,15 @@ def test_the_resume_chain_records_every_continuation(runs):
     assert chain[0]["checkpoint"] == f"ckpt_{INTERRUPT_AT:06d}"
 
 
+# --- what the resumed run says about itself ----------------------------------
+
+
 # --- what is actually in a checkpoint ----------------------------------------
 
 
 def test_a_checkpoint_carries_the_complete_recovery_state(runs):
+    """Full recovery state, the actor where `demo/replay.py` and `demo/live.py`
+    look for it, and numpy (not device) arrays."""
     blob = ck.load(runs["resumed_ckpt"])
     rec = blob["recovery"]
     for key in ck.REQUIRED_RECOVERY_KEYS:
@@ -204,21 +198,11 @@ def test_a_checkpoint_carries_the_complete_recovery_state(runs):
     assert rec["survival_w"] is not None and rec["efficiency_w"] is not None
     assert rec["history"]
 
-
-def test_the_checkpoint_still_holds_the_policy_where_the_demo_looks_for_it(runs):
-    """`naigos/demo/replay.py` and `naigos/demo/live.py` read
-    `checkpoint.load(path)["actor"]`. Adding recovery state must not move it."""
-    blob = ck.load(runs["resumed_ckpt"])
     assert "actor" in blob and "critic" in blob
     assert blob["iter"] == INTERRUPT_AT
     assert isinstance(blob["env_cfg"], dict)
     assert blob["env_cfg"]["n_blue"] == ENV.n_blue
 
-
-def test_the_checkpoint_holds_no_device_handles(runs):
-    """Pickling a live JAX array ties the file to the machine that wrote it.
-    Everything is pulled back to numpy first."""
-    blob = ck.load(runs["resumed_ckpt"])
     for leaf in jax.tree.leaves(blob["recovery"]["actor_params"]):
         assert isinstance(leaf, np.ndarray)
 
@@ -346,7 +330,7 @@ def _decision_rows(history):
     return [r for r in history if "curriculum_reason" in r]
 
 
-def test_every_curriculum_row_carries_its_full_audit(runs):
+def test_every_curriculum_row_carries_its_full_audit_and_is_json_serializable(runs):
     rows = _curriculum_rows(runs["straight_history"])
     assert rows, "no curriculum telemetry was recorded at all"
     for r in rows:
@@ -367,11 +351,6 @@ def test_every_curriculum_row_carries_its_full_audit(runs):
             "a row's red_level is the level its metrics were measured at"
         )
 
-
-def test_the_history_is_json_serializable_with_the_curriculum_state_in_it(runs):
-    """`history.json` is written with `json.dumps`. A tuple, a numpy scalar or a
-    None-shaped surprise in the curriculum state would kill the run at an eval
-    boundary, after the expensive part."""
     on_disk = json.loads((Path(runs["straight_dir"]) / rm.HISTORY_FILENAME).read_text())
     assert json.loads(json.dumps(on_disk)) == on_disk
     assert _curriculum_rows(on_disk)

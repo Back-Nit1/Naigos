@@ -5,7 +5,6 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -203,7 +202,7 @@ def test_metadata_corruption_is_detected_even_while_partial(tmp_path):
         validate_dataset(root, allow_partial=True)
 
 
-def test_unknown_format_and_schema_versions_fail_closed():
+def test_unknown_format_and_schema_versions_fail_closed(tmp_path):
     document = _metadata().to_dict()
     future_format = copy.deepcopy(document)
     future_format["format_version"] = "2.0.0"
@@ -215,14 +214,11 @@ def test_unknown_format_and_schema_versions_fail_closed():
     with pytest.raises(UnsupportedVersionError, match="schema version"):
         DatasetMetadata.from_dict(future_schema)
 
-
-def test_on_disk_unknown_version_is_reported_as_a_migration_issue(tmp_path):
+    # on disk it is reported as a version problem, not as corruption
     root = tmp_path / "future"
     root.mkdir()
     (root / "chunks").mkdir()
-    document = _metadata().to_dict()
-    document["format_version"] = "2.0.0"
-    payload = canonical_json_bytes(document)
+    payload = canonical_json_bytes(future_format)
     (root / "metadata.json").write_bytes(payload)
     (root / "metadata.commit.json").write_bytes(canonical_json_bytes({
         "file": "metadata.json",
@@ -390,13 +386,3 @@ def test_schema_enforces_action_contract_dtypes_and_intervention():
             field["components"].append("fourth_axis")
     with pytest.raises(SchemaError, match="exactly 3"):
         TrajectorySchema.from_dict(document)
-
-
-def test_schema_and_validation_modules_do_not_import_jax():
-    import naigos.trajectory.io as trajectory_io
-    import naigos.trajectory.schema as trajectory_schema
-
-    for module in (trajectory_io, trajectory_schema):
-        source = Path(module.__file__).read_text()
-        assert "import jax" not in source
-        assert "from jax" not in source

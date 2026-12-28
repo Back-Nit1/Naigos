@@ -67,15 +67,29 @@ def test_one_writer_per_candidate(store):
     first = mgr.acquire(KEY, "train-worker-a")
     with pytest.raises(leases.LeaseHeld):
         mgr.acquire(KEY, "train-worker-b")
+
+    clock.advance(seconds=30)
+    mgr.heartbeat(first, call_id="fc-a", note="ok")
+    rec = store.get(KEY)
+    assert rec["call_id"] == "fc-a" and rec["note"] == "ok"
+    assert rec["heartbeat_utc"] != first.acquired_utc
+    # a wrong token can neither replace nor delete
+    assert store.replace(KEY, {**rec, "owner": "intruder"}, expected_token="wrong") is False
+    store.delete(KEY, expected_token="wrong")
+    assert store.get(KEY)["token"] == first.token
+
     mgr.release(first)
+    assert store.get(KEY) is None
     second = mgr.acquire(KEY, "train-worker-b")
     assert second.token != first.token
 
 
 def test_concurrent_acquire_admits_exactly_one(store):
+    """A loser that saw a half-written ("unreadable") lease would raise something other
+    than LeaseHeld, and so be missing from the count of losers."""
     mgr = leases.LeaseManager(store, now=Clock())
     winners, losers = [], []
-    barrier = threading.Barrier(8)
+    barrier = threading.Barrier(16)
 
     def attempt(i):
         barrier.wait()
@@ -84,12 +98,12 @@ def test_concurrent_acquire_admits_exactly_one(store):
         except leases.LeaseHeld:
             losers.append(i)
 
-    threads = [threading.Thread(target=attempt, args=(i,)) for i in range(8)]
+    threads = [threading.Thread(target=attempt, args=(i,)) for i in range(16)]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
-    assert len(winners) == 1 and len(losers) == 7
+    assert len(winners) == 1 and len(losers) == 15
 
 
 def test_a_stale_lease_with_no_remote_answer_fails_closed(store):
@@ -103,11 +117,9 @@ def test_a_stale_lease_with_no_remote_answer_fails_closed(store):
     assert "Refusing to guess" in str(e.value)
     assert store.get(KEY)["token"] == held.token  # untouched
 
-
-def test_a_lease_that_never_recorded_a_call_is_ambiguous_when_stale(store):
-    clock = Clock()
-    mgr = leases.LeaseManager(store, now=clock)
-    mgr.acquire(KEY, "coordinator")  # died before spawning
+    # same when the holder died before ever spawning a call
+    mgr.force_clear(KEY)
+    mgr.acquire(KEY, "coordinator")
     clock.advance(hours=3)
     with pytest.raises(leases.LeaseAmbiguous, match="never recorded a call"):
         mgr.acquire(KEY, "coordinator-2")
@@ -145,14 +157,6 @@ def test_release_of_someone_elses_lease_is_a_noop(store):
     new = mgr.acquire(KEY, "b")
     mgr.release(old)
     assert store.get(KEY)["token"] == new.token
-
-
-def test_force_clear_is_the_operator_escape_hatch(store):
-    mgr = leases.LeaseManager(store, now=Clock())
-    held = mgr.acquire(KEY, "a")
-    removed = mgr.force_clear(KEY)
-    assert removed["token"] == held.token
-    assert store.get(KEY) is None
 
 
 def test_keep_alive_heartbeats_and_notices_a_lost_lease(tmp_path):
@@ -198,28 +202,25 @@ def _record(status=jobs.QUEUED, **kw):
     return jobs.update(rec, status=status, now=T0, **kw) if status != jobs.QUEUED else rec
 
 
-def test_worker_recorded_terminal_status_wins():
+def test_job_status_merges_the_worker_record_with_the_remote_state():
+    # a worker-recorded terminal status wins
     v = jobs.classify(_record(jobs.COMPLETED), remote_state="failed", now=T0)
     assert v["status"] == jobs.COMPLETED
 
-
-def test_upstream_terminal_overrides_a_live_record():
+    # an upstream terminal state overrides a live record
     v = jobs.classify(_record(jobs.RUNNING), remote_state="FunctionTimeoutError", now=T0)
     assert v["status"] == jobs.FAILED and "lost" in v["failure_reason"]
     v = jobs.classify(_record(jobs.RUNNING), remote_state="success", now=T0)
     assert v["status"] == jobs.FAILED and "not trusted" in v["failure_reason"]
 
-
-def test_stale_live_record_with_no_remote_answer_is_unknown():
+    # a stale live record with no remote answer is unknown
     v = jobs.classify(_record(jobs.RUNNING), now=T0 + timedelta(hours=2))
     assert v["status"] == jobs.UNKNOWN
     v = jobs.classify(_record(jobs.RUNNING), remote_state="running", now=T0 + timedelta(hours=2))
     assert v["status"] == jobs.RUNNING
 
-
-def test_queued_is_distinct_from_running():
+    # queued is distinct from running; Modal says "not finished" for both
     assert jobs.classify(_record(), remote_state="pending", now=T0)["status"] == jobs.QUEUED
-    # Modal's probe says "not finished" for both; the worker's own record decides.
     assert jobs.classify(_record(), remote_state="running", now=T0)["status"] == jobs.QUEUED
     assert jobs.classify(_record(jobs.RUNNING), remote_state="running", now=T0)["status"] == jobs.RUNNING
 
@@ -239,15 +240,11 @@ def test_job_updates_redact_and_append_events(tmp_path):
     assert len(many["events"]) == 50
 
 
-def test_status_vocabulary_is_the_documented_one():
-    assert set(jobs.STATUSES) >= {"scheduled", "queued", "running", "completed", "failed",
-                                  "skipped", "rejected", "inconclusive", "promoted"}
-
-
-def test_a_heartbeat_never_resurrects_a_cleared_lease(store):
+def test_force_clear_removes_a_lease_and_a_heartbeat_never_resurrects_it(store):
     mgr = leases.LeaseManager(store, now=Clock())
     held = mgr.acquire(KEY, "a")
-    mgr.force_clear(KEY)
+    removed = mgr.force_clear(KEY)  # the operator escape hatch
+    assert removed["token"] == held.token
     with pytest.raises(leases.LeaseLost):
         mgr.heartbeat(held)
     assert store.get(KEY) is None
@@ -255,26 +252,3 @@ def test_a_heartbeat_never_resurrects_a_cleared_lease(store):
     new = mgr.acquire(KEY, "b")
     assert store.replace(KEY, {**held.as_record()}, held.token) is False
     assert store.get(KEY)["token"] == new.token
-
-
-def test_a_concurrent_reader_never_sees_a_half_written_lease(tmp_path):
-    store = leases.FileLeaseStore(tmp_path)
-    mgr = leases.LeaseManager(store, now=Clock())
-    errors = []
-    barrier = threading.Barrier(16)
-
-    def attempt(i):
-        barrier.wait()
-        try:
-            mgr.acquire(KEY, f"w{i}")
-        except leases.LeaseHeld:
-            pass
-        except Exception as e:  # an "unreadable"/ambiguous lease would land here
-            errors.append(e)
-
-    threads = [threading.Thread(target=attempt, args=(i,)) for i in range(16)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    assert errors == []

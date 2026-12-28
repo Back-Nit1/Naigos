@@ -15,13 +15,11 @@ from naigos.env.config import (
 from naigos.env.flight_env import NaigosEnv
 
 
-def test_stream_ids_are_unique_and_match_the_plan():
+def test_stream_ids_are_reserved_and_l1_only_folds_in_fuel(monkeypatch):
     ids = resource_mod.RNG_STREAM_IDS
     assert len(set(ids.values())) == len(ids)
     assert ids["fuel"] == 101 and ids["sensor"] == 102 and ids["comms"] == 103
 
-
-def test_l1_only_folds_the_fuel_stream_into_the_episode_key(monkeypatch):
     cfg = EnvConfig(
         n_blue=2, n_threat=2, n_threat_active=0,
         terrain=TerrainConfig(nx=16, ny=16, cell=1_000.0),

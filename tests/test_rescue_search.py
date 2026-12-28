@@ -194,19 +194,19 @@ def test_module_is_numpy_only():
     subprocess.run([sys.executable, "-c", code], check=True)
 
 
-@pytest.mark.parametrize("phi", [0.0, 0.4, -0.7])
-@pytest.mark.parametrize("psi", [0.0, 2.1])
-def test_footprint_matches_the_camera(psi, phi):
+def test_footprint_matches_the_camera():
     from naigos.vision.camera import DownwardCamera
 
-    cam, rng = DownwardCamera(), np.random.default_rng(3)
-    n_in = 0
-    for _ in range(300):
-        dx, dy = rng.uniform(-2500, 2500, 2)
-        inside = cam.project_point((5000 + dx, 5000 + dy, 0), (5000, 5000, 900), psi, phi, 900)[2]
-        n_in += inside
-        assert (look(np.array(dx), np.array(dy), psi, phi, 900.0) > 0) == inside
-    assert 10 < n_in < 290
+    for psi in (0.0, 2.1):
+        for phi in (0.0, 0.4, -0.7):
+            cam, rng = DownwardCamera(), np.random.default_rng(3)
+            n_in = 0
+            for _ in range(300):
+                dx, dy = rng.uniform(-2500, 2500, 2)
+                inside = cam.project_point((5000 + dx, 5000 + dy, 0), (5000, 5000, 900), psi, phi, 900)[2]
+                n_in += inside
+                assert (look(np.array(dx), np.array(dy), psi, phi, 900.0) > 0) == inside, (psi, phi, dx, dy)
+            assert 10 < n_in < 290, (psi, phi)
 
 
 def test_pd_falls_with_altitude_bank_and_angle():
@@ -355,17 +355,17 @@ def test_gain_is_weighed_against_distance():
     assert math.hypot(t[0] - 19_250, t[1] - 10_250) < 800
 
 
-@pytest.mark.parametrize("as_grid", [False, True])
-def test_known_threats_are_avoided(as_grid):
+def test_known_threats_are_avoided():
     a = np.full((40, 40), 1e-4)
     a[20, 20] = 1.0  # the best cell is inside the threat
-    p = SearchPlanner(B, 4, prior=a)
-    r = [(10_250, 10_250, 3000)]
-    risk = p._risk_grid(r) if as_grid else r
-    pos, psi = np.array([(500, 3000 + 4000 * i, 900) for i in range(4)]), np.zeros(4)
-    assert (np.hypot(*(p.targets(pos, psi, [1] * 4) - 10_250).T).min()) < 1000
-    q = SearchPlanner(B, 4, prior=a)
-    assert (np.hypot(*(q.targets(pos, psi, [1] * 4, risk) - 10_250).T) > 3000).all()
+    for as_grid in (False, True):
+        p = SearchPlanner(B, 4, prior=a)
+        r = [(10_250, 10_250, 3000)]
+        risk = p._risk_grid(r) if as_grid else r
+        pos, psi = np.array([(500, 3000 + 4000 * i, 900) for i in range(4)]), np.zeros(4)
+        assert (np.hypot(*(p.targets(pos, psi, [1] * 4) - 10_250).T).min()) < 1000, as_grid
+        q = SearchPlanner(B, 4, prior=a)
+        assert (np.hypot(*(q.targets(pos, psi, [1] * 4, risk) - 10_250).T) > 3000).all(), as_grid
 
 
 def test_dead_planes_hold_and_release_their_goal():

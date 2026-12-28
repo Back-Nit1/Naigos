@@ -47,46 +47,46 @@ def test_a_candidate_passing_every_gate_is_eligible():
             "vs_avoid_nap.survival_rate", "vs_champion"} <= gates
 
 
-@pytest.mark.parametrize("ev, gate", [
-    (_evaluation(candidate=metrics_for(0.5)), "min_survival"),
-    (_evaluation(candidate={**metrics_for(0.8), "objective_rate": 0.1}), "min_objective"),
-    (_evaluation(verifier={"episodes": 4, "ok": False, "mismatches": ["phantom kill"]}), "verifier"),
-    (_evaluation(heldout={"seeds": [0, 5], "worlds_per_seed": 8, "training_seeds": [0, 1]}), "heldout_seeds"),
-    (_evaluation(baselines={"avoid_nap": metrics_for(0.9)}), "vs_avoid_nap.survival_rate"),
-    (_evaluation(champion={"candidate_id": "c-20260910-nightly-0123456789ab",
-                           "metrics": metrics_for(0.95)}), "vs_champion.survival_rate"),
-    (_evaluation(champion={"candidate_id": "c-20260910-nightly-0123456789ab",
-                           "metrics": {**metrics_for(0.8), "bounds_rate": 0.0}}), "vs_champion.bounds_rate"),
-    (_evaluation(champion={"candidate_id": "c-20260910-nightly-0123456789ab",
-                           "metrics": {**metrics_for(0.8), "exposure_early": 0.1}}), "vs_champion.exposure_early"),
-])
-def test_each_failed_gate_rejects(ev, gate):
-    out = _outcome(ev)
-    assert out["outcome"] == promotion.REJECTED
-    assert any(c["gate"] == gate and c["status"] == promotion.FAIL for c in out["checks"])
-
-
-def test_provenance_problems_reject():
+def test_each_failed_gate_rejects():
+    champ = "c-20260910-nightly-0123456789ab"
+    cases = [
+        (_evaluation(candidate=metrics_for(0.5)), "min_survival"),
+        (_evaluation(candidate={**metrics_for(0.8), "objective_rate": 0.1}), "min_objective"),
+        (_evaluation(verifier={"episodes": 4, "ok": False, "mismatches": ["phantom kill"]}), "verifier"),
+        (_evaluation(heldout={"seeds": [0, 5], "worlds_per_seed": 8, "training_seeds": [0, 1]}), "heldout_seeds"),
+        (_evaluation(baselines={"avoid_nap": metrics_for(0.9)}), "vs_avoid_nap.survival_rate"),
+        (_evaluation(champion={"candidate_id": champ, "metrics": metrics_for(0.95)}),
+         "vs_champion.survival_rate"),
+        (_evaluation(champion={"candidate_id": champ,
+                               "metrics": {**metrics_for(0.8), "bounds_rate": 0.0}}), "vs_champion.bounds_rate"),
+        (_evaluation(champion={"candidate_id": champ,
+                               "metrics": {**metrics_for(0.8), "exposure_early": 0.1}}),
+         "vs_champion.exposure_early"),
+    ]
+    for ev, gate in cases:
+        out = _outcome(ev)
+        assert out["outcome"] == promotion.REJECTED, gate
+        assert any(c["gate"] == gate and c["status"] == promotion.FAIL for c in out["checks"]), gate
     out = _outcome(_evaluation(), problems=["run: produced from a dirty working tree"])
     assert out["outcome"] == promotion.REJECTED
 
 
-@pytest.mark.parametrize("ev", [
-    _evaluation(candidate={k: v for k, v in metrics_for(0.8).items() if k != "shootdown_rate"}
-                | {"survival_rate": 0.8},
-                champion={"candidate_id": "c-x", "metrics": metrics_for(0.7)}),
-    _evaluation(candidate={**metrics_for(0.8), "survival_rate": math.nan}),
-    _evaluation(candidate={**metrics_for(0.8), "objective_rate": 1.7}),
-    _evaluation(verifier={}),
-    _evaluation(heldout={}),
-    _evaluation(baselines={}),
-    _evaluation(champion={"candidate_id": "c-x", "error": "shape mismatch", "metrics": None}),
-])
-def test_an_undecidable_gate_is_inconclusive_never_waived(ev):
-    assert _outcome(ev)["outcome"] == promotion.INCONCLUSIVE
-
-
-def test_a_fail_outranks_an_unknown():
+def test_an_undecidable_gate_is_inconclusive_never_waived_but_a_fail_outranks_it():
+    cases = {
+        "missing metric": _evaluation(
+            candidate={k: v for k, v in metrics_for(0.8).items() if k != "shootdown_rate"}
+            | {"survival_rate": 0.8},
+            champion={"candidate_id": "c-x", "metrics": metrics_for(0.7)}),
+        "nan": _evaluation(candidate={**metrics_for(0.8), "survival_rate": math.nan}),
+        "out of range": _evaluation(candidate={**metrics_for(0.8), "objective_rate": 1.7}),
+        "no verifier": _evaluation(verifier={}),
+        "no heldout": _evaluation(heldout={}),
+        "no baselines": _evaluation(baselines={}),
+        "champion error": _evaluation(
+            champion={"candidate_id": "c-x", "error": "shape mismatch", "metrics": None}),
+    }
+    for label, ev in cases.items():
+        assert _outcome(ev)["outcome"] == promotion.INCONCLUSIVE, label
     ev = _evaluation(candidate={**metrics_for(0.4), "objective_rate": math.inf})
     assert _outcome(ev)["outcome"] == promotion.REJECTED
 
@@ -279,30 +279,21 @@ def test_refused_when_the_champion_has_improved_since(two):
     assert any("vs_champion" in p for p in e.problems)
 
 
-def test_refused_while_another_promoter_holds_the_champion_lease(two):
-    h, _, second = two
-    h.leases.acquire("champion", "another operator")
-    _refused(h, lambda: worker.promote(h.svc, second, actor="op", rerun_measure=h.measure))
+def test_refused_for_bad_requests_and_while_the_champion_lease_is_held(two):
+    h, first, second = two
 
+    def promote(cid, **kw):
+        return worker.promote(h.svc, cid, actor="op", rerun_measure=h.measure, **kw)
 
-def test_refused_on_a_stale_expected_generation(two):
-    h, _, second = two
-    _refused(h, lambda: worker.promote(h.svc, second, actor="op", rerun_measure=h.measure,
-                                       expected_generation=0))
-
-
-def test_refused_when_already_champion(two):
-    h, first, _ = two
-    _refused(h, lambda: worker.promote(h.svc, first, actor="op", rerun_measure=h.measure))
-
-
-def test_refused_for_an_unknown_or_malformed_candidate(two):
-    h, _, _ = two
     before = h.champion_bytes()
+    _refused(h, lambda: promote(second, expected_generation=0))  # stale generation
+    _refused(h, lambda: promote(first))  # already champion
     with pytest.raises(layout.LayoutError):
-        worker.promote(h.svc, "../../champions", actor="op", rerun_measure=h.measure)
-    _refused(h, lambda: worker.promote(h.svc, "c-20260101-nightly-ffffffffffff", actor="op",
-                                       rerun_measure=h.measure))
+        promote("../../champions")
+    _refused(h, lambda: promote("c-20260101-nightly-ffffffffffff"))  # unknown
+    h.leases.acquire("champion", "another operator")
+    e = _refused(h, lambda: promote(second))
+    assert isinstance(e, leases.LeaseError)
     assert h.champion_bytes() == before
 
 
@@ -338,6 +329,7 @@ def test_auto_promote_true_promotes_only_eligible_candidates(tmp_path):
 def test_rollback_repoints_to_an_earlier_generation_as_a_new_one(two):
     h, first, second = two
     worker.promote(h.svc, second, actor="op", rerun_measure=h.measure)
+    _refused(h, lambda: worker.rollback(h.svc, 42, actor="op"))  # unknown generation
     p = worker.rollback(h.svc, 1, actor="op", note="second misbehaved in review")
     assert p["generation"] == 3 and p["candidate_id"] == first
     assert p["mode"] == "rollback" and p["rollback_of"] == 1
@@ -351,8 +343,3 @@ def test_rollback_refuses_a_target_whose_artifacts_changed(two):
     next(ckpt.rglob("commit_success.txt")).write_bytes(b"swapped")
     e = _refused(h, lambda: worker.rollback(h.svc, 1, actor="op"))
     assert any("checkpoint" in p for p in e.problems)
-
-
-def test_rollback_refuses_an_unknown_generation(two):
-    h, _, _ = two
-    _refused(h, lambda: worker.rollback(h.svc, 42, actor="op"))

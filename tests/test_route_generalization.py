@@ -122,53 +122,54 @@ def test_legacy_respawn_is_the_original_placement():
 
 
 @pytest.mark.parametrize("cfg", [DIVERSE, BOXED], ids=["full_grid", "map_randomize"])
-@pytest.mark.parametrize("family,bearing", ALL_BEARINGS, ids=[f"{f}@{b:g}" for f, b in ALL_BEARINGS])
-def test_every_route_is_in_bounds_long_reachable_and_headed_at_its_objective(cfg, family, bearing):
-    st, obs = _reset_route(cfg, family, bearing)
-    b = st.bounds
-    start, obj = np.asarray(st.air.pos, np.float64), np.asarray(st.objective, np.float64)
+def test_every_route_is_in_bounds_long_reachable_and_headed_at_its_objective(cfg):
+    for family, bearing in ALL_BEARINGS:
+        print(f"route {family}@{bearing:g}")  # shown on failure: names the route
+        st, obs = _reset_route(cfg, family, bearing)
+        b = st.bounds
+        start, obj = np.asarray(st.air.pos, np.float64), np.asarray(st.objective, np.float64)
 
-    # inside the play box and clear of the boundary ramp at both ends
-    ramp = _ramp(cfg, b)
-    for xy in (start[..., :2], obj[..., :2]):
-        e = _edge_distance(xy, b)
-        assert np.all(e > ramp + 1.0), (family, bearing, (e - ramp).min())
-        # the whole inset, not just the ramp: same clearance legacy starts have
-        assert np.all(e >= cfg.spawn_inset_frac * _short_side(b)[:, None] - 1.0)
+        # inside the play box and clear of the boundary ramp at both ends
+        ramp = _ramp(cfg, b)
+        for xy in (start[..., :2], obj[..., :2]):
+            e = _edge_distance(xy, b)
+            assert np.all(e > ramp + 1.0), (family, bearing, (e - ramp).min())
+            # the whole inset, not just the ramp: same clearance legacy starts have
+            assert np.all(e >= cfg.spawn_inset_frac * _short_side(b)[:, None] - 1.0)
 
-    # long enough to be a routing task, short enough to be flown in time
-    d = np.array([math.cos(math.radians(bearing)), math.sin(math.radians(bearing))])
-    along = ((obj - start)[..., :2] * d).sum(-1)
-    assert np.all(along >= cfg.route_min_length_frac * _short_side(b)[:, None]), along.min()
-    length = np.linalg.norm((obj - start)[..., :2], axis=-1)
-    # reachable in principle: flyable at v_max inside a default-length episode
-    reach = cfg.airframe.v_max * cfg.dt * EnvConfig().max_steps
-    assert np.all(length <= reach), length.max()
-    assert np.all(length > 4 * cfg.objective_radius)
+        # long enough to be a routing task, short enough to be flown in time
+        d = np.array([math.cos(math.radians(bearing)), math.sin(math.radians(bearing))])
+        along = ((obj - start)[..., :2] * d).sum(-1)
+        assert np.all(along >= cfg.route_min_length_frac * _short_side(b)[:, None]), along.min()
+        length = np.linalg.norm((obj - start)[..., :2], axis=-1)
+        # reachable in principle: flyable at v_max inside a default-length episode
+        reach = cfg.airframe.v_max * cfg.dt * EnvConfig().max_steps
+        assert np.all(length <= reach), length.max()
+        assert np.all(length > 4 * cfg.objective_radius)
 
-    # altitudes: start 2500 m and objective 1000 m above the local ground
-    hm = np.asarray(st.hmap)
-    for i in range(0, N, 17):
-        g_s = terrain_mod.sample_height(hm[i], cfg.terrain, start[i, :, 0], start[i, :, 1])
-        g_o = terrain_mod.sample_height(hm[i], cfg.terrain, obj[i, :, 0], obj[i, :, 1])
-        np.testing.assert_allclose(start[i, :, 2] - np.asarray(g_s), 2_500.0, atol=0.05)
-        np.testing.assert_allclose(obj[i, :, 2] - np.asarray(g_o), 1_000.0, atol=0.05)
+        # altitudes: start 2500 m and objective 1000 m above the local ground
+        hm = np.asarray(st.hmap)
+        for i in range(0, N, 17):
+            g_s = terrain_mod.sample_height(hm[i], cfg.terrain, start[i, :, 0], start[i, :, 1])
+            g_o = terrain_mod.sample_height(hm[i], cfg.terrain, obj[i, :, 0], obj[i, :, 1])
+            np.testing.assert_allclose(start[i, :, 2] - np.asarray(g_s), 2_500.0, atol=0.05)
+            np.testing.assert_allclose(obj[i, :, 2] - np.asarray(g_o), 1_000.0, atol=0.05)
 
-    # heading: each aircraft points at its own objective, and roughly along the route
-    psi = np.asarray(st.air.psi, np.float64)
-    to = (obj - start)[..., :2] / length[..., None]
-    np.testing.assert_allclose(np.cos(psi) * to[..., 0] + np.sin(psi) * to[..., 1], 1.0, atol=1e-5)
-    max_dev = math.asin(cfg.route_lateral_frac)  # widest start/objective offset pair
-    assert np.all(np.cos(psi - math.radians(bearing)) >= math.cos(max_dev) - 1e-4)
-    # and the observation agrees: heading error zero at reset
-    np.testing.assert_allclose(np.asarray(obs.ego[..., 4]), 0.0, atol=1e-4)
-    np.testing.assert_allclose(np.asarray(obs.ego[..., 5]), 1.0, atol=1e-4)
+        # heading: each aircraft points at its own objective, and roughly along the route
+        psi = np.asarray(st.air.psi, np.float64)
+        to = (obj - start)[..., :2] / length[..., None]
+        np.testing.assert_allclose(np.cos(psi) * to[..., 0] + np.sin(psi) * to[..., 1], 1.0, atol=1e-5)
+        max_dev = math.asin(cfg.route_lateral_frac)  # widest start/objective offset pair
+        assert np.all(np.cos(psi - math.radians(bearing)) >= math.cos(max_dev) - 1e-4)
+        # and the observation agrees: heading error zero at reset
+        np.testing.assert_allclose(np.asarray(obs.ego[..., 4]), 0.0, atol=1e-4)
+        np.testing.assert_allclose(np.asarray(obs.ego[..., 5]), 1.0, atol=1e-4)
 
-    # the route is recorded, and it is not the legacy one
-    np.testing.assert_allclose(np.cos(np.asarray(st.route[:, 0], np.float64) - math.radians(bearing)), 1.0, atol=1e-9)
-    assert np.all(np.abs(np.asarray(st.route[:, 0])) <= math.pi + 1e-6)
-    np.testing.assert_array_equal(np.asarray(st.route[:, 1]), C.ROUTE_FAMILY_NAMES.index(family))
-    np.testing.assert_array_equal(np.asarray(st.route[:, 2]), 0.0)
+        # the route is recorded, and it is not the legacy one
+        np.testing.assert_allclose(np.cos(np.asarray(st.route[:, 0], np.float64) - math.radians(bearing)), 1.0, atol=1e-9)
+        assert np.all(np.abs(np.asarray(st.route[:, 0])) <= math.pi + 1e-6)
+        np.testing.assert_array_equal(np.asarray(st.route[:, 1]), C.ROUTE_FAMILY_NAMES.index(family))
+        np.testing.assert_array_equal(np.asarray(st.route[:, 2]), 0.0)
 
 
 def test_cardinal_route_on_the_full_grid_spans_inset_edge_to_inset_edge():
@@ -184,28 +185,29 @@ def test_cardinal_route_on_the_full_grid_spans_inset_edge_to_inset_edge():
     np.testing.assert_allclose(np.asarray(st.objective[..., 1]), (1 - inset) * ey, rtol=1e-4)
 
 
-@pytest.mark.parametrize("family,bearing", [(f, c) for f, c in C.TRAIN_ROUTE_CENTERS_DEG.items()]
-                         + [("southeast_northwest", 135.0), ("northwest_southeast", 315.0), ("oblique", 22.5)])
-def test_threat_corridor_follows_the_route(family, bearing):
-    st, _ = _reset_route(DIVERSE, family, bearing, n=64, seed=4)
-    s = np.asarray(st.air.pos[..., :2], np.float64).mean(1)  # (N, 2) corridor start
-    o = np.asarray(st.objective[..., :2], np.float64).mean(1)
-    axis = o - s
-    L = np.linalg.norm(axis, axis=-1, keepdims=True)
-    u = axis / L
-    n = np.stack([-u[:, 1], u[:, 0]], -1)
-    # the corridor itself points along the bearing
-    d = np.array([math.cos(math.radians(bearing)), math.sin(math.radians(bearing))])
-    assert np.all(u @ d > 0.9)
-    rel = np.asarray(st.threats.pos[..., :2], np.float64) - s[:, None, :]
-    active = np.asarray(st.threats.active)
-    t = ((rel * u[:, None, :]).sum(-1) / L)[active]
-    lat = (rel * n[:, None, :]).sum(-1)[active]
-    along_m = ((rel * u[:, None, :]).sum(-1) - 0.5 * L)[active]
-    # threats sit between the ends, centred on the route, spread ALONG it
-    assert 0.35 < t.mean() < 0.65, t.mean()
-    assert np.median(np.abs(lat)) < 25_000.0
-    assert along_m.var() > lat.var()
+def test_threat_corridor_follows_the_route():
+    for family, bearing in [*C.TRAIN_ROUTE_CENTERS_DEG.items(), ("southeast_northwest", 135.0),
+                            ("northwest_southeast", 315.0), ("oblique", 22.5)]:
+        print(f"route {family}@{bearing:g}")  # shown on failure: names the route
+        st, _ = _reset_route(DIVERSE, family, bearing, n=64, seed=4)
+        s = np.asarray(st.air.pos[..., :2], np.float64).mean(1)  # (N, 2) corridor start
+        o = np.asarray(st.objective[..., :2], np.float64).mean(1)
+        axis = o - s
+        L = np.linalg.norm(axis, axis=-1, keepdims=True)
+        u = axis / L
+        n = np.stack([-u[:, 1], u[:, 0]], -1)
+        # the corridor itself points along the bearing
+        d = np.array([math.cos(math.radians(bearing)), math.sin(math.radians(bearing))])
+        assert np.all(u @ d > 0.9)
+        rel = np.asarray(st.threats.pos[..., :2], np.float64) - s[:, None, :]
+        active = np.asarray(st.threats.active)
+        t = ((rel * u[:, None, :]).sum(-1) / L)[active]
+        lat = (rel * n[:, None, :]).sum(-1)[active]
+        along_m = ((rel * u[:, None, :]).sum(-1) - 0.5 * L)[active]
+        # threats sit between the ends, centred on the route, spread ALONG it
+        assert 0.35 < t.mean() < 0.65, t.mean()
+        assert np.median(np.abs(lat)) < 25_000.0
+        assert along_m.var() > lat.var()
 
 
 # --- reset / respawn / rollout / jit / vmap in diverse mode -------------------------
@@ -257,39 +259,40 @@ def test_diverse_rollout_is_jit_vmap_able_and_deterministic():
     np.testing.assert_allclose(np.cos(dr), 1.0, atol=1e-6)
 
 
-@pytest.mark.parametrize("cfg", [DIVERSE, BOXED, LEGACY], ids=["diverse", "diverse_boxed", "legacy_env"])
-def test_respawn_keeps_the_route_and_its_invariants(cfg):
-    env = NaigosEnv(cfg)
-    n = 32
-    keys = jax.random.split(jax.random.PRNGKey(8), n)
-    # route-bank worlds in every env, including a legacy one: respawn must follow
-    # the episode's own route, not the env's mode
-    routes = jnp.stack([_route(*ALL_BEARINGS[(3 * i) % len(ALL_BEARINGS)]) for i in range(n)])
-    st, _ = jax.vmap(env.reset_route)(keys, routes)
-    # mess the state up: aircraft moved, tracks built up
-    st = st._replace(lock=jnp.ones_like(st.lock), dwell=jnp.ones_like(st.dwell),
-                     alive=jnp.zeros_like(st.alive))
-    mask = jnp.tile(jnp.array([True, False, True, True]), (n, 1))
-    st2 = jax.jit(jax.vmap(env.respawn))(st, jax.random.split(jax.random.PRNGKey(9), n), mask)
-    m = np.asarray(mask)
-    np.testing.assert_array_equal(np.asarray(st2.route), np.asarray(st.route))
-    np.testing.assert_array_equal(np.asarray(st2.bounds), np.asarray(st.bounds))
-    ramp = _ramp(cfg, st2.bounds)
-    for xy in (st2.air.pos[..., :2], st2.objective[..., :2]):
-        assert np.all((_edge_distance(xy, st2.bounds) > ramp + 1.0)[m])
-    bearing = np.asarray(st2.route[:, 0], np.float64)[:, None]
-    psi = np.asarray(st2.air.psi, np.float64)
-    assert np.all((np.cos(psi - bearing) >= math.cos(math.asin(cfg.route_lateral_frac)) - 1e-4)[m])
-    to = np.asarray(st2.objective - st2.air.pos)[..., :2]
-    along = (to * np.stack([np.cos(bearing), np.sin(bearing)], -1)).sum(-1)
-    assert np.all((along >= cfg.route_min_length_frac * _short_side(st2.bounds)[:, None])[m])
-    # masked aircraft cleared and revived; the rest untouched
-    assert np.all(np.asarray(st2.alive)[m]) and not np.any(np.asarray(st2.alive)[~m])
-    assert np.all(np.asarray(st2.lock)[:, :, 1] == 1.0) and np.all(np.asarray(st2.lock)[:, :, 0] == 0.0)
-    np.testing.assert_array_equal(np.asarray(st2.air.pos)[:, 1], np.asarray(st.air.pos)[:, 1])
-    # threats can be re-rolled over the respawned corridor without losing the route
-    st3 = jax.jit(jax.vmap(env.reroll_threats))(st2, keys)
-    np.testing.assert_array_equal(np.asarray(st3.route), np.asarray(st.route))
+def test_respawn_keeps_the_route_and_its_invariants():
+    for cfg in (DIVERSE, BOXED, LEGACY):
+        print(f"cfg route_mode={cfg.route_mode} map_randomize={cfg.map_randomize}")
+        env = NaigosEnv(cfg)
+        n = 32
+        keys = jax.random.split(jax.random.PRNGKey(8), n)
+        # route-bank worlds in every env, including a legacy one: respawn must follow
+        # the episode's own route, not the env's mode
+        routes = jnp.stack([_route(*ALL_BEARINGS[(3 * i) % len(ALL_BEARINGS)]) for i in range(n)])
+        st, _ = jax.vmap(env.reset_route)(keys, routes)
+        # mess the state up: aircraft moved, tracks built up
+        st = st._replace(lock=jnp.ones_like(st.lock), dwell=jnp.ones_like(st.dwell),
+                         alive=jnp.zeros_like(st.alive))
+        mask = jnp.tile(jnp.array([True, False, True, True]), (n, 1))
+        st2 = jax.jit(jax.vmap(env.respawn))(st, jax.random.split(jax.random.PRNGKey(9), n), mask)
+        m = np.asarray(mask)
+        np.testing.assert_array_equal(np.asarray(st2.route), np.asarray(st.route))
+        np.testing.assert_array_equal(np.asarray(st2.bounds), np.asarray(st.bounds))
+        ramp = _ramp(cfg, st2.bounds)
+        for xy in (st2.air.pos[..., :2], st2.objective[..., :2]):
+            assert np.all((_edge_distance(xy, st2.bounds) > ramp + 1.0)[m])
+        bearing = np.asarray(st2.route[:, 0], np.float64)[:, None]
+        psi = np.asarray(st2.air.psi, np.float64)
+        assert np.all((np.cos(psi - bearing) >= math.cos(math.asin(cfg.route_lateral_frac)) - 1e-4)[m])
+        to = np.asarray(st2.objective - st2.air.pos)[..., :2]
+        along = (to * np.stack([np.cos(bearing), np.sin(bearing)], -1)).sum(-1)
+        assert np.all((along >= cfg.route_min_length_frac * _short_side(st2.bounds)[:, None])[m])
+        # masked aircraft cleared and revived; the rest untouched
+        assert np.all(np.asarray(st2.alive)[m]) and not np.any(np.asarray(st2.alive)[~m])
+        assert np.all(np.asarray(st2.lock)[:, :, 1] == 1.0) and np.all(np.asarray(st2.lock)[:, :, 0] == 0.0)
+        np.testing.assert_array_equal(np.asarray(st2.air.pos)[:, 1], np.asarray(st.air.pos)[:, 1])
+        # threats can be re-rolled over the respawned corridor without losing the route
+        st3 = jax.jit(jax.vmap(env.reroll_threats))(st2, keys)
+        np.testing.assert_array_equal(np.asarray(st3.route), np.asarray(st.route))
 
 
 # --- the frozen bank and the disjointness rule ------------------------------------
@@ -340,22 +343,19 @@ def test_training_and_heldout_geometry_and_seeds_cannot_overlap():
     assert not set(seeds) & set(pipeline["evaluation"]["heldout_seeds"])
 
 
-@pytest.mark.parametrize(
-    "override,match",
-    [
+def test_a_config_that_could_train_on_heldout_geometry_is_refused():
+    for override, match in (
         ({"route_bearing_jitter_deg": 16.0}, "comes within"),
         ({"route_train_families": ("west_east", "southeast_northwest")}, "held-out family"),
         ({"route_train_families": ("west_east", "sideways")}, "not a route family"),
         ({"route_train_families": ()}, "empty"),
         ({"route_mode": "anything"}, "not one of"),
         ({"route_lateral_frac": 0.95}, "only guarantees"),
-    ],
-)
-def test_a_config_that_could_train_on_heldout_geometry_is_refused(override, match):
-    cfg = DIVERSE.replace(**override)
-    assert any(match in p for p in C.route_protocol_problems(cfg))
-    with pytest.raises(ValueError, match="invalid route configuration"):
-        NaigosEnv(cfg)
+    ):
+        cfg = DIVERSE.replace(**override)
+        assert any(match in p for p in C.route_protocol_problems(cfg)), override
+        with pytest.raises(ValueError, match="invalid route configuration"):
+            NaigosEnv(cfg)
 
 
 def test_training_seeds_in_the_reserved_ranges_are_refused():

@@ -59,6 +59,9 @@ def test_scheduled_run_produces_a_shadow_decision_and_leaves_no_champion(h):
     rec = json.loads((h.lay.candidate_dir(cid) / "candidate.json").read_text())
     (sid,) = h.lay.snapshot_ids()
     assert rec["parents"]["snapshot_id"] == sid
+    # the candidate id is deterministic in its inputs
+    assert cid.endswith(rec["idempotency_key"][:12])
+    assert layout.kind_of_candidate(cid) == "nightly"
     assert rec["code"] == h.svc.code and rec["config_digest"] and rec["created_utc"].endswith("Z")
     run = json.loads((h.lay.candidate_dir(cid) / "run.json").read_text())
     assert run["pipeline"]["snapshot_id"] == sid and run["run_name"] == cid
@@ -123,7 +126,7 @@ def test_a_candidate_whose_recorded_seeds_overlap_is_never_decided(h):
 # --- idempotency -----------------------------------------------------------------
 
 
-def test_a_duplicate_cron_delivery_spawns_nothing_twice(h):
+def test_duplicate_and_overlapping_cron_deliveries_spawn_nothing_twice(h):
     a = h.tick("snapshot")
     b = h.tick("snapshot")  # Modal delivered the same schedule twice
     assert a["status"] == jobs.QUEUED and b["status"] == jobs.SKIPPED
@@ -133,10 +136,6 @@ def test_a_duplicate_cron_delivery_spawns_nothing_twice(h):
     assert h.tick("snapshot")["status"] == jobs.SKIPPED
     assert len(h.lay.snapshot_ids()) == 1
 
-
-def test_overlapping_nightly_ticks_create_one_candidate(h):
-    h.tick("snapshot")
-    h.drain()
     first = h.tick("nightly")
     second = h.tick("nightly")
     assert first["status"] == jobs.QUEUED and second["status"] == jobs.SKIPPED
@@ -149,13 +148,6 @@ def test_nightly_waits_for_a_new_snapshot(h):
     out = h.tick("nightly")  # no new snapshot today
     assert out["status"] == jobs.SKIPPED and "waiting for a new snapshot" in out["reason"]
     assert h.lay.candidate_ids() == [cid]
-
-
-def test_candidate_ids_are_deterministic_in_their_inputs(h):
-    cid = _first_candidate(h)
-    rec = json.loads((h.lay.candidate_dir(cid) / "candidate.json").read_text())
-    assert cid.endswith(rec["idempotency_key"][:12])
-    assert layout.kind_of_candidate(cid) == "nightly"
 
 
 def test_the_daily_budget_is_enforced(tmp_path):

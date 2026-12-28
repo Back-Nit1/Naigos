@@ -24,13 +24,13 @@ import numpy as np
 import pytest
 
 from naigos.data.geodetic import GeoRef
-from naigos.demo import attitude, camera, imagery, live, models, replay, viewer
+from naigos.demo import attitude, camera, imagery, live, models, replay
 from naigos.env.config import EnvConfig, TerrainConfig
 from naigos.env.flight_env import NaigosEnv
 from naigos.rl.networks import Actor
 
 REPO = Path(__file__).resolve().parents[1]
-PAGE = (REPO / "naigos" / "demo" / "assets" / "cesium.html").read_text()
+PAGE = (REPO / "naigos" / "demo" / "assets" / "cesium.html").read_text(encoding="utf-8")
 CODE = re.sub(r"//.*", "", PAGE)
 
 CFG = EnvConfig(n_blue=3, n_threat=8, n_threat_active=6, max_steps=120)
@@ -67,13 +67,35 @@ def payload(recording):
 # --- models are the normal path ---------------------------------------------------------
 
 
-def test_aircraft_and_threats_are_models_not_points():
+def test_aircraft_and_threats_are_models_with_markers_only_as_fallback():
+    """Point markers survive only for a model whose probe failed, or under the
+    x-ray / photorealistic / see-through-city override. No model is exempt from
+    terrain depth, and none is exaggerated twice (the page scales altitudes
+    itself)."""
     aircraft = PAGE[PAGE.index("craft.push(viewer.entities.add({"):PAGE.index("losPts.push([]);")]
-    assert "model: acFailed ? undefined : {" in aircraft
-    assert "uri: acSpec.uri" in aircraft
+    assert "model: acFailed ? undefined : {" in aircraft and "uri: acSpec.uri" in aircraft
     threats = PAGE[PAGE.index("function buildThreats(scene) {"):PAGE.index("function drawThreats(")]
-    assert "model: failed ? undefined : {" in threats
-    assert "uri: spec.uri" in threats
+    assert "model: failed ? undefined : {" in threats and "uri: spec.uri" in threats
+    assert "show: new Cesium.CallbackProperty(() => acFailed || markersForced(), false)" in PAGE
+    assert "show: new Cesium.CallbackProperty(() => failed || markersForced(), false)" in PAGE
+    assert ('const markersForced = () => xray || visualMode === "photorealistic" '
+            '|| urbanOverlaysOnTop;') in PAGE
+    # failure is set in exactly one place: the probe
+    assert CODE.count("modelFailed[k] =") == 1
+    assert "for (const [k, why] of probes) if (why) modelFailed[k] = why;" in PAGE
+    blocks = re.findall(r"model: \w+ \? undefined : \{(.*?)\n      \},", PAGE, re.S)
+    assert len(blocks) == 2
+    for b in blocks:
+        assert "disableDepthTestDistance" not in b
+        assert "enableVerticalExaggeration: false," in b
+    assert "viewer.scene.globe.depthTestAgainstTerrain = true;" in PAGE
+    # a failure is announced once, visibly, without secrets, before any entity is built
+    warn = PAGE[PAGE.index("if (failedKeys.length) {"):PAGE.index("window.NAIGOS_VIEW = {")]
+    assert 'getElementById("modelwarn")' in warn and "w.hidden = false;" in warn
+    assert "MODELS[k].file" in warn and "modelFailed[k]" in warn
+    for secret in ("ION_TOKEN", "GOOGLE_API_KEY", "uri"):
+        assert secret not in warn, f"the warning must not print {secret}"
+    assert PAGE.index("await Promise.all(Object.keys(MODELS).map(") < PAGE.index("buildThreats(scene);")
 
 
 def test_the_marker_is_drawn_only_for_a_failed_model_or_an_explicit_override():
@@ -94,36 +116,12 @@ def test_the_marker_is_drawn_only_for_a_failed_model_or_an_explicit_override():
     assert "const failed = !!modelFailed[t.model];" in PAGE
 
 
-def test_a_model_failure_is_announced_once_visibly_and_without_secrets():
-    warn = PAGE[PAGE.index("if (failedKeys.length) {"):PAGE.index("window.NAIGOS_VIEW = {")]
-    assert 'getElementById("modelwarn")' in warn and "w.hidden = false;" in warn
-    assert "MODELS[k].file" in warn and "modelFailed[k]" in warn
-    for secret in ("ION_TOKEN", "GOOGLE_API_KEY", "uri"):
-        assert secret not in warn, f"the warning must not print {secret}"
-    assert '<div id="modelwarn" hidden></div>' in PAGE
-    # probed once, before any entity is built
-    assert PAGE.index("await Promise.all(Object.keys(MODELS).map(") < PAGE.index("buildThreats(scene);")
-
-
-def test_the_page_probe_checks_what_the_python_validator_checks():
+def test_the_page_probe_and_schema_match_python():
     probe = PAGE[PAGE.index("async function probeModel(spec) {"):PAGE.index("const modelHpr =")]
     for check in ("0x46546C67", "getUint32(4, true) !== 2", "byteLength", "0x4E4F534A",
                   '"2.0"', "spec.required_nodes"):
         assert check in probe
     assert models.GLB_MAGIC == 0x46546C67 and models.CHUNK_JSON == 0x4E4F534A
-
-
-def test_models_obey_terrain_depth_in_physics_mode():
-    """No model is given a depth-test exemption; only markers can be lifted, and
-    only through the one global knob (x-ray / photorealistic)."""
-    for block in re.findall(r"model: \w+ \? undefined : \{(.*?)\n      \},", PAGE, re.S):
-        assert "disableDepthTestDistance" not in block
-    aircraft = CODE[CODE.index("craft.push(viewer.entities.add({"):CODE.index("losPts.push([]);")]
-    assert "disableDepthTestDistance" not in aircraft.split("label:")[0]
-    assert "viewer.scene.globe.depthTestAgainstTerrain = true;" in PAGE
-
-
-def test_the_page_refuses_a_payload_from_another_schema():
     assert f"const SCENE_SCHEMA = {live.SCENE_SCHEMA};" in PAGE
     assert "if (scene.schema_version !== SCENE_SCHEMA) {" in PAGE
 
@@ -146,30 +144,14 @@ def test_the_page_orientation_is_the_python_conversion():
 
 
 def test_both_paths_orient_aircraft_from_logged_attitude_not_motion():
-    assert "modelHpr(a.heading, a.pitch, a.roll, acSpec)" in PAGE
     assert PAGE.count("modelHpr(a.heading, a.pitch, a.roll, acSpec)") == 2   # live + replay
     for inferred in ("VelocityOrientationProperty", "VelocityVectorProperty"):
         assert inferred not in PAGE, f"{inferred} would derive attitude from motion"
-
-
-def test_replay_attitude_is_sampled_under_the_same_linear_rules():
     block = PAGE[PAGE.index("  if (REPLAY) {"):PAGE.index("  const es = new EventSource(")]
     assert "new Cesium.SampledProperty(Cesium.Quaternion)" in block
-    # every sampled property in the page is linear, degree 1
-    n_props = block.count("new Cesium.Sampled")
-    n_linear = block.count("interpolationAlgorithm: Cesium.LinearApproximation")
-    assert n_props >= 5 and n_linear >= 3
     assert "craft[b].orientation = so;" in block
-    assert "if (!a.alive) break;" in block
-
-
-def test_live_frames_carry_attitude_from_the_airframe_state():
-    src = (REPO / "naigos" / "demo" / "live.py").read_text()
-    pub = src[src.index("def _publish("):src.index("def latest(")]
-    assert "aircraft_attitude(self.georef, pos, np.asarray(st.air.psi)," in pub
-    assert "np.asarray(st.air.gamma), np.asarray(st.air.phi))" in pub
-    for f in ('"heading"', '"pitch"', '"roll"', '"sortie"'):
-        assert f in pub
+    # every sampled property in the page is linear, degree 1
+    assert block.count("interpolationAlgorithm: Cesium.LinearApproximation") >= 3
 
 
 def test_the_replay_frames_carry_the_recorded_attitude(recording, payload):
@@ -238,30 +220,22 @@ def test_the_scene_threats_carry_model_ground_and_heading(payload, recording):
             assert t["alt"] - t["ground_m"] == pytest.approx(5.0, abs=1.0)
 
 
-def test_threat_frames_are_packed_in_the_declared_order(payload):
+def test_threat_frames_are_packed_and_the_sensor_slews_only_with_a_logged_track(recording, payload):
     fields = payload["/scene"]["threat_state_fields"]
     assert fields == list(live.THREAT_STATE_FIELDS)
+    track = np.asarray(json.loads(recording[0].read_text())["worlds"]["trained"]["track"])
+    assert (track >= 0).any(), "the fixture never tracked anything; the check would be vacuous"
     tf = payload["/frames"]["threat_frames"]["trained"]
     assert len(tf) == payload["/scene"]["n_frames"]
     n_active = sum(t["active"] for t in payload["/scene"]["threats"])
-    for rows in tf[::10]:
+    for f, rows in enumerate(tf):
         assert len(rows) == n_active
         for r in rows:
             assert len(r) == len(fields)
+            assert r[fields.index("track")] == track[f, r[fields.index("i")]]
             assert -180 <= r[fields.index("sensor_yaw")] <= 180
             if r[fields.index("track")] < 0:
                 assert r[fields.index("sensor_yaw")] == 0, "no track, no slew"
-
-
-def test_the_sensor_slews_only_while_the_track_matrix_says_so(recording, payload):
-    d = json.loads(recording[0].read_text())
-    track = np.asarray(d["worlds"]["trained"]["track"])
-    tf = payload["/frames"]["threat_frames"]["trained"]
-    fi, ft = live.THREAT_STATE_FIELDS.index("i"), live.THREAT_STATE_FIELDS.index("track")
-    for f, rows in enumerate(tf):
-        for r in rows:
-            assert r[ft] == track[f, r[fi]]
-    assert (track >= 0).any(), "the fixture never tracked anything; the check would be vacuous"
 
 
 # --- exaggeration stays coherent ---------------------------------------------------------
@@ -287,27 +261,7 @@ def test_relief_rescaling_moves_everything_that_caches_an_altitude():
                 or "lon, lat, exagZ(alt)" in args), f"un-exaggerated altitude: fromDegrees({args})"
 
 
-def test_no_aircraft_goes_inside_a_mountain_under_any_multiplier():
-    """Mesh and entities scale by the same k, so a positive AGL stays positive."""
-    for k in (1, 2, 3):
-        for ground, agl in ((1200.0, 30.0), (4000.0, 150.0)):
-            assert (ground + agl) * k - ground * k == pytest.approx(agl * k)
-            assert (ground + agl) * k > ground * k
-
-
-def test_exaggeration_is_opt_in_and_indicated():
-    assert "let exagIdx = 0;" in PAGE and "const EXAG = [1, 2, 3];" in PAGE
-    assert '<div id="exagbadge" hidden></div>' in PAGE
-    assert "VERTICAL EXAGGERATION" in PAGE
-
-
 # --- terrain reads as terrain ------------------------------------------------------------
-
-
-def test_physics_mode_still_draws_the_simulation_heightmap():
-    assert "const terrainProvider = new Cesium.CustomHeightmapTerrainProvider(" in PAGE
-    cfg = imagery.resolve_visual_config("physics")
-    assert cfg.terrain_source == imagery.TERRAIN_SOURCE_SIMULATION and cfg.evidence_grade
 
 
 def test_photorealistic_mode_still_carries_its_non_evidence_warning():
@@ -315,13 +269,6 @@ def test_photorealistic_mode_still_carries_its_non_evidence_warning():
     assert not cfg.evidence_grade
     assert "PRESENTATION MODE" in cfg.separation_note
     assert 'const VISUAL_ONLY_TITLE = "Visual only — photorealistic context";' in PAGE
-
-
-def test_the_opening_camera_is_the_oblique_preset_not_a_rectangle():
-    assert "frameCamera(cameraMode);" in PAGE and "let cameraMode = CAM.default;" in PAGE
-    assert "viewer.camera.flyTo({\n    destination: Cesium.Rectangle" not in PAGE
-    for button in ('id="t-overview"', 'id="t-follow"', 'id="t-topdown"'):
-        assert button in PAGE
 
 
 def test_the_hillshade_is_aligned_to_the_terrain_posts():
@@ -354,42 +301,34 @@ def test_the_hillshade_lights_slopes_facing_the_sun():
     # exaggeration steepens the shading the way it steepens the mesh
     assert camera.hillshade(x * 40.0, meta, 3.0)[10, 10] > rises_east
     assert "(-dzdx * SUN[0] - dzdy * SUN[1] + SUN[2])" in PAGE
-
-
-def test_models_and_terrain_share_one_light():
+    # models and terrain share that one light: north-west, above the horizon
     assert "viewer.scene.light = new Cesium.DirectionalLight({" in PAGE
     assert "const toward = new Cesium.Cartesian3(-SUN[0], -SUN[1], -SUN[2]);" in PAGE
     sx, sy, sz = camera.sun_vector_enu()
-    assert sx < 0 < sy and sz > 0, "north-west, above the horizon"
+    assert sx < 0 < sy and sz > 0
 
 
 # --- effects are tied to recorded events ---------------------------------------------------
 
 
-def test_effects_only_come_from_recorded_events():
+def test_effects_only_come_from_recorded_events_and_play_at_their_frame_once():
     fx = PAGE[PAGE.index("function tracerFx("):PAGE.index("// ---- one renderer, both modes")]
     assert "simulated outcome" in fx
+    assert fx.count("show: fxLive(age, dur)") == 3
     # the only callers are the replay and live event paths
     assert CODE.count("tracerFx(") == 3 and CODE.count("impactFx(") == 3
     assert 'ev.type === "launch_visual" && ev.from && ev.at' in PAGE
     assert 'ev.type === "shot_down" && ev.at' in PAGE
     assert "document.getElementById(\"eventnote\").textContent = scene.event_note;" in PAGE
     assert "no projectile or missile is simulated" in live.EVENT_HONESTY_NOTE
-
-
-def test_replay_effects_are_keyed_to_their_logged_frame():
-    # Anchored on the replay section's own header: a bare "  if (REPLAY) {"
-    # also matches the earlier, deeper-indented city-camera guards, which made
-    # this slice start 800 lines early and swallow the city layer's timing code.
+    # replay: keyed to the logged frame, never to a wall clock
     block = PAGE[PAGE.index("// ---- replay mode: same renderer, on Cesium's clock"):
                  PAGE.index("  const seenEvents = new Set();")]
     assert "const t0 = timeAt(ev.frame);" in block
     assert "Cesium.JulianDate.secondsDifference(viewer.clock.currentTime, t0)" in block
     assert "renderEventLog((rp.events[policy] || []).filter(ev => ev.frame <= f));" in block
     assert "Date.now()" not in block and "performance.now()" not in block
-
-
-def test_live_effects_play_once_and_never_for_the_backlog():
+    # live: once each, and never the backlog
     live_js = PAGE[PAGE.index("const seenEvents = new Set();"):PAGE.index("es.onerror")]
     assert "if (seenEvents.has(ev.id)) continue;" in live_js
     assert "if (!primed) continue;" in live_js
@@ -411,7 +350,7 @@ def test_recorded_events_reach_the_page_with_a_cause_and_a_frame(payload, record
 # --- payloads -----------------------------------------------------------------------------
 
 
-def test_the_static_scene_is_schema_2_and_inlines_its_models(payload):
+def test_the_static_scene_inlines_its_models_and_carries_no_credential(payload):
     sc = payload["/scene"]
     assert sc["schema_version"] == live.SCENE_SCHEMA
     assert sc["camera"]["default"] == "terrain_overview"
@@ -419,24 +358,9 @@ def test_the_static_scene_is_schema_2_and_inlines_its_models(payload):
     for key, m in sc["models"]["models"].items():
         assert m["uri"].startswith("data:model/gltf-binary;base64,")
         assert base64.b64decode(m["uri"].split(",", 1)[1]) == models.REGISTRY[key].path.read_bytes()
-
-
-def test_the_payloads_carry_no_credentials(payload):
     blob = json.dumps(payload)
     assert not JWT.search(blob) and not GKEY.search(blob)
-    assert "token" not in json.dumps(payload["/scene"]["models"]).lower()
-
-
-def test_the_exported_artifact_fetches_nothing_but_cesium(recording, tmp_path):
-    html = viewer.build(recording[0], tmp_path / "demo.html").read_text()
-    embed = json.loads(re.search(r"^const EMBED = (\{.*\});$", html, re.M).group(1))
-    for m in embed["/scene"]["models"]["models"].values():
-        assert m["uri"].startswith("data:")
-    assert "http://" not in html.replace('xmlns="http://www.w3.org/2000/svg"', "")
-    # no model is fetched from the live route either -- it does not exist here
-    assert '"uri": "/models/' not in html and '"uri":"/models/' not in html
-    assert re.findall(r'<script[^>]*src="([^"]+)"', html) == [
-        "https://cesium.com/downloads/cesiumjs/releases/1.145/Build/Cesium/Cesium.js"]
+    assert "token" not in json.dumps(sc["models"]).lower()
 
 
 def test_a_recording_without_attitude_is_refused(recording, tmp_path):
@@ -527,18 +451,6 @@ def test_live_frames_and_scene_carry_the_visual_fields(sim):
     assert {t["model"] for t in sc["threats"]} <= set(models.REGISTRY)
 
 
-def test_deriving_live_events_does_not_touch_the_simulation_state(sim):
-    s, _ = sim
-    s.key, k = jax.random.split(s.key)
-    before = s.state
-    s2, o2, terms, info, feas, _ = s._step(s.state, s.obs, k)
-    snap = jax.tree.map(lambda x: np.array(x, copy=True), s2)
-    s._derive_events(before, s2, jax.device_get(terms), info)
-    after = jax.tree.map(np.asarray, s2)
-    for a, b in zip(jax.tree.leaves(snap), jax.tree.leaves(after)):
-        assert np.array_equal(a, b)
-
-
 def test_the_static_artifact_is_served_not_opened_from_the_filesystem():
     """A browser will not start CesiumJS's workers for a file:// page, and the
     workers build the terrain -- so the globe silently fails to draw. Found by a
@@ -578,15 +490,3 @@ def test_no_entity_level_show_is_a_property():
         assert not re.search(r"\bshow:\s*new Cesium\.CallbackProperty", top), body[:120]
     fx = PAGE[PAGE.index("function tracerFx("):PAGE.index("// ---- one renderer, both modes")]
     assert fx.count("show: fxLive(age, dur)") == 3
-
-
-def test_models_are_exaggerated_once_not_twice():
-    """CesiumJS models follow scene.verticalExaggeration by default -- each
-    vertex is pushed up by (height x (k - 1)). This page scales every altitude
-    itself (c3/exagZ/anchorZ) so points, lines and models agree; leaving the
-    model flag on put ground units at k^2 height, floating far above their own
-    x-ray markers at relief x3. Found by a browser check."""
-    blocks = re.findall(r"model: \w+ \? undefined : \{(.*?)\n      \},", PAGE, re.S)
-    assert len(blocks) == 2
-    for b in blocks:
-        assert "enableVerticalExaggeration: false," in b

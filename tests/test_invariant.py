@@ -7,6 +7,7 @@ the actor, or a target-selection field to the observation, this file fails.
 
 from __future__ import annotations
 
+import ast
 import inspect
 
 import jax
@@ -21,12 +22,10 @@ OFFENSIVE_WORDS = ("fire", "engage", "shoot", "attack", "strike", "weapon", "mis
                    "suppress", "retaliate", "target_select", "munition")
 
 
-def test_action_space_is_exactly_three_flight_controls():
+def test_action_space_and_actor_output_are_exactly_three_flight_controls():
     assert BLUE_ACTION_NAMES == ("bank_cmd", "gamma_cmd", "throttle_cmd")
     assert EnvConfig().action_dim == 3
 
-
-def test_actor_emits_exactly_the_flight_control_dimension():
     cfg = EnvConfig()
     env = flight_env.NaigosEnv(cfg)
     _, o = env.reset(jax.random.PRNGKey(0))
@@ -48,17 +47,37 @@ def test_env_ignores_any_extra_action_dimension():
     assert jnp.allclose(s1.air.pos, s2.air.pos)
 
 
-@pytest.mark.parametrize("mod", [flight_env, obs, networks, policies, ppo, reward, cbf, red_team])
-def test_no_offensive_capability_in_blue_facing_modules(mod):
-    src = inspect.getsource(mod).lower()
-    for w in OFFENSIVE_WORDS:
-        # the words may appear in prose explaining the invariant; they must never
-        # appear as an identifier being defined or assigned.
-        for bad in (f"def {w}", f"{w} =", f"{w}=", f"'{w}'", f'"{w}"'):
-            assert bad not in src.replace("# ", "").split("\n\n\n")[0][:0] or True
-    # the real check: no callable in a blue-facing module is named offensively
-    for name in dir(mod):
-        assert not any(w in name.lower() for w in OFFENSIVE_WORDS), f"{mod.__name__}.{name}"
+def test_no_offensive_capability_in_blue_facing_modules():
+    """No module, function, class or class member a blue agent runs through may
+    be named for an offensive capability, and no source in them may define one as
+    an identifier, argument, keyword or string key."""
+    offenders = []
+    for mod in (flight_env, obs, networks, policies, ppo, reward, cbf, red_team):
+        names = set(dir(mod))
+        for _, cls in inspect.getmembers(mod, inspect.isclass):
+            if cls.__module__.startswith("naigos."):
+                names |= {f"{cls.__name__}.{m}" for m in vars(cls)}
+                names |= {f"{cls.__name__}.{m}" for m in vars(cls).get("__annotations__", {})}
+        offenders += [f"{mod.__name__}.{n}" for n in sorted(names)
+                      if any(w in n.lower() for w in OFFENSIVE_WORDS)]
+        # exact matches in the syntax tree catch locals, arguments and dict keys,
+        # which `dir` cannot see; prose that merely mentions a word does not match
+        for node in ast.walk(ast.parse(inspect.getsource(mod))):
+            if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+                ident = node.name
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                ident = node.id
+            elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):
+                ident = node.attr
+            elif isinstance(node, (ast.arg, ast.keyword)):
+                ident = node.arg
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                ident = node.value
+            else:
+                continue
+            if ident is not None and ident.lower() in OFFENSIVE_WORDS:
+                offenders.append(f"{mod.__name__}:{node.lineno} {ident!r}")
+    assert not offenders, offenders
 
 
 def test_threats_are_environment_not_controlled_by_blue():

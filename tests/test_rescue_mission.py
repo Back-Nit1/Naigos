@@ -124,30 +124,31 @@ def test_cleared_rescue_commits_boards_and_counts_only_on_delivery():
     assert d.OUTCOMES[r.c.finish()["outcome"][0]] == "primary"
 
 
-@pytest.mark.parametrize("kw, view", [
-    (dict(scenario=d.Scenario(approval_step=d.NEVER)), {}),
-    (dict(scenario=d.Scenario(weather_closed_step=2)), {}),
-    (dict(scenario=d.Scenario(comms_lost_step=0)), {}),  # the approval never arrives
-    (dict(), {"confidence": 0.5}),
-    (dict(card=replace(RESCUE_CARD, support_required=True), scenario=d.Scenario(support_lost_step=2)), {}),
-])
-def test_refused_commit_is_recorded_and_holds(kw, view):
-    r = Rig(**kw)
-    r.verify(**view)
-    r.tick(5)
-    assert r.ch() == "HOLD" and r.c.planes[0].phase == "VERIFY"
-    assert r.c.refused[0] > 0 and r.c.people()["aboard"] == 0
-    rec = next(t for t in r.c.trace if t["kind"] == "refused_commit")
-    assert rec["aircraft"] == 0 and rec["group"] == 1 and not rec["facts"]["checks_pass"]
+def test_refused_commit_is_recorded_and_holds():
+    cases = [
+        (dict(scenario=d.Scenario(approval_step=d.NEVER)), {}),
+        (dict(scenario=d.Scenario(weather_closed_step=2)), {}),
+        (dict(scenario=d.Scenario(comms_lost_step=0)), {}),  # the approval never arrives
+        (dict(), {"confidence": 0.5}),
+        (dict(card=replace(RESCUE_CARD, support_required=True), scenario=d.Scenario(support_lost_step=2)), {}),
+    ]
+    for kw, view in cases:
+        r = Rig(**kw)
+        r.verify(**view)
+        r.tick(5)
+        assert r.ch() == "HOLD" and r.c.planes[0].phase == "VERIFY", (kw, view)
+        assert r.c.refused[0] > 0 and r.c.people()["aboard"] == 0, (kw, view)
+        rec = next(t for t in r.c.trace if t["kind"] == "refused_commit")
+        assert rec["aircraft"] == 0 and rec["group"] == 1 and not rec["facts"]["checks_pass"], (kw, view)
 
 
-@pytest.mark.parametrize("view", [{"lz_clear": False}, {"pose_signal": "NONE"}, {"is_blurry": True}])
-def test_without_a_confirmed_look_there_is_no_report_and_no_boarding(view):
-    r = Rig()
-    r.verify(**view)
-    r.tick(8)
-    assert r.c.contacts[0].report_t is None and r.ch() == "CONTINUE"
-    assert r.c.people()["aboard"] == 0
+def test_without_a_confirmed_look_there_is_no_report_and_no_boarding():
+    for view in ({"lz_clear": False}, {"pose_signal": "NONE"}, {"is_blurry": True}):
+        r = Rig()
+        r.verify(**view)
+        r.tick(8)
+        assert r.c.contacts[0].report_t is None and r.ch() == "CONTINUE", view
+        assert r.c.people()["aboard"] == 0, view
 
 
 def test_no_decider_can_commit_past_the_limits():
@@ -292,14 +293,11 @@ def test_nothing_clears_a_loss():
     assert d.OUTCOMES[t["outcome"][0]] == "loss"
 
 
-def test_loss_seen_only_by_step_latches_too():
+def test_loss_latches_when_seen_only_by_step_and_after_a_safe_exit():
     r = Rig()
     r.alive[3] = False
     r.tick(alive=np.ones(B, bool))
     assert r.c.lost[3]
-
-
-def test_loss_after_a_safe_exit_still_latches():
     r = Rig()
     r.board()
     r.home()
@@ -333,6 +331,8 @@ def test_no_respawn_and_goal_and_available_are_fixed():
     for bad in (0, 6):
         with pytest.raises(ValueError):
             Rig(goal=bad)
+    with pytest.raises(ValueError):
+        Rig(card=d.MissionCard(commit_radius_m=1_000.0))  # an invalid card is refused too
 
 
 def test_people_still_aboard_at_the_end_are_not_saved():
@@ -482,17 +482,17 @@ def test_action_shape_bounds_and_rejection_of_a_fourth_control():
         r.steer(np.zeros((B, 4), np.float32))
 
 
-@pytest.mark.parametrize("state", ["search", "dock", "hold", "leave", "reroute"])
-def test_policy_has_full_authority_above_lock_035(state):
-    decider = {"leave": d.always(d.ABORT), "reroute": d.always(d.REROUTE)}.get(state, d.rule_decide)
-    r = Rig(scenario=d.Scenario(approval_step=d.NEVER if state == "hold" else 0), decider=decider)
-    if state in ("dock", "hold"):
-        r.verify()
-    r.tick()
-    base = np.random.default_rng(1).uniform(-1, 1, (B, 3)).astype(np.float32)
-    np.testing.assert_array_equal(r.steer(base, np.full(B, 0.351)), base)
-    assert (r.c.guidance == 0).all()
-    assert not np.array_equal(r.steer(base, np.full(B, 0.2)), base)
+def test_policy_has_full_authority_above_lock_035():
+    for state in ("search", "dock", "hold", "leave", "reroute"):
+        decider = {"leave": d.always(d.ABORT), "reroute": d.always(d.REROUTE)}.get(state, d.rule_decide)
+        r = Rig(scenario=d.Scenario(approval_step=d.NEVER if state == "hold" else 0), decider=decider)
+        if state in ("dock", "hold"):
+            r.verify()
+        r.tick()
+        base = np.random.default_rng(1).uniform(-1, 1, (B, 3)).astype(np.float32)
+        np.testing.assert_array_equal(r.steer(base, np.full(B, 0.351)), base, err_msg=state)
+        assert (r.c.guidance == 0).all(), state
+        assert not np.array_equal(r.steer(base, np.full(B, 0.2)), base), state
 
 
 def test_guidance_weight_is_the_one_applied():
@@ -506,15 +506,15 @@ def test_guidance_weight_is_the_one_applied():
     assert g["max"] == pytest.approx(0.75) and g["mean"] == pytest.approx((4 * 0.75 + 1.125) / 8)
 
 
-@pytest.mark.parametrize("bearing, sign", [(0.5, -1), (-0.5, 1)])
-def test_reroute_is_displaced_away_from_the_track(bearing, sign):
-    r = Rig(decider=d.always(d.REROUTE))
-    r.tick(track_bearing=np.full(B, bearing))
-    wp = r.c._waypoint(0, r.pos[0], r.pos[0] + [20_000.0, 0.0, 0.0])
-    assert wp == pytest.approx(r.pos[0, :2] + [8_000.0, sign * 4_000.0])
-    assert np.sign(r.steer()[0, 0]) == sign
-    r.tick()  # no displayed track: nothing to steer away from
-    assert r.c._waypoint(0, r.pos[0], SITE) is None
+def test_reroute_is_displaced_away_from_the_track():
+    for bearing, sign in ((0.5, -1), (-0.5, 1)):
+        r = Rig(decider=d.always(d.REROUTE))
+        r.tick(track_bearing=np.full(B, bearing))
+        wp = r.c._waypoint(0, r.pos[0], r.pos[0] + [20_000.0, 0.0, 0.0])
+        assert wp == pytest.approx(r.pos[0, :2] + [8_000.0, sign * 4_000.0]), bearing
+        assert np.sign(r.steer()[0, 0]) == sign, bearing
+        r.tick()  # no displayed track: nothing to steer away from
+        assert r.c._waypoint(0, r.pos[0], SITE) is None, bearing
 
 
 def test_leaving_aircraft_is_steered_to_the_exit():
@@ -603,7 +603,7 @@ def test_tally_has_exactly_the_scorers_fields_and_counts_exposure():
     assert all(t[k].shape == (B,) for k in list(t)[3:])
 
 
-def test_trace_is_json_records_changes_only_and_ends_with_the_tally():
+def test_trace_and_frame_payload_are_json_and_end_with_the_tally():
     r = Rig()
     r.tick(5)
     assert len(r.c.trace) == B
@@ -618,9 +618,7 @@ def test_trace_is_json_records_changes_only_and_ends_with_the_tally():
     assert {"t", "aircraft", "phase", "group", "facts", "lead", "requested"} <= set(c)
     with pytest.raises(RuntimeError):
         r.tick()
-
-
-def test_mission_payload_is_json_and_carries_the_decision_block():
+    # the viewer's frame payload carries the same decision block
     r = Rig()
     r.board()
     geo = SimpleNamespace(to_wgs84=lambda x, y: (x * 0, y * 0))
@@ -635,23 +633,20 @@ def test_deadline_aborts_the_team():
     assert r.c.leaving.all() and r.c.justified.all()
 
 
-def test_invalid_card_is_refused():
-    with pytest.raises(ValueError):
-        Rig(card=d.MissionCard(commit_radius_m=1_000.0))
-
-
-@pytest.mark.parametrize("package", ["env", "rl", "data"])
-def test_simulation_never_imports_the_mission_package(package):
+def test_simulation_never_imports_the_mission_package():
     root = Path(__file__).parents[1]
-    for path in (root / "naigos" / package).rglob("*.py"):
-        parents = ".".join(path.relative_to(root).parts[:-1]).split(".")
-        for node in ast.walk(ast.parse(path.read_text())):
-            names = [a.name for a in node.names] if isinstance(node, ast.Import) else []
-            if isinstance(node, ast.ImportFrom):
-                base = parents[:len(parents) - node.level + 1] if node.level else []
-                base = ".".join(base + ([node.module] if node.module else []))
-                names = [base] + [f"{base}.{a.name}" for a in node.names]
-            assert not any(n == "naigos.mission" or n.startswith("naigos.mission.") for n in names), path
+    for package in ("env", "rl", "data"):
+        paths = list((root / "naigos" / package).rglob("*.py"))
+        assert paths, package
+        for path in paths:
+            parents = ".".join(path.relative_to(root).parts[:-1]).split(".")
+            for node in ast.walk(ast.parse(path.read_text())):
+                names = [a.name for a in node.names] if isinstance(node, ast.Import) else []
+                if isinstance(node, ast.ImportFrom):
+                    base = parents[:len(parents) - node.level + 1] if node.level else []
+                    base = ".".join(base + ([node.module] if node.module else []))
+                    names = [base] + [f"{base}.{a.name}" for a in node.names]
+                assert not any(n == "naigos.mission" or n.startswith("naigos.mission.") for n in names), path
 
 
 def test_a_missed_pass_flies_out_before_turning_back():

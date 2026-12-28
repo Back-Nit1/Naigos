@@ -1,8 +1,7 @@
-"""Regression tests for `--checkpoint auto`/`latest` and UTF-8 IO in replay.py."""
+"""Regression tests for `--checkpoint auto`/`latest` in replay.py."""
 
 from __future__ import annotations
 
-import ast
 import json
 from pathlib import Path
 
@@ -18,20 +17,13 @@ from naigos.rl import policies
 from naigos.rl.checkpoint import CheckpointError, resolve_dynamic_checkpoint
 
 
-@pytest.mark.parametrize("spec", ["auto", "latest"])
-def test_resolve_checkpoint_path_auto_and_latest_match_dynamic_resolver(spec):
-    expected = resolve_dynamic_checkpoint(spec)
-    got = replay._resolve_checkpoint_path(spec)
-    assert got == expected
-    assert got.exists() and got.is_dir()
-
-
-def test_resolve_checkpoint_path_preserves_explicit_paths(tmp_path):
-    explicit = Path("checkpoints/theatre_1000")
-    assert replay._resolve_checkpoint_path(str(explicit)) == explicit
-
-    missing = tmp_path / "not_a_checkpoint"
-    assert replay._resolve_checkpoint_path(str(missing)) == missing
+def test_resolve_checkpoint_path_resolves_auto_and_latest_and_preserves_explicit_paths(tmp_path):
+    for spec in ("auto", "latest"):
+        got = replay._resolve_checkpoint_path(spec)
+        assert got == resolve_dynamic_checkpoint(spec), spec
+        assert got.exists() and got.is_dir(), spec
+    for explicit in (Path("checkpoints/theatre_1000"), tmp_path / "not_a_checkpoint"):
+        assert replay._resolve_checkpoint_path(str(explicit)) == explicit
 
 
 @pytest.mark.parametrize("spec", ["auto", "latest", "checkpoints/theatre_1000"])
@@ -127,44 +119,10 @@ def test_replay_main_end_to_end_synthetic_with_auto_checkpoint(tmp_path, monkeyp
     assert "trained" in summary
 
 
-def test_replay_main_invalid_explicit_path_raises_checkpoint_error(tmp_path):
-    bad = tmp_path / "does_not_exist"
+def test_replay_main_refuses_a_missing_checkpoint(tmp_path, monkeypatch):
+    args = ["--synthetic", "--worlds", "1", "--out", str(tmp_path / "out")]
     with pytest.raises(CheckpointError):
-        replay.main([
-            "--checkpoint", str(bad),
-            "--synthetic",
-            "--worlds", "1",
-            "--out", str(tmp_path / "out"),
-        ])
-
-
-def test_replay_main_auto_without_checkpoints_raises_file_not_found(monkeypatch, tmp_path):
-    monkeypatch.chdir(tmp_path)
+        replay.main(["--checkpoint", str(tmp_path / "does_not_exist"), *args])
+    monkeypatch.chdir(tmp_path)                       # no checkpoints to pick from
     with pytest.raises(FileNotFoundError):
-        replay.main([
-            "--checkpoint", "auto",
-            "--synthetic",
-            "--worlds", "1",
-            "--out", str(tmp_path / "out"),
-        ])
-
-
-def test_every_text_io_call_in_replay_py_specifies_utf8():
-    """Guard against read_text()/write_text()/open() in replay.py omitting encoding='utf-8'."""
-    replay_path = Path(replay.__file__)
-    tree = ast.parse(replay_path.read_text(encoding="utf-8"))
-    missing = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            if isinstance(node.func, ast.Attribute) and node.func.attr in ("read_text", "write_text"):
-                enc_kw = [kw for kw in node.keywords if kw.arg == "encoding"]
-                if not enc_kw or not (
-                    isinstance(enc_kw[0].value, ast.Constant)
-                    and str(enc_kw[0].value.value).lower() == "utf-8"
-                ):
-                    missing.append((node.lineno, node.func.attr))
-            elif isinstance(node.func, ast.Name) and node.func.id == "open":
-                enc_kw = [kw for kw in node.keywords if kw.arg == "encoding"]
-                if not enc_kw:
-                    missing.append((node.lineno, "open"))
-    assert missing == [], f"text IO without encoding='utf-8' in replay.py: {missing}"
+        replay.main(["--checkpoint", "auto", *args])

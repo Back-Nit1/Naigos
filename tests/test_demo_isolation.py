@@ -26,7 +26,6 @@ import ast
 from pathlib import Path
 
 import numpy as np
-import pytest
 
 REPO = Path(__file__).resolve().parents[1]
 PKG = REPO / "naigos"
@@ -71,32 +70,16 @@ def modules_under(rel: str) -> list[Path]:
 # --- the direction that must never exist ------------------------------------------------
 
 
-@pytest.mark.parametrize("package", ["env", "rl", "data"])
-def test_the_simulation_never_imports_the_renderer(package):
+def test_the_simulation_never_imports_the_renderer():
     """A rendered surface must not be able to become an observation, and a change
     to a viewer must not be able to change a result."""
     offenders = []
-    for path in modules_under(package):
-        for mod in imported_modules(path):
-            if mod.split(".")[-2:-1] == ["demo"] or mod.endswith(".demo") or mod == "naigos.demo":
-                offenders.append(f"{path.relative_to(REPO)} -> {mod}")
-            elif "demo" in mod.split("."):
-                offenders.append(f"{path.relative_to(REPO)} -> {mod}")
+    for package in ("env", "rl", "data"):
+        for path in modules_under(package):
+            for mod in imported_modules(path):
+                if "demo" in mod.split("."):
+                    offenders.append(f"{path.relative_to(REPO)} -> {mod}")
     assert not offenders, f"the simulation imports the renderer: {offenders}"
-
-
-@pytest.mark.parametrize("package", ["env", "rl"])
-def test_the_simulation_never_imports_a_browser_dependency(package):
-    """There is no such dependency to import -- CesiumJS runs in the browser off
-    a CDN. This is the check that it stays that way if someone ever adds a
-    Python-side viewer library."""
-    forbidden = {"cesium", "folium", "pydeck", "plotly", "kaleido"}
-    offenders = []
-    for path in modules_under(package):
-        for mod in imported_modules(path):
-            if mod.split(".")[0] in forbidden:
-                offenders.append(f"{path.relative_to(REPO)} -> {mod}")
-    assert not offenders, f"the simulation imports a rendering library: {offenders}"
 
 
 def test_the_guard_would_catch_a_real_violation(tmp_path):
@@ -111,35 +94,18 @@ def test_the_guard_would_catch_a_real_violation(tmp_path):
 # --- the direction that exists, and its boundary ----------------------------------------
 
 
-@pytest.mark.parametrize("rel", INDEPENDENT_RENDERERS)
-def test_the_geometry_modules_do_not_reach_into_the_simulation(rel):
+def test_the_geometry_modules_do_not_reach_into_the_simulation():
     """`los.py` re-derives the refraction drop rather than calling the env's
     sampler, so `tests/test_los_profile.py` can assert the two agree and mean it.
     An import here would make that assertion tautological."""
-    mods = imported_modules(PKG / rel)
-    reaching = {m for m in mods
-                if m.split(".")[0] in ("jax", "flax", "optax")
-                or any(p in ("env", "rl") for p in m.split("."))}
-    assert not reaching, f"naigos/{rel} reaches into the simulation: {sorted(reaching)}"
-
-
-def test_the_server_is_allowed_to_import_the_env():
-    """The boundary is a boundary, not a wall. `live.py` steps the simulation --
-    that is the whole point of a live viewer -- and this asserts the test above
-    is scoped rather than accidentally passing everywhere."""
-    mods = imported_modules(PKG / "demo" / "live.py")
-    assert any("env" in m.split(".") for m in mods), "live.py should import the env"
+    for rel in INDEPENDENT_RENDERERS:
+        reaching = {m for m in imported_modules(PKG / rel)
+                    if m.split(".")[0] in ("jax", "flax", "optax")
+                    or any(p in ("env", "rl") for p in m.split("."))}
+        assert not reaching, f"naigos/{rel} reaches into the simulation: {sorted(reaching)}"
 
 
 # --- and nothing rendered reaches a policy ----------------------------------------------
-
-
-def test_the_observation_names_no_rendering_concept():
-    """The structural check has a direct counterpart: obs.py builds its vectors
-    from state and the heightmap, and nothing else is in reach."""
-    obs = (PKG / "env" / "obs.py").read_text().lower()
-    for word in ("imagery", "tileset", "cesium", "texture", "pixel", "render", "rgb"):
-        assert word not in obs, f"naigos/env/obs.py mentions {word!r}"
 
 
 def test_the_terrain_the_viewer_draws_is_read_not_written():

@@ -175,16 +175,12 @@ def test_the_hud_has_four_separate_surface_lines():
     block = PAGE[PAGE.index("physics urban obstacles\n"):PAGE.index("// --------------------------------------------------------------- city layer")]
     assert "URBAN_THEMES" not in block and "THEME" not in block and 'getRoute("/urban")' not in block
     assert 'VISUAL.mode === "physics"' in block and 'getRoute("/physics_urban")' in block
-
-
-def test_physics_page_draws_nothing_when_unavailable():
-    block = PAGE[PAGE.index("physics urban obstacles\n"):PAGE.index("// --------------------------------------------------------------- city layer")]
-    assert 'PHYSU.state === "available"' in block
-    assert "unavailable" in block and 'getRoute("/urban")' not in block
+    # nothing is drawn, and nothing substituted, when the artifact is unavailable
+    assert 'PHYSU.state === "available"' in block and "unavailable" in block
 
 
 def _node(js: str):
-    r = subprocess.run([NODE, "-e", js], capture_output=True, text=True, timeout=60)
+    r = subprocess.run([NODE, "-"], input=js, capture_output=True, text=True, encoding="utf-8", timeout=60)
     assert r.returncode == 0, r.stderr
     return json.loads(r.stdout)
 

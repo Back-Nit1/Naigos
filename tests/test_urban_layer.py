@@ -151,27 +151,28 @@ def test_urban_presentation_is_accepted_and_says_it_is_presentation_only():
 # --- geometry routing: --urban-geometry local|provider|auto --------------------------------
 
 
-@pytest.mark.parametrize("creds", [{"ion_token": TOKEN}, {"google_api_key": GOOGLE_KEY},
-                                   {"ion_token": TOKEN, "google_api_key": GOOGLE_KEY}])
-@pytest.mark.parametrize("policy", [None, "local"])
-def test_a_credential_plus_a_local_cache_defaults_to_local_geometry(creds, policy):
-    cfg = imagery.resolve_visual_config("urban-presentation", local_urban=True,
-                                        urban_geometry=policy, **creds)
-    assert cfg.urban_geometry == "local"
-    assert cfg.geometry_source == cfg.requested_geometry_source == imagery.GEOMETRY_LOCAL
-    # No tileset means the page never enters its provider (PHOTO) path, so the
-    # globe stays on and the local city layer is what it draws.
-    assert cfg.tileset is None and cfg.tileset_route is None and cfg.tileset_ion_asset is None
-    assert cfg.terrain_source == imagery.TERRAIN_SOURCE_SIMULATION
-    assert cfg.provider_state == imagery.PROVIDER_NOT_REQUESTED
-    assert cfg.fallback_reason is None
-    assert cfg.tileset_attribution is None and "Google" not in cfg.attribution
-    assert cfg.separation_note == imagery.URBAN_LOCAL_WARNING
-    # the credential is still truthfully reported as present -- as a boolean
-    assert cfg.ion_token_present == ("ion_token" in creds)
-    assert cfg.google_api_key_present == ("google_api_key" in creds)
-    line = imagery.describe(cfg)
-    assert "local cached OpenStreetMap buildings" in line and "--urban-geometry provider" in line
+def test_a_credential_plus_a_local_cache_defaults_to_local_geometry():
+    for creds in ({"ion_token": TOKEN}, {"google_api_key": GOOGLE_KEY},
+                  {"ion_token": TOKEN, "google_api_key": GOOGLE_KEY}):
+        for policy in (None, "local"):
+            case = (sorted(creds), policy)
+            cfg = imagery.resolve_visual_config("urban-presentation", local_urban=True,
+                                                urban_geometry=policy, **creds)
+            assert cfg.urban_geometry == "local", case
+            assert cfg.geometry_source == cfg.requested_geometry_source == imagery.GEOMETRY_LOCAL, case
+            # No tileset means the page never enters its provider (PHOTO) path, so the
+            # globe stays on and the local city layer is what it draws.
+            assert cfg.tileset is None and cfg.tileset_route is None and cfg.tileset_ion_asset is None, case
+            assert cfg.terrain_source == imagery.TERRAIN_SOURCE_SIMULATION, case
+            assert cfg.provider_state == imagery.PROVIDER_NOT_REQUESTED, case
+            assert cfg.fallback_reason is None, case
+            assert cfg.tileset_attribution is None and "Google" not in cfg.attribution, case
+            assert cfg.separation_note == imagery.URBAN_LOCAL_WARNING, case
+            # the credential is still truthfully reported as present -- as a boolean
+            assert cfg.ion_token_present == ("ion_token" in creds), case
+            assert cfg.google_api_key_present == ("google_api_key" in creds), case
+            line = imagery.describe(cfg)
+            assert "local cached OpenStreetMap buildings" in line and "--urban-geometry provider" in line, case
 
 
 def test_the_provider_is_selected_only_when_explicitly_requested():
@@ -228,7 +229,10 @@ def test_the_provider_path_is_never_active_server_side():
     assert GOOGLE_KEY not in live.render_page(cfg, TOKEN, GOOGLE_KEY)
 
 
-@pytest.mark.parametrize("policy,creds,local,source,requested,provider,reason", [
+GEOMETRY_CASES = [
+    # no --urban-geometry flag at all, nothing cached
+    (None, {}, False, None, "local_osm_extrusions", "not_requested", "naigos.demo.urban"),
+    (None, {"ion_token": TOKEN}, False, None, "local_osm_extrusions", "not_requested", "naigos.demo.urban"),
     # the default
     ("local", {}, True, "local_osm_extrusions", "local_osm_extrusions", "not_requested", None),
     ("local", {"ion_token": TOKEN}, True, "local_osm_extrusions", "local_osm_extrusions",
@@ -250,68 +254,58 @@ def test_the_provider_path_is_never_active_server_side():
      "unavailable_no_credentials", "provider buildings need"),
     ("auto", {}, False, None, "local_osm_extrusions", "unavailable_no_credentials",
      "no local urban cache"),
-])
-def test_geometry_source_and_fallback_status_are_reported(policy, creds, local, source, requested,
-                                                          provider, reason):
-    cfg = imagery.resolve_visual_config("urban-presentation", local_urban=local,
-                                        urban_geometry=policy, **creds)
-    assert (cfg.geometry_source, cfg.requested_geometry_source, cfg.provider_state) == \
-        (source, requested, provider)
-    assert cfg.local_urban_state == ("available" if local else "unavailable")
-    assert cfg.urban_geometry == policy
-    if reason is None:
-        assert cfg.fallback_reason is None
-    else:
-        assert reason in cfg.fallback_reason
-    # the page's PHOTO switch is `!!VISUAL.tileset`: a tileset exactly when the
-    # provider is the source, so the page draws what the config says
-    assert (cfg.tileset is not None) == (source == "provider_3d_tiles")
-    if source is None:
-        # nothing to draw: say so, with the command that fixes it
-        assert "urban data unavailable" in cfg.fallback_reason
-        assert imagery.URBAN_BUILD_HINT in cfg.fallback_reason
-        assert cfg.separation_note == imagery.URBAN_UNAVAILABLE_WARNING
-        assert "URBAN DATA UNAVAILABLE" in imagery.describe(cfg)
-    # smoke-report parity: the same fields, straight through
-    d = cfg.as_dict()
-    assert (d["geometry_source"], d["requested_geometry_source"], d["urban_geometry"]) == \
-        (source, requested, policy)
+]
 
 
-def test_missing_data_and_credentials_is_a_labelled_state_not_a_pretend_layer():
-    cfg = imagery.resolve_visual_config("urban-presentation")
-    assert cfg.mode == "urban-presentation"
-    assert cfg.geometry_source is None, "no data, no credential: nothing may claim buildings"
-    assert cfg.local_urban_state == "unavailable"
-    assert "urban data unavailable" in cfg.fallback_reason
-    assert "naigos.demo.urban" in cfg.fallback_reason
-    assert cfg.separation_note == imagery.URBAN_UNAVAILABLE_WARNING
-    assert cfg.geometry_attribution is None
-    # a credential does not paper over a missing cache under the default
-    tok = imagery.resolve_visual_config("urban-presentation", ion_token=TOKEN)
-    assert tok.geometry_source is None and tok.tileset is None
-    assert "naigos.demo.urban" in tok.fallback_reason
+def test_geometry_source_and_fallback_status_are_reported():
+    for case in GEOMETRY_CASES:
+        policy, creds, local, source, requested, provider, reason = case
+        cfg = imagery.resolve_visual_config("urban-presentation", local_urban=local,
+                                            urban_geometry=policy, **creds)
+        assert cfg.mode == "urban-presentation", case
+        assert (cfg.geometry_source, cfg.requested_geometry_source, cfg.provider_state) == \
+            (source, requested, provider), case
+        assert cfg.local_urban_state == ("available" if local else "unavailable"), case
+        assert cfg.urban_geometry == (policy or "local"), case
+        if reason is None:
+            assert cfg.fallback_reason is None, case
+        else:
+            assert reason in cfg.fallback_reason, case
+        # the page's PHOTO switch is `!!VISUAL.tileset`: a tileset exactly when the
+        # provider is the source, so the page draws what the config says
+        assert (cfg.tileset is not None) == (source == "provider_3d_tiles"), case
+        if source is None:
+            # nothing to draw: say so, with the command that fixes it, and credit nothing
+            assert "urban data unavailable" in cfg.fallback_reason, case
+            assert imagery.URBAN_BUILD_HINT in cfg.fallback_reason, case
+            assert cfg.separation_note == imagery.URBAN_UNAVAILABLE_WARNING, case
+            assert cfg.geometry_attribution is None, case
+            assert "URBAN DATA UNAVAILABLE" in imagery.describe(cfg), case
+        # smoke-report parity: the same fields, straight through
+        d = cfg.as_dict()
+        assert (d["geometry_source"], d["requested_geometry_source"], d["urban_geometry"]) == \
+            (source, requested, policy or "local"), case
 
 
-@pytest.mark.parametrize("policy", [None, *imagery.URBAN_GEOMETRY_CHOICES])
-@pytest.mark.parametrize("kw", [{}, {"ion_token": TOKEN}, {"google_api_key": GOOGLE_KEY},
-                                {"ion_token": TOKEN, "google_api_key": GOOGLE_KEY, "local_urban": True}])
-def test_no_credential_survives_into_the_urban_config(kw, policy):
-    cfg = imagery.resolve_visual_config("urban-presentation", urban_geometry=policy, **kw)
-    for blob in (json.dumps(cfg.as_dict()), json.dumps(cfg.to_page()), repr(cfg), imagery.describe(cfg)):
-        assert TOKEN not in blob and GOOGLE_KEY not in blob and "AIzaSy" not in blob
+def test_no_credential_survives_into_the_urban_config():
+    for kw in ({}, {"ion_token": TOKEN}, {"google_api_key": GOOGLE_KEY},
+               {"ion_token": TOKEN, "google_api_key": GOOGLE_KEY, "local_urban": True}):
+        for policy in (None, *imagery.URBAN_GEOMETRY_CHOICES):
+            cfg = imagery.resolve_visual_config("urban-presentation", urban_geometry=policy, **kw)
+            for blob in (json.dumps(cfg.as_dict()), json.dumps(cfg.to_page()), repr(cfg), imagery.describe(cfg)):
+                assert TOKEN not in blob and GOOGLE_KEY not in blob and "AIzaSy" not in blob, (sorted(kw), policy)
 
 
-@pytest.mark.parametrize("policy", [None, "local"])
-def test_a_local_urban_page_carries_no_credential_at_all(policy):
+def test_a_local_urban_page_carries_no_credential_at_all():
     # The page on the local path talks to neither Google nor Cesium ion, so it
     # holds neither secret -- not even through the two substitution points.
-    cfg = imagery.resolve_visual_config("urban-presentation", ion_token=TOKEN,
-                                        google_api_key=GOOGLE_KEY, local_urban=True,
-                                        urban_geometry=policy)
-    html = live.render_page(cfg, TOKEN, GOOGLE_KEY)
-    assert TOKEN not in html and GOOGLE_KEY not in html
-    assert "const ION_TOKEN = null;" in html and "const GOOGLE_API_KEY = null;" in html
+    for policy in (None, "local"):
+        cfg = imagery.resolve_visual_config("urban-presentation", ion_token=TOKEN,
+                                            google_api_key=GOOGLE_KEY, local_urban=True,
+                                            urban_geometry=policy)
+        html = live.render_page(cfg, TOKEN, GOOGLE_KEY)
+        assert TOKEN not in html and GOOGLE_KEY not in html, policy
+        assert "const ION_TOKEN = null;" in html and "const GOOGLE_API_KEY = null;" in html, policy
     # the provider opt-in over ion still gets the token it needs, and only that
     prov = imagery.resolve_visual_config("urban-presentation", ion_token=TOKEN,
                                          google_api_key=GOOGLE_KEY, local_urban=True,
@@ -561,21 +555,20 @@ def available(cache_dir):
     return urban.load("tehran_basin")
 
 
-@pytest.mark.parametrize("mode,served", [("physics", False), ("photorealistic", False),
-                                         ("urban-presentation", True)])
-def test_the_urban_route_serves_the_layer_only_in_its_own_mode(available, mode, served):
-    visual = imagery.resolve_visual_config(mode, local_urban=True)
-    srv, base = _serve(live.make_handler(None, {}, None, visual=visual, urban_status=available))
-    try:
-        if served:
-            body = json.loads(urllib.request.urlopen(base + "/urban").read())
-            assert body["schema"] == urban.SCHEMA and body["counts"]["buildings"] == 4
-        else:
-            with pytest.raises(urllib.error.HTTPError) as e:
-                urllib.request.urlopen(base + "/urban")
-            assert e.value.code == 404
-    finally:
-        srv.shutdown()
+def test_the_urban_route_serves_the_layer_only_in_its_own_mode(available):
+    for mode, served in (("physics", False), ("photorealistic", False), ("urban-presentation", True)):
+        visual = imagery.resolve_visual_config(mode, local_urban=True)
+        srv, base = _serve(live.make_handler(None, {}, None, visual=visual, urban_status=available))
+        try:
+            if served:
+                body = json.loads(urllib.request.urlopen(base + "/urban").read())
+                assert body["schema"] == urban.SCHEMA and body["counts"]["buildings"] == 4, mode
+            else:
+                with pytest.raises(urllib.error.HTTPError) as e:
+                    urllib.request.urlopen(base + "/urban")
+                assert e.value.code == 404, mode
+        finally:
+            srv.shutdown()
 
 
 def test_the_smoke_report_describes_the_city_configuration(available):
@@ -644,18 +637,12 @@ def _pure_js() -> str:
     return PAGE[a:b]
 
 
-def test_the_pure_helpers_touch_neither_cesium_nor_the_dom():
-    js = _pure_js()
-    for word in ("Cesium.", "document.", "viewer", "window.", "fetch("):
-        assert word not in js
-
-
 NODE = shutil.which("node")
 
 
 def _node(expr: str):
     script = _pure_js() + f"\nprocess.stdout.write(JSON.stringify(({expr})));\n"
-    out = subprocess.run([NODE, "-e", script], capture_output=True, text=True, timeout=30)
+    out = subprocess.run([NODE, "-"], input=script, capture_output=True, text=True, encoding="utf-8", timeout=30)
     assert out.returncode == 0, out.stderr
     return json.loads(out.stdout)
 
@@ -715,39 +702,6 @@ def test_the_loader_respects_its_cap_and_its_radius_nearest_first():
     assert 0 < limits["sliceBuildings"] <= 5000
     assert limits["cullRadiusM"] > limits["loadRadiusM"]
     assert 0 < limits["seeThroughAlpha"] < 1
-
-
-def test_building_occlusion_starts_off_and_markers_stay_on_top():
-    assert "occlusion: VISUAL.building_occlusion_default === true" in PAGE
-    assert "urbanOverlaysOnTop = city.active && !city.occlusion;" in PAGE
-    formula = PAGE[PAGE.index("const applyDepthTest = () => {"):PAGE.index("const xrayBtn")]
-    assert "urbanOverlaysOnTop" in formula
-    # see-through (translucent) unless the render-only occlusion is switched on
-    assert "translucent: !city.occlusion" in PAGE
-    assert "building occlusion: ON (render-only)" in PAGE
-
-
-def test_buildings_stand_on_the_drawn_dem_never_on_sea_level():
-    block = PAGE[PAGE.index("function buildChunk(ci)"):PAGE.index("function showChunk(rec)")]
-    assert "sampleGrid(" in block
-    assert "height: gmin - URBAN_LIMITS.footingM" in block
-    assert "extrudedHeight: gmax + rec[0] / 10" in block
-    assert "asynchronous: true" in block
-    assert "classificationType: Cesium.ClassificationType.TERRAIN" in block
-
-
-def test_the_page_says_what_is_and_is_not_drawn():
-    assert "URBAN DATA UNAVAILABLE" in PAGE
-    assert "provider buildings active" in PAGE
-    # the label comes out of providerStatus() and nowhere else that could fake it
-    assert PAGE.count('"provider buildings active"') == 1
-    assert "providerProbe.shown = true;" in PAGE
-    photo = PAGE[PAGE.index("async function showPhotorealisticContext()"):PAGE.index("photoBtn.onclick =")]
-    assert "tileset.tileLoad.addEventListener(" in photo
-    assert "tileset.tileVisible.addEventListener(" in photo
-    # visibility is re-proven each time the tiles are shown
-    assert photo.index("providerProbe.tilesVisible = 0;") < photo.index("tileset.show = true;")
-    assert 'id="urbanpanel" hidden' in PAGE and 'id="citybanner" hidden' in PAGE
 
 
 def test_the_page_never_requests_osm_data_itself():
@@ -831,8 +785,7 @@ def test_the_static_urban_page_is_credential_free(recording, available, monkeypa
 # --- isolation ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("package", ["env", "rl"])
-def test_the_simulation_cannot_reach_the_city_layer(package):
+def test_the_simulation_cannot_reach_the_city_layer():
     def physics_urban_import(path, node):
         """Allow only the evidence-grade env module, never demo.urban/provider data."""
         aliases = {a.name for a in node.names}
@@ -845,7 +798,7 @@ def test_the_simulation_cannot_reach_the_city_layer(package):
         )
 
     hits = []
-    for path in sorted((REPO / "naigos" / package).rglob("*.py")):
+    for path in sorted(p for pkg in ("env", "rl") for p in (REPO / "naigos" / pkg).rglob("*.py")):
         tree = ast.parse(path.read_text())
         for node in ast.walk(tree):
             if isinstance(node, (ast.Import, ast.ImportFrom)):

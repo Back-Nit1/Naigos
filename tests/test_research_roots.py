@@ -34,16 +34,15 @@ def _roots_in_subprocess(env_extra: dict) -> dict:
     return json.loads(out.stdout)
 
 
-def test_local_defaults_are_the_repository_directories():
-    got = _roots_in_subprocess({})
-    assert got["cache"] == str(REPO / "data_cache")
-    assert got["manifest"] == str(REPO / "data_cache" / "manifest.json")
-    assert got["components"] == str(REPO / "components")
+def test_roots_come_from_the_repository_unless_the_environment_says_otherwise(tmp_path):
+    for env in ({}, {"NAIGOS_CACHE_DIR": "", "NAIGOS_COMPONENTS_DIR": ""}):  # empty keeps the default
+        got = _roots_in_subprocess(env)
+        assert got["cache"] == str(REPO / "data_cache"), env
+        assert got["manifest"] == str(REPO / "data_cache" / "manifest.json"), env
+        assert got["components"] == str(REPO / "components"), env
     assert roots.default_roots().cache_dir == REPO / "data_cache"
     assert roots.default_roots().components_dir == REPO / "components"
 
-
-def test_environment_overrides_both_roots(tmp_path):
     got = _roots_in_subprocess({
         "NAIGOS_CACHE_DIR": str(tmp_path / "c"),
         "NAIGOS_COMPONENTS_DIR": str(tmp_path / "k"),
@@ -53,12 +52,6 @@ def test_environment_overrides_both_roots(tmp_path):
         "manifest": str(tmp_path / "c" / "manifest.json"),
         "components": str(tmp_path / "k"),
     }
-
-
-def test_an_empty_environment_value_keeps_the_default():
-    got = _roots_in_subprocess({"NAIGOS_CACHE_DIR": "", "NAIGOS_COMPONENTS_DIR": ""})
-    assert got["cache"] == str(REPO / "data_cache")
-    assert got["components"] == str(REPO / "components")
 
 
 def test_explicit_roots_redirect_writes_and_reads_then_restore(tmp_path):
@@ -84,19 +77,15 @@ def test_explicit_roots_redirect_writes_and_reads_then_restore(tmp_path):
     assert "t/root" not in cache.load_manifest()
 
 
-def test_roots_are_restored_after_an_exception(tmp_path):
-    before = roots.current_roots()
-    with pytest.raises(RuntimeError):
-        with roots.research_roots(cache_dir=tmp_path):
-            raise RuntimeError("snapshot build failed")
-    assert roots.current_roots() == before
-
-
-def test_one_root_can_be_overridden_alone(tmp_path):
+def test_a_single_override_leaves_the_other_root_and_an_exception_restores_both(tmp_path):
     before = roots.current_roots()
     with roots.research_roots(components_dir=tmp_path) as r:
         assert r.components_dir == tmp_path
         assert r.cache_dir == before.cache_dir
+    with pytest.raises(RuntimeError):
+        with roots.research_roots(cache_dir=tmp_path):
+            raise RuntimeError("snapshot build failed")
+    assert roots.current_roots() == before
 
 
 def test_the_theatre_loader_follows_the_cache_root(tmp_path):

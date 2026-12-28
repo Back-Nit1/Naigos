@@ -33,7 +33,7 @@ def comp(cid: str) -> dict:
 # --- the AOI and its components -----------------------------------------------------------
 
 
-def test_the_definition_is_a_bounded_civil_envelope():
+def test_the_definition_components_and_airfields_are_civil_cited_and_fingerprinted():
     a = get_aoi(AOI)
     assert a.scoped and a.dem_source == "copernicus_dem" and a.country == "AE"
     w, h = a.span_km()
@@ -41,10 +41,6 @@ def test_the_definition_is_a_bounded_civil_envelope():
     assert a.exclude_military_airfields
     assert a.scenario == "notional contested-airspace simulation"
     assert "not an airport, port or sensitive-site study" in a.bounds_policy
-
-
-def test_every_component_is_present_cited_and_carries_the_fingerprint():
-    a = get_aoi(AOI)
     for cid in ("env.aoi", "data.terrain_dem", "data.airfields", "data.atmosphere",
                 "data.flight_envelope", "model.detection", "research.agent", "demo.imagery"):
         c = comp(cid)
@@ -63,6 +59,12 @@ def test_every_component_is_present_cited_and_carries_the_fingerprint():
         assert keys and all(a.fingerprint in k for k in keys), (cid, keys)
     assert comp("data.terrain_dem")["cached_artifacts"][0]["url"].startswith(
         "https://copernicus-dem-30m.s3.amazonaws.com")
+    af = comp("data.airfields")
+    names = [x["name"] for x in af["parameters"]["airfields"]]
+    assert names and all("air base" not in n.lower() and "military" not in n.lower() for n in names)
+    assert af["evidence"]["dem_cross_check"]["abs_max_delta_m"] < 20.0
+    for x in af["parameters"]["airfields"]:
+        assert a.west <= x["lon"] <= a.east and a.south <= x["lat"] <= a.north
 
 
 def test_provenance_matches_the_cache_when_it_is_present():
@@ -101,43 +103,24 @@ def test_a_second_research_run_uses_the_cache(tmp_path, monkeypatch):
         assert atmosphere.fetch_profile(a).path == "atmosphere/x.json"
 
 
-def test_only_civil_airfields_are_start_geometry():
-    af = comp("data.airfields")
-    names = [x["name"] for x in af["parameters"]["airfields"]]
-    assert names and all("air base" not in n.lower() and "military" not in n.lower() for n in names)
-    assert af["evidence"]["dem_cross_check"]["abs_max_delta_m"] < 20.0
-    a = get_aoi(AOI)
-    for x in af["parameters"]["airfields"]:
-        assert a.west <= x["lon"] <= a.east and a.south <= x["lat"] <= a.north
-
-
 # --- georeference: non-sensitive public references ----------------------------------------
 
 
-def test_the_theatre_lands_on_the_gulf_coast():
+def test_the_dem_is_georeferenced_to_public_references():
+    """A datum, zone or axis error shows up here as tens to hundreds of metres."""
     s = viewer_sampler(AOI)
     m = s.m
     assert 54.9 < m["west"] < 55.1 and 55.7 < m["east"] < 55.9
     assert 25.0 < m["south"] < 25.1 and 25.3 < m["north"] < 25.4
-
-
-@pytest.mark.parametrize("name,lon,lat,published_m,tol_m", [
-    # open water of the Gulf, well offshore: the sea surface
-    ("open sea, north-west of the coast", 55.06, 25.22, 0.0, 6.0),
-    # OurAirports' published field elevation of the civil international
-    # airport (62 ft), a public aeronautical reference -- not a military site
-    ("civil international airport reference point", 55.370992, 25.24979, 18.9, 20.0),
-])
-def test_dem_elevation_matches_public_references(name, lon, lat, published_m, tol_m):
-    """The viewer's own terrain grid against independent published figures: a
-    datum, zone or axis error shows up here as tens to hundreds of metres."""
-    h = viewer_sampler(AOI)(lon, lat)
-    assert abs(h - published_m) < tol_m, f"{name}: DEM {h:.1f} m vs published {published_m} m"
-
-
-def test_the_weather_model_ground_height_agrees_with_the_dem():
-    """Open-Meteo reports the terrain height at the REQUESTED point (the AOI
-    centre, rounded as the request sent it), not at the model cell it names."""
+    for name, lon, lat, published_m, tol_m in (
+        # open water of the Gulf, well offshore: the sea surface
+        ("open sea, north-west of the coast", 55.06, 25.22, 0.0, 6.0),
+        # OurAirports' published field elevation of the civil international
+        # airport (62 ft), a public aeronautical reference -- not a military site
+        ("civil international airport reference point", 55.370992, 25.24979, 18.9, 20.0),
+    ):
+        h = viewer_sampler(AOI)(lon, lat)
+        assert abs(h - published_m) < tol_m, f"{name}: DEM {h:.1f} m vs published {published_m} m"
     site = comp("data.atmosphere")["evidence"]["site"]
     lat, lon = (round(v, 4) for v in get_aoi(AOI).center)
     h = viewer_sampler(AOI)(lon, lat)
@@ -155,14 +138,12 @@ def theatre():
         return env_from_theatre(aoi=AOI, n_blue=4, n_threat=10, cell_m=1500.0)
 
 
-def test_the_env_builds_from_the_normal_path(theatre):
+def test_the_env_is_the_normal_one_with_generic_threats_and_evasive_blue(theatre):
+    from naigos.env.config import BLUE_ACTION_NAMES
+
     cfg, hmap, notes = theatre
     assert notes["theatre"] == AOI and hmap.shape == (cfg.terrain.ny, cfg.terrain.nx)
     assert float(hmap.max()) < 400.0, "a flat coastal theatre"
-
-
-def test_threats_are_the_generic_classes_with_generic_ranges(theatre):
-    cfg, _, _ = theatre
     tehran = json.loads((REPO / "components" / "aoi" / "tehran_basin" / "model.detection.json")
                         .read_text())["parameters"]["threat_classes"]
     ours = comp("model.detection")["parameters"]["threat_classes"]
@@ -172,19 +153,10 @@ def test_threats_are_the_generic_classes_with_generic_ranges(theatre):
     assert {k.label for k in cfg.threat_kinds} == set(ours)
     assert comp("model.detection")["invariants"][0].startswith("Blue never acts on a threat")
 
-
-def test_blue_is_evasive_only(theatre):
-    from naigos.env.config import BLUE_ACTION_NAMES
-
-    cfg, _, _ = theatre
     assert cfg.action_dim == 3 and BLUE_ACTION_NAMES == ("bank_cmd", "gamma_cmd", "throttle_cmd")
-
-
-def test_layouts_are_procedural_per_seed_and_reroll(theatre):
     from naigos.env.flight_env import NaigosEnv
     from naigos.env.terrain import sample_height
 
-    cfg, hmap, _ = theatre
     env = NaigosEnv(cfg, hmap=hmap)
     s0, _ = env.reset(jax.random.PRNGKey(0))
     s1, _ = env.reset(jax.random.PRNGKey(1))

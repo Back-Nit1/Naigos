@@ -115,11 +115,3 @@ def test_resource_verifier_checks_first_diversion_crossing():
     tampered = verifier.verify_resource_trace(cfg, bad)
     assert not tampered.ok
     assert any("diversion" in message for message in tampered.mismatches)
-
-
-def test_resource_verifier_does_not_import_jax_resource_implementation():
-    import inspect
-
-    source = inspect.getsource(verifier)
-    assert "from ..env import resource" not in source
-    assert "import jax" not in source

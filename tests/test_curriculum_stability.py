@@ -78,19 +78,15 @@ def reasons(decisions):
 STEADY = [0.50] * CUR.window_size
 
 
-def test_a_single_lucky_evaluation_does_not_promote():
-    """The headline claim. A settled policy draws one 0.95 and the level does
-    not move, because the statistic the threshold sees is the window mean."""
+def test_a_single_outlier_evaluation_moves_the_level_in_neither_direction():
+    """The headline claim. A settled policy draws one 0.95 (or one 0.02) and the
+    level does not move, because the threshold sees the window mean."""
     d = drive(CUR, [*STEADY, 0.95])
     assert set(levels(d)) == {0.5}, "an outlier promoted the level"
     assert d[-1].raw_survival == 0.95, "the outlier must still be recorded truthfully"
     assert d[-1].smoothed_survival == pytest.approx(0.59)
     assert d[-1].reason == "held"
 
-
-def test_a_single_unlucky_evaluation_does_not_demote():
-    """The same bug in the other direction, which is the more expensive one:
-    a spurious demotion throws away difficulty the policy had earned."""
     d = drive(CUR, [*STEADY, 0.02])
     assert set(levels(d)) == {0.5}
     assert d[-1].raw_survival == 0.02
@@ -127,13 +123,11 @@ def test_an_outlier_is_still_only_damped_not_ignored():
 # --- repeated evidence does move it ------------------------------------------
 
 
-def test_repeated_evidence_promotes():
+def test_repeated_evidence_promotes_and_demotes():
     d = drive(CUR, [0.90, 0.90, 0.90])
     assert reasons(d) == ["insufficient_evidence", "insufficient_evidence", "promoted"]
     assert d[-1].level_before == 0.5 and d[-1].level_after == pytest.approx(0.55)
 
-
-def test_repeated_evidence_demotes():
     d = drive(CUR, [0.10, 0.10, 0.10])
     assert reasons(d) == ["insufficient_evidence", "insufficient_evidence", "demoted"]
     assert d[-1].level_after == pytest.approx(0.45)
@@ -201,8 +195,6 @@ def test_thresholds_are_configurable():
 
 
 def test_level_bounds_clamp_and_report_a_hold_not_a_promotion():
-    """A level pinned at a bound did not move, so the row must not claim it did
-    -- but the statistic that wanted to move it is still recorded."""
     top = drive(CUR, [0.95] * 3, level=1.0)[-1]
     assert top.level_after == 1.0 and top.reason == "held"
     assert top.smoothed_survival == pytest.approx(0.95)
@@ -210,8 +202,6 @@ def test_level_bounds_clamp_and_report_a_hold_not_a_promotion():
     assert bottom.level_after == 0.0 and bottom.reason == "held"
     assert bottom.smoothed_survival == pytest.approx(0.05)
 
-
-def test_a_level_near_a_bound_steps_only_as_far_as_the_bound():
     d = drive(CUR, [0.95] * 3, level=0.98)[-1]
     assert d.level_after == 1.0 and d.reason == "promoted"
 
@@ -262,7 +252,9 @@ def test_smoothing_none_thresholds_the_newest_measurement():
 # --- telemetry ---------------------------------------------------------------
 
 
-def test_telemetry_records_raw_and_smoothed_truthfully_and_separately():
+def test_telemetry_records_raw_and_smoothed_without_restamping_the_level():
+    """`red_level` on a row means the level its metrics were measured at, so a
+    tick must report before/after under their own keys."""
     d = drive(CUR, [0.20, 0.40, 0.90])[-1]
     t = d.telemetry()
     assert t["curriculum_raw_survival"] == pytest.approx(0.90)
@@ -276,12 +268,6 @@ def test_telemetry_records_raw_and_smoothed_truthfully_and_separately():
     assert t["red_level_before"] == 0.5 and t["red_level_after"] == 0.5
     assert t["curriculum_reason"] in CURRICULUM_REASONS
 
-
-def test_telemetry_does_not_overwrite_the_level_a_row_was_measured_at():
-    """`red_level` on an evaluation row means "the level these metrics were
-    measured at". A tick merged onto that row must not restamp it with the level
-    it is about to move to, or every promotion row would attribute the old
-    theatre's metrics to the new theatre."""
     t = drive(CUR, [0.95] * 3)[-1].telemetry()
     assert "red_level" not in t
     assert t["red_level_before"] == 0.5 and t["red_level_after"] == pytest.approx(0.55)
@@ -355,9 +341,11 @@ def test_interrupting_and_resuming_the_state_makes_the_same_decisions():
 # --- configuration validation ------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "kwargs, match",
-    [
+def test_an_unusable_curriculum_is_refused_at_construction():
+    """Every one of these has a silent failure mode: an inverted dead band
+    promotes and demotes on the same measurement, a zero step never moves, a
+    window of zero has no statistic to threshold against."""
+    for kwargs, match in (
         ({"smoothing": "median"}, "smoothing must be one of"),
         ({"promote_survival": 1.5}, r"promote_survival must be a survival rate"),
         ({"demote_survival": -0.1}, r"demote_survival must be a survival rate"),
@@ -370,14 +358,10 @@ def test_interrupting_and_resuming_the_state_makes_the_same_decisions():
         ({"ewma_alpha": 1.5}, r"ewma_alpha must be in \(0, 1\]"),
         ({"min_evaluations": 0}, "min_evaluations must be at least 1"),
         ({"n_lo": 20, "n_hi": 4}, "must not exceed"),
-    ],
-)
-def test_an_unusable_curriculum_is_refused_at_construction(kwargs, match):
-    """Every one of these has a silent failure mode: an inverted dead band
-    promotes and demotes on the same measurement, a zero step never moves, a
-    window of zero has no statistic to threshold against."""
-    with pytest.raises(CurriculumError, match=match):
-        RedCurriculum(**kwargs)
+    ):
+        with pytest.raises(CurriculumError, match=match):
+            RedCurriculum(**kwargs)
+            pytest.fail(f"accepted {kwargs}")
 
 
 def test_a_survival_rate_outside_the_unit_interval_is_refused():

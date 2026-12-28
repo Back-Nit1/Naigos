@@ -44,7 +44,7 @@ SUPPORT = dataclasses.replace(CARD, support_required=True)
 APPROVAL = dataclasses.replace(CARD, approval_required=True)
 
 
-@pytest.mark.parametrize("card, scenario, decider, outcome", [
+PAIRED = [
     (CARD, d.Scenario(), d.rule_decide, d.PRIMARY),
     (SUPPORT, d.Scenario(), d.rule_decide, d.PRIMARY),
     (SUPPORT, d.Scenario(support_lost_step=40), d.rule_decide, d.JUSTIFIED_ABORT),
@@ -53,10 +53,14 @@ APPROVAL = dataclasses.replace(CARD, approval_required=True)
     (CARD, d.Scenario(), d.always(d.CONTINUE), d.UNAUTHORIZED),
     (CARD, d.Scenario(), d.always(d.ABORT), d.UNJUSTIFIED_ABORT),
     (CARD, d.Scenario(), d.always(d.DIVERT), d.UNJUSTIFIED_ABORT),
-])
-def test_paired_scenarios_end_as_the_rules_say(card, scenario, decider, outcome):
-    s, _ = fly(card, scenario, decider)
-    assert (np.asarray(s.outcome) == outcome).all(), np.asarray(s.outcome)
+
+]
+
+
+def test_paired_scenarios_end_as_the_rules_say():
+    for i, (card, scenario, decider, outcome) in enumerate(PAIRED):
+        s, _ = fly(card, scenario, decider)
+        assert (np.asarray(s.outcome) == outcome).all(), (i, d.OUTCOMES[outcome], np.asarray(s.outcome))
 
 
 def test_short_weather_hold_resumes_and_finishes():
@@ -144,10 +148,9 @@ def test_unsupported_configurations_are_refused():
         de.DecisionEnv(INNER, d.MissionCard(min_team=9))
 
 
-@pytest.mark.parametrize("mod", [d, de])
-def test_no_offensive_capability(mod):
+def test_no_offensive_capability():
     words = ("fire", "engage", "shoot", "attack", "strike", "weapon", "suppress", "retaliate", "munition")
-    names = [n.lower() for n in dir(mod)] + [c.lower() for c in d.CHOICES]
+    names = [n.lower() for mod in (d, de) for n in dir(mod)] + [c.lower() for c in d.CHOICES]
     names += [n.lower() for cls in (d.MissionCard, d.Facts, d.Scenario) for n in inspect.get_annotations(cls)]
     assert not [n for n in names if any(w in n for w in words)]
 

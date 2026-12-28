@@ -163,20 +163,14 @@ def test_plateau_off_is_the_fixed_iteration_loop_exactly(tmp_path):
 # --- bootstrap and claim gating --------------------------------------------
 
 
-def test_bootstrap_is_deterministic_under_an_explicit_seed():
+def test_bootstrap_is_seeded_and_bounds_known_distributions():
     v = [0.61, 0.70, 0.58, 0.66, 0.52, 0.63]
     assert p2.bootstrap_ci(v, seed=7) == p2.bootstrap_ci(v, seed=7)
     assert p2.bootstrap_ci(v, seed=7) != p2.bootstrap_ci(v, seed=8)
     assert p2.derived_seed(1, "a|b") == p2.derived_seed(1, "a|b") != p2.derived_seed(1, "a|c")
-
-
-def test_at_three_seeds_the_interval_is_the_observed_range():
-    # all-min and all-max resamples each have probability 1/27 > alpha/2, so the percentile bounds ARE min and max:
-    # a claim at n=3 is asserted only if every seed clears the comparator. Documented in the report, not hidden.
+    # at three seeds all-min and all-max resamples each have probability 1/27 > alpha/2, so the bounds ARE
+    # min and max: a claim at n=3 is asserted only if every seed clears the comparator
     assert p2.bootstrap_ci([0.61, 0.70, 0.58], seed=1) == pytest.approx((0.58, 0.70))
-
-
-def test_bootstrap_known_distribution():
     lo, hi = p2.bootstrap_ci([10.0, 10.1, 9.9, 10.05, 9.95], seed=0)
     assert 9.9 <= lo < 10.0 < hi <= 10.1
     assert p2.bootstrap_ci([1.0, 1.0, 1.0], [0.0], seed=0) == (1.0, 1.0)  # constant effect, no spread
@@ -238,7 +232,7 @@ def test_the_markdown_states_the_multiplicity_and_every_claim():
 # --- the plan ---------------------------------------------------------------
 
 
-def test_plan_is_the_15_run_matrix_and_is_reproducible():
+def test_plan_is_the_reproducible_15_run_matrix_and_submits_nothing():
     a, b = p2.plan_matrix(driver.THEATRES), p2.plan_matrix(driver.THEATRES)
     assert a == b and len(a["runs"]) == 15
     assert sum(r["kind"] == "single" for r in a["runs"]) == 12 and len({r["name"] for r in a["runs"]}) == 15
@@ -248,14 +242,12 @@ def test_plan_is_the_15_run_matrix_and_is_reproducible():
     assert a["cell_m"] == 500.0
     assert all(r["iterations_cap"] == 3000 for r in a["runs"])
     assert p2.plan_matrix(driver.THEATRES, seeds=(0, 1))["plan_sha256"] != a["plan_sha256"]
-
-
-def test_plan_submits_nothing_and_every_training_flag_is_present():
-    for r in p2.plan_matrix(driver.THEATRES)["runs"]:
+    for r in a["runs"]:
         cmd = " ".join(r["command"])
         assert "modal" not in cmd.lower() and "submit" not in cmd
         if r["kind"] == "single":
-            assert all(f in r["command"] for f in ("--route-mode", "--route-eval", "--map-randomize", "--edge-obs", "--plateau"))
+            assert all(f in r["command"] for f in
+                       ("--route-mode", "--route-eval", "--map-randomize", "--edge-obs", "--plateau"))
             assert r["command"][r["command"].index("--cell-m") + 1] == "500.0"
 
 

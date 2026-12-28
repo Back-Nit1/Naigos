@@ -41,7 +41,7 @@ def _terms_with_dive(dive_val: float, **overrides):
 # --- Task 1: RewardWeights.low_agl_dive -------------------------------------
 
 
-def test_low_agl_dive_penalizes_nonzero_and_preserves_zero():
+def test_low_agl_dive_is_penalised_and_scales_with_the_survival_weight():
     w = RewardWeights()
     assert w.low_agl_dive == -2.0
 
@@ -57,8 +57,6 @@ def test_low_agl_dive_penalizes_nonzero_and_preserves_zero():
     assert r_diving == pytest.approx(r_zero - 2.0, abs=1e-6)
     assert r_diving < r_zero
 
-
-def test_low_agl_dive_scales_with_survival_weight():
     w = RewardWeights()
     scaled = w.scaled(survival_w=0.6, efficiency_w=1.0)
     assert scaled.low_agl_dive == pytest.approx(-1.2)

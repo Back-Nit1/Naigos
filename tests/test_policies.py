@@ -53,15 +53,15 @@ def test_default_factory_is_the_existing_actor_with_the_same_parameter_tree_and_
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
-@pytest.mark.parametrize("edge_features", [False, True])
-def test_default_spec_matches_the_concrete_actor_parameter_count(edge_features):
-    cfg = CFG.replace(obs_edge_features=edge_features)
-    params = networks.Actor(cfg).init(jax.random.PRNGKey(5), *_inputs(cfg))
-    spec = policies.get_policy_spec(cfg)
-    assert spec.parameter_count == policies.count_parameters(params["params"])
+def test_default_spec_matches_the_concrete_actor_parameter_count():
+    for edge_features in (False, True):
+        cfg = CFG.replace(obs_edge_features=edge_features)
+        params = networks.Actor(cfg).init(jax.random.PRNGKey(5), *_inputs(cfg))
+        spec = policies.get_policy_spec(cfg)
+        assert spec.parameter_count == policies.count_parameters(params["params"]), edge_features
 
 
-def test_default_spec_pins_the_local_observation_and_three_control_contract():
+def test_default_spec_pins_the_local_three_control_memoryless_deployment_contract():
     spec = policies.get_policy_spec(CFG)
     assert spec.family is policies.PolicyFamily.DEEPSETS
     assert spec.version == "1"
@@ -73,9 +73,6 @@ def test_default_spec_pins_the_local_observation_and_three_control_contract():
     assert spec.action_contract.action.shape == (CFG.n_blue, 3)
     assert spec.action_contract.normalized_bounds == (-1.0, 1.0)
 
-
-def test_deployment_spec_requires_no_memory_or_critic_and_keeps_the_checkpoint_key():
-    spec = policies.get_policy_spec(CFG)
     assert spec.memory_requirements == policies.MemoryRequirements(
         recurrent=False,
         state_tensors=(),
@@ -106,7 +103,7 @@ def test_future_family_names_do_not_silently_fall_back_to_deepsets():
             policies.create_actor(CFG, family=family)
 
 
-def test_recurrent_actor_spec_memory_and_concrete_parameter_count():
+def test_recurrent_actor_spec_and_explicit_memory_with_three_controls():
     actor = policies.create_actor(CFG, family=policies.PolicyFamily.RECURRENT)
     memory = policies.initial_memory(CFG, family=policies.PolicyFamily.RECURRENT)
     variables = actor.init(jax.random.PRNGKey(9), *_inputs(), memory)
@@ -120,8 +117,6 @@ def test_recurrent_actor_spec_memory_and_concrete_parameter_count():
     assert len(spec.sha256) == 64
     assert spec.to_dict()["family"] == "recurrent"
 
-
-def test_recurrent_actor_updates_explicit_memory_and_keeps_three_controls():
     actor = policies.create_actor(CFG, family="recurrent")
     inputs = _inputs()
     memory = policies.initial_memory(CFG, family="recurrent")

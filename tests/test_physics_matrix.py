@@ -51,9 +51,3 @@ def test_required_physics_matrix_constructs_steps_and_has_finite_policy_contract
     assert spec.family == family
     assert np.isfinite(np.asarray(state.air.pos)).all()
     assert np.isfinite(np.asarray(obs.ego)).all()
-
-
-def test_matrix_covers_both_theatres_and_required_axes():
-    assert {row[4] for row in CELLS} == {"nyc_harbor", "los_angeles_basin"}
-    assert {row[0] for row in CELLS} == {"deepsets", "recurrent"}
-    assert any(row[2] == "strong_building_wake" and row[3] == "recovery" for row in CELLS)

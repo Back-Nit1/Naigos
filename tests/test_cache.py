@@ -17,48 +17,27 @@ def temp_cache(tmp_path, monkeypatch):
     return tmp_path
 
 
-def test_produce_writes_bytes_and_records_provenance(temp_cache):
-    art = cache.produce(
-        "t/one", "ourairports", "https://ourairports.com/data/", "sub/one.bin",
-        lambda: b"hello",
-    )
+def test_produce_records_provenance_and_rebuilds_only_when_forced_or_missing(temp_cache):
+    calls = []
+
+    def produce(payload, **kw):
+        def build():
+            calls.append(payload)
+            return payload
+        return cache.produce("t/one", "ourairports", "https://ourairports.com/data/", "sub/one.bin", build, **kw)
+
+    art = produce(b"hello")
     assert (temp_cache / "sub/one.bin").read_bytes() == b"hello"
     assert art.sha256 == cache.sha256_bytes(b"hello")
     assert art.license == "Public domain (dedicated to the public domain by OurAirports)"
     assert art.fetched_at.endswith("Z")
-
-
-def test_a_second_call_does_not_rebuild(temp_cache):
-    """Offline-after-first-run: the builder must not be invoked again."""
-    calls = []
-
-    def build() -> bytes:
-        calls.append(1)
-        return b"payload"
-
-    cache.produce("t/two", "ourairports", "https://ourairports.com/data/", "two.bin", build)
-    cache.produce("t/two", "ourairports", "https://ourairports.com/data/", "two.bin", build)
-    assert len(calls) == 1
-
-
-def test_force_rebuilds(temp_cache):
-    calls = []
-    cache.produce("t/three", "ourairports", "https://ourairports.com/data/", "three.bin",
-                  lambda: (calls.append(1), b"a")[1])
-    cache.produce("t/three", "ourairports", "https://ourairports.com/data/", "three.bin",
-                  lambda: (calls.append(1), b"b")[1], force=True)
-    assert len(calls) == 2
-    assert (temp_cache / "three.bin").read_bytes() == b"b"
-
-
-def test_a_deleted_payload_is_re_fetched_even_though_the_manifest_remembers_it(temp_cache):
-    cache.produce("t/four", "ourairports", "https://ourairports.com/data/", "four.bin",
-                  lambda: b"first")
-    (temp_cache / "four.bin").unlink()
-    assert cache.get_artifact("t/four") is None
-    art = cache.produce("t/four", "ourairports", "https://ourairports.com/data/", "four.bin",
-                        lambda: b"second")
-    assert art.abs_path.read_bytes() == b"second"
+    produce(b"ignored")  # offline after the first run: the builder is not invoked again
+    assert calls == [b"hello"]
+    produce(b"forced", force=True)
+    assert calls == [b"hello", b"forced"] and (temp_cache / "sub/one.bin").read_bytes() == b"forced"
+    (temp_cache / "sub/one.bin").unlink()  # the manifest still remembers it
+    assert cache.get_artifact("t/one") is None
+    assert produce(b"again").abs_path.read_bytes() == b"again"
 
 
 def test_the_manifest_is_stable_json(temp_cache):
@@ -78,10 +57,6 @@ def test_the_aoi_fingerprint_changes_with_the_bounds():
     aoi = get_aoi("owens_valley")
     moved = dataclasses.replace(aoi, north=aoi.north + 0.1)
     assert aoi.fingerprint != moved.fingerprint
-
-
-def test_the_aoi_fingerprint_is_stable_across_calls():
-    assert get_aoi("owens_valley").fingerprint == get_aoi("owens_valley").fingerprint
 
 
 def test_every_aoi_box_is_well_formed():

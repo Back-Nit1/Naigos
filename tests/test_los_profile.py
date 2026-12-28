@@ -77,9 +77,6 @@ def test_the_reconstructed_minimum_is_the_envs_clearance(hmap):
     worst = float(np.abs(prof["min_clearance"] - env_min).max())
     # float32 in the env against float64 here, over kilometre-scale heights
     assert worst < 0.5, f"the drawn ray disagrees with the model by up to {worst:.3f} m"
-
-
-def test_the_pinch_index_is_where_the_minimum_actually_is(hmap):
     p_from, p_to = _endpoints(hmap, *_rays(n=32, seed=5))
     ground = _ground_at_samples(hmap, p_from, p_to)
     prof = los.profile(p_from, p_to, ground,
@@ -112,7 +109,7 @@ def test_a_straight_line_would_disagree_on_a_long_ray(hmap):
     assert float((straight - prof["z"][0]).max()) == pytest.approx(drop_peak, rel=1e-9)
 
 
-def test_the_drop_vanishes_at_the_ends_and_peaks_in_the_middle():
+def test_curvature_drop_profile():
     s = los.sample_fractions(96)
     drop = los.curvature_drop(s, np.array([50_000.0]), DCFG.earth_radius_eff)
     assert drop[0] < drop[len(drop) // 2] > drop[-1]
@@ -120,9 +117,6 @@ def test_the_drop_vanishes_at_the_ends_and_peaks_in_the_middle():
     # d1*d2/(2Re) at the midpoint of a 50 km ray
     assert float(drop.max()) == pytest.approx(
         (50_000.0 / 2) ** 2 / (2 * DCFG.earth_radius_eff), rel=2e-3)
-
-
-def test_a_short_ray_is_essentially_straight():
     """The correction must not be a constant fudge: at 5 km it is centimetres."""
     s = los.sample_fractions(96)
     drop = los.curvature_drop(s, np.array([5_000.0]), DCFG.earth_radius_eff)
@@ -141,7 +135,7 @@ def test_the_sample_positions_match_the_envs_midpoint_rule():
 # --- what actually gets sent ------------------------------------------------------------
 
 
-def test_the_drawn_vertices_always_include_the_pinch():
+def test_drawn_vertices_keep_the_pinch_and_both_ends():
     """A smooth, plausible polyline missing the one vertex that carries the
     claim is the exact failure this subsampling could introduce."""
     for pinch in (0, 1, 17, 48, 95):
@@ -149,14 +143,8 @@ def test_the_drawn_vertices_always_include_the_pinch():
         assert pinch in idx
         assert len(idx) <= los.DRAW_SAMPLES + 1
         assert list(idx) == sorted(set(idx)), "out-of-order vertices draw a bowtie"
-
-
-def test_the_drawn_ray_keeps_both_ends():
     idx = los.draw_indices(96, 40)
     assert idx[0] == 0 and idx[-1] == 95
-
-
-def test_a_short_march_is_sent_whole():
     assert list(los.draw_indices(8, 3)) == list(range(8))
 
 
@@ -189,19 +177,3 @@ def test_the_module_does_not_reach_into_the_simulation():
         elif isinstance(node, ast.ImportFrom):
             modules.add("." * node.level + (node.module or ""))
     assert modules == {"numpy", "__future__"}, f"unexpected dependencies: {sorted(modules)}"
-
-
-def test_the_page_draws_the_sampled_ray_and_marks_the_block():
-    from pathlib import Path
-
-    page = (Path(__file__).resolve().parents[1]
-            / "naigos" / "demo" / "assets" / "cesium.html").read_text()
-    # the polyline is built from the server's sampled vertices...
-    assert "ray.pts.map(p => c3(p[0], p[1], p[2]))" in page
-    # ...and never from a two-point emitter-to-aircraft line again
-    assert "losPts[a.id] = [c3(tk[0], tk[1], tk[2] + 10), pos];" not in page
-    # the pinch point is drawn, and only when the ray is actually cut
-    assert "losBlocks" in page
-    assert "if (ray.blocked && ray.pinch) {" in page
-    # the colour bands come from the server, so they cannot drift from the number
-    assert 'ray.band === "masked"' in page

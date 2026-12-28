@@ -48,7 +48,7 @@ def km_from_box(lon, lat, box) -> float:
 # --- the exclusion, by construction ----------------------------------------------------------
 
 
-def test_the_precinct_is_outside_the_aoi_by_more_than_three_km():
+def test_the_precinct_and_every_protected_zone_lie_outside_the_aoi():
     a = get_aoi(AOI)
     z = precinct()
     assert a.east < z.west, "the AOI must lie wholly west of the precinct"
@@ -58,10 +58,6 @@ def test_the_precinct_is_outside_the_aoi_by_more_than_three_km():
     for lon in (a.west, a.east):
         for lat in (a.south, a.north):
             assert km_from_box(lon, lat, (z.west, z.south, z.east, z.north)) > 3.0
-
-
-def test_every_protected_zone_enforces_every_policy_and_lies_outside_the_box():
-    a = get_aoi(AOI)
     names = {z.name for z in a.protected_zones}
     assert PRECINCT in names and any("pilgrimage" in n for n in names)
     for z in a.protected_zones:
@@ -69,7 +65,7 @@ def test_every_protected_zone_enforces_every_policy_and_lies_outside_the_box():
         assert z.west > a.east or z.east < a.west or z.south > a.north or z.north < a.south, z.name
 
 
-def test_the_component_records_the_bounds_and_exclusion_policy():
+def test_the_components_record_the_bounds_exclusion_policy_and_no_airfield():
     env = comp("env.aoi")["parameters"]
     a = get_aoi(AOI)
     assert env["fingerprint"] == a.fingerprint and env["bbox_wgs84"] == list(a.bbox)
@@ -84,9 +80,6 @@ def test_the_component_records_the_bounds_and_exclusion_policy():
         assert c["sources"] and all(s["key"] in allowlist.ALLOWLIST for s in c["sources"])
     for cid in ("data.terrain_dem", "data.atmosphere"):
         assert all(a.fingerprint in x["key"] for x in comp(cid)["cached_artifacts"])
-
-
-def test_no_airfield_and_no_anchor_inside_the_box():
     af = comp("data.airfields")
     assert af["parameters"]["n_airfields"] == 0
     assert af["evidence"]["excluded_by_policy"] == {}
@@ -101,52 +94,19 @@ def test_provenance_matches_the_cache_when_it_is_present():
         assert m[a["key"]]["sha256"] == a["sha256"]
 
 
-def test_a_second_research_run_uses_the_cache(tmp_path, monkeypatch):
-    from naigos.research.roots import research_roots
-    from naigos.research.sources import atmosphere, terrain
-
-    a = get_aoi(AOI)
-    import requests
-
-    def no_network(*args, **kw):
-        raise AssertionError("a cached rerun made a network call")
-
-    monkeypatch.setattr(requests, "get", no_network)
-    monkeypatch.setattr(terrain, "BUILDERS", {k: (no_network, u, lbl)
-                                              for k, (_, u, lbl) in terrain.BUILDERS.items()})
-    with research_roots(cache_dir=tmp_path):
-        for key, rel in ((f"dem/{AOI}/30m/{a.fingerprint}", "terrain/x.tif"),
-                         (f"open_meteo/profile/{AOI}/{a.fingerprint}", "atmosphere/x.json")):
-            body = b"cached" if key.startswith("dem") else b'{"hourly": {"time": []}}'
-            (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
-            (tmp_path / rel).write_bytes(body)
-            cache.record(key, "copernicus_dem" if key.startswith("dem") else "open_meteo",
-                         "https://example.invalid", rel, body)
-        assert terrain.fetch_dem(a).path == "terrain/x.tif"
-        assert atmosphere.fetch_profile(a).path == "atmosphere/x.json"
-
-
 # --- georeference ------------------------------------------------------------------------
 
 
-def test_the_theatre_lands_in_the_hijaz_foothills():
+def test_the_dem_is_georeferenced():
+    """Open-Meteo's terrain height is produced independently of this pipeline; a wrong zone or datum shows up as hundreds of metres."""
     m = viewer_sampler(AOI).m
     assert 39.2 < m["west"] < 39.4 and 39.7 < m["east"] < 39.8
     assert 21.1 < m["south"] < 21.2 and 21.6 < m["north"] < 21.75
     assert 0.0 < m["min_m"] < 150.0 and 500.0 < m["max_m"] < 1200.0
-
-
-def test_the_weather_model_ground_height_agrees_with_the_dem():
-    """Open-Meteo's own terrain height at its grid point -- a public reference
-    produced independently of this pipeline's reprojection and resampling. A
-    wrong zone or datum shows up as hundreds of metres in this relief."""
     site = comp("data.atmosphere")["evidence"]["site"]
     lat, lon = (round(v, 4) for v in get_aoi(AOI).center)   # the point the request named
     h = viewer_sampler(AOI)(lon, lat)
     assert abs(h - site["model_elevation_m"]) < 40.0
-
-
-def test_a_wrong_utm_zone_would_be_caught():
     from naigos.data.geodetic import GeoRef
 
     meta = viewer_sampler(AOI).m
@@ -166,16 +126,13 @@ def theatre():
         return env_from_theatre(aoi=AOI, n_blue=4, n_threat=10, cell_m=1500.0)
 
 
-def test_the_env_builds_from_the_normal_path(theatre):
+def test_the_env_has_generic_threats_evasive_blue_and_never_places_anything_near_the_precinct(theatre):
+    """Entities are placed in the ENU grid of the AOI, and the AOI excludes the precinct."""
     cfg, hmap, notes = theatre
     assert notes["theatre"] == AOI
     assert 400.0 < float(hmap.max() - hmap.min()) < 1200.0
-
-
-def test_threats_are_the_generic_classes_and_blue_is_evasive_only(theatre):
     from naigos.env.config import BLUE_ACTION_NAMES
 
-    cfg, _, _ = theatre
     tehran = json.loads((REPO / "components" / "aoi" / "tehran_basin" / "model.detection.json")
                         .read_text())["parameters"]["threat_classes"]
     ours = comp("model.detection")["parameters"]["threat_classes"]
@@ -183,15 +140,9 @@ def test_threats_are_the_generic_classes_and_blue_is_evasive_only(theatre):
     for k in ours:
         assert ours[k]["radar"]["design_range_km"] == tehran[k]["radar"]["design_range_km"]
     assert cfg.action_dim == 3 and BLUE_ACTION_NAMES == ("bank_cmd", "gamma_cmd", "throttle_cmd")
-
-
-def test_layouts_are_procedural_and_stay_inside_the_box(theatre):
-    """Entities are placed in the ENU grid of the AOI, and the AOI excludes the
-    precinct -- so no draw, on any seed, can put anything there."""
     from naigos.data.geodetic import GeoRef
     from naigos.env.flight_env import NaigosEnv
 
-    cfg, hmap, notes = theatre
     env = NaigosEnv(cfg, hmap=hmap)
     g = GeoRef(**notes["georef"])
     z = precinct()

@@ -107,104 +107,90 @@ def _meta_edit(published, fn):
     return new
 
 
-def test_unknown_schema_version_refused(published):
-    def bump(doc):
-        doc["schema_version"] = 2
-    with pytest.raises(uo.UrbanObstacleError, match="schema_version"):
-        uo.load_urban_obstacles(_meta_edit(published, bump))
+def test_malformed_metadata_refused(published):
+    edits = [
+        (lambda d: d.update(schema_version=2), "schema_version"),
+        (lambda d: d.update(schema="other.thing"), "schema"),
+        (lambda d: d.update(nx=0), "dimensions|layout"),
+        (lambda d: d.update(vertical_datum="EGM96"), "vertical_datum"),
+        (lambda d: d.update(cell_m=0.0), "cell_m"),
+        (lambda d: d.update(sources=[]), "sources"),
+        (lambda d: d.update(aoi_fingerprint="zz"), "fingerprint"),
+        (lambda d: d["build"].update(code_commit="HEAD"), "code_commit"),
+        (lambda d: d.update(physics_bounds_wgs84=[-75.0, 40.0, -73.0, 41.0]), "not inside"),
+        (lambda d: d["grid_corners_wgs84"].__setitem__(0, [-70.0, 40.7]), "corner"),
+        (lambda d: d["sources"][0].update(sha256="short"), "sha256"),
+    ]
+    for edit, match in edits:
+        with pytest.raises(uo.UrbanObstacleError, match=match):
+            uo.load_urban_obstacles(_meta_edit(published, edit))
 
 
-def test_wrong_schema_refused(published):
-    def rename(doc):
-        doc["schema"] = "other.thing"
-    with pytest.raises(uo.UrbanObstacleError, match="schema"):
-        uo.load_urban_obstacles(_meta_edit(published, rename))
-
-
-@pytest.mark.parametrize("edit,match", [
-    (lambda d: d.update(nx=0), "dimensions|layout"),
-    (lambda d: d.update(vertical_datum="EGM96"), "vertical_datum"),
-    (lambda d: d.update(cell_m=0.0), "cell_m"),
-    (lambda d: d.update(sources=[]), "sources"),
-    (lambda d: d.update(aoi_fingerprint="zz"), "fingerprint"),
-    (lambda d: d["build"].update(code_commit="HEAD"), "code_commit"),
-    (lambda d: d.update(physics_bounds_wgs84=[-75.0, 40.0, -73.0, 41.0]), "not inside"),
-    (lambda d: d["grid_corners_wgs84"].__setitem__(0, [-70.0, 40.7]), "corner"),
-    (lambda d: d["sources"][0].update(sha256="short"), "sha256"),
-])
-def test_malformed_metadata_refused(published, edit, match):
-    with pytest.raises(uo.UrbanObstacleError, match=match):
-        uo.load_urban_obstacles(_meta_edit(published, edit))
-
-
-def test_payload_corruption_refused(published):
-    p = published / uo.PAYLOAD_FILE
+def _flip_payload_byte(d):
+    p = d / uo.PAYLOAD_FILE
     b = bytearray(p.read_bytes())
     b[100] ^= 0xFF
     p.write_bytes(bytes(b))
-    with pytest.raises(uo.UrbanObstacleError, match="payload hash"):
-        uo.load_urban_obstacles(published)
 
 
-def test_metadata_tamper_refused(published):
-    p = published / uo.METADATA_FILE
+def _edit_metadata(d):
+    p = d / uo.METADATA_FILE
     p.write_bytes(p.read_bytes().replace(b"synthetic fixture", b"edited fixture!!"))
-    with pytest.raises(uo.UrbanObstacleError, match="metadata hash"):
-        uo.load_urban_obstacles(published)
 
 
-def test_truncated_payload_refused(published):
-    p = published / uo.PAYLOAD_FILE
+def _truncate_payload(d):
+    p = d / uo.PAYLOAD_FILE
     p.write_bytes(p.read_bytes()[:-4])
-    with pytest.raises(uo.UrbanObstacleError):
-        uo.load_urban_obstacles(published)
 
 
-@pytest.mark.parametrize("victim", [uo.COMPLETE_FILE, uo.PAYLOAD_FILE, uo.DESCRIPTOR_FILE, uo.METADATA_FILE])
-def test_partial_artifact_is_unavailable(published, victim):
-    (published / victim).unlink()
-    with pytest.raises(uo.UrbanObstacleUnavailable):
-        uo.load_urban_obstacles(published)
+def _add_extra_file(d):
+    (d / "extra.txt").write_text("x")
 
 
-def test_missing_directory_is_unavailable(tmp_path):
+def _rename_directory(d):
+    return d.rename(d.parent / "0123456789abcdef")
+
+
+def _copy_under_another_aoi(d):
+    return Path(shutil.copytree(d, d.parent.parent / "other_aoi" / d.name))
+
+
+def test_a_tampered_or_misplaced_artifact_is_refused(tmp_path, grid):
+    for i, (tamper, match) in enumerate((
+        (_flip_payload_byte, "payload hash"),
+        (_edit_metadata, "metadata hash"),
+        (_truncate_payload, None),
+        (_add_extra_file, "unexpected files"),
+        (_rename_directory, "content id"),
+        (_copy_under_another_aoi, "stored under"),
+    )):
+        d = uo.write_urban_obstacles(grid, tmp_path / str(i))
+        d = tamper(d) or d
+        with pytest.raises(uo.UrbanObstacleError, match=match):
+            uo.load_urban_obstacles(d)
+
+
+def test_a_partial_or_missing_artifact_is_unavailable(tmp_path, grid):
+    for victim in (uo.COMPLETE_FILE, uo.PAYLOAD_FILE, uo.DESCRIPTOR_FILE, uo.METADATA_FILE):
+        d = uo.write_urban_obstacles(grid, tmp_path / victim.replace(".", "_"))
+        (d / victim).unlink()
+        with pytest.raises(uo.UrbanObstacleUnavailable):
+            uo.load_urban_obstacles(d)
     with pytest.raises(uo.UrbanObstacleUnavailable):
         uo.load_urban_obstacles(tmp_path / "nope")
 
 
-def test_extra_file_refused(published):
-    (published / "extra.txt").write_text("x")
-    with pytest.raises(uo.UrbanObstacleError, match="unexpected files"):
-        uo.load_urban_obstacles(published)
-
-
-def test_renamed_directory_refused(published):
-    moved = published.parent / "0123456789abcdef"
-    published.rename(moved)
-    with pytest.raises(uo.UrbanObstacleError, match="content id"):
-        uo.load_urban_obstacles(moved)
-
-
-def test_wrong_aoi_directory_refused(published, tmp_path):
-    dest = tmp_path / "urban_physics" / "other_aoi"
-    dest.mkdir(parents=True)
-    moved = dest / published.name
-    shutil.copytree(published, moved)
-    with pytest.raises(uo.UrbanObstacleError, match="stored under"):
-        uo.load_urban_obstacles(moved)
-
-
-@pytest.mark.parametrize("over,match", [
-    (dict(aoi_name="other_aoi"), "aoi"),
-    (dict(aoi_fingerprint="0" * 10), "fingerprint"),
-    (dict(utm_epsg=32619), "utm_epsg"),
-    (dict(env_origin_utm_m=(1.0, 2.0)), "env origin"),
-    (dict(aoi_bounds_wgs84=(-74.1, 40.6, -73.9, 40.81)), "bounds"),
-    (dict(content_sha256="0" * 64), "content_sha256"),
-])
-def test_georeference_mismatch_refused(published, over, match):
-    with pytest.raises(uo.UrbanObstacleError, match=match):
-        uo.load_urban_obstacles(published, _expected(**over))
+def test_georeference_mismatch_refused(published):
+    for over, match in (
+        (dict(aoi_name="other_aoi"), "aoi"),
+        (dict(aoi_fingerprint="0" * 10), "fingerprint"),
+        (dict(utm_epsg=32619), "utm_epsg"),
+        (dict(env_origin_utm_m=(1.0, 2.0)), "env origin"),
+        (dict(aoi_bounds_wgs84=(-74.1, 40.6, -73.9, 40.81)), "bounds"),
+        (dict(content_sha256="0" * 64), "content_sha256"),
+    ):
+        with pytest.raises(uo.UrbanObstacleError, match=match):
+            uo.load_urban_obstacles(published, _expected(**over))
 
 
 # --- array-level refusals through the builder -------------------------------------------
@@ -217,23 +203,20 @@ def _build(**edit):
     return uo.build_urban_obstacle_grid(fx.make_meta(), **a)
 
 
-@pytest.mark.parametrize("name,edit,match", [
-    ("top_amsl_m", lambda a: a.__setitem__((2, 2), np.float32(1.0)), "below ground"),
-    ("top_amsl_m", lambda a: a.__setitem__((2, 2), np.float32("nan")), "non-finite"),
-    ("ground_amsl_m", lambda a: a.__setitem__((2, 2), np.float32("inf")), "infinite"),
-    ("top_amsl_m", lambda a: a.__setitem__((0, 0), np.float32(5.0)), "no-data cells must be NaN"),
-    ("building", lambda a: a.__setitem__((0, 0), 1), "without coverage"),
-    ("building", lambda a: a.__setitem__((2, 2), 1), "non-positive height"),
-    ("coverage", lambda a: a.__setitem__((2, 2), 2), "0/1"),
-    ("uncertainty_m", lambda a: a.__setitem__((2, 2), np.float32(-1.0)), "negative"),
-    ("top_amsl_m", lambda a: a.__setitem__((4, 5), np.float32(5000.0)), "outside"),
-])
-def test_bad_arrays_refused(name, edit, match):
-    with pytest.raises(uo.UrbanObstacleError, match=match):
-        _build(**{name: edit})
-
-
-def test_wrong_shape_or_dtype_refused():
+def test_bad_arrays_refused():
+    for name, edit, match in (
+        ("top_amsl_m", lambda a: a.__setitem__((2, 2), np.float32(1.0)), "below ground"),
+        ("top_amsl_m", lambda a: a.__setitem__((2, 2), np.float32("nan")), "non-finite"),
+        ("ground_amsl_m", lambda a: a.__setitem__((2, 2), np.float32("inf")), "infinite"),
+        ("top_amsl_m", lambda a: a.__setitem__((0, 0), np.float32(5.0)), "no-data cells must be NaN"),
+        ("building", lambda a: a.__setitem__((0, 0), 1), "without coverage"),
+        ("building", lambda a: a.__setitem__((2, 2), 1), "non-positive height"),
+        ("coverage", lambda a: a.__setitem__((2, 2), 2), "0/1"),
+        ("uncertainty_m", lambda a: a.__setitem__((2, 2), np.float32(-1.0)), "negative"),
+        ("top_amsl_m", lambda a: a.__setitem__((4, 5), np.float32(5000.0)), "outside"),
+    ):
+        with pytest.raises(uo.UrbanObstacleError, match=match):
+            _build(**{name: edit})
     a = fx.make_arrays()
     a["coverage"] = a["coverage"][:, :-1]
     with pytest.raises(uo.UrbanObstacleError, match="shape"):
@@ -241,9 +224,6 @@ def test_wrong_shape_or_dtype_refused():
     a = fx.make_arrays()
     with pytest.raises(uo.UrbanObstacleError, match="absent"):
         uo.build_urban_obstacle_grid(fx.make_meta(uncertainty_present=False, uncertainty_kind="none"), **a)
-
-
-def test_fully_uncovered_refused():
     with pytest.raises(uo.UrbanObstacleError, match="no covered cell"):
         _build(coverage=lambda a: a.fill(0), building=lambda a: a.fill(0),
                ground_amsl_m=lambda a: a.fill(np.nan), top_amsl_m=lambda a: a.fill(np.nan),

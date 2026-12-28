@@ -40,11 +40,9 @@ def test_no_instruction_deploys_or_runs_a_modal_file_by_path():
     """`modal deploy naigos/rl/modal_train.py` fails with 'attempted relative import with no
     known parent package' (modal.cli.import_refs); module mode (`-m`) is the one that loads."""
     bad = [f"{p.relative_to(REPO)}: {m.group(0)}" for p in INSTRUCTION_FILES
-           for m in re.finditer(r"modal (?:deploy|run) (?!-m)\S*naigos/rl/modal_\w+\.py", p.read_text())]
+           for m in re.finditer(r"modal (?:deploy|run) (?!-m)\S*naigos/rl/modal_\w+\.py",
+                                p.read_text(encoding="utf-8"))]
     assert not bad, bad
-
-
-def test_the_deploy_hints_name_the_module():
     assert "modal deploy -m naigos.rl.modal_pipeline" in _load_script("pipeline").DEPLOY_HINT
 
 
@@ -71,16 +69,16 @@ def test_training_and_evaluation_images_carry_the_theatre_and_checkpoint_depende
             assert needed in pkgs, f"{path.name}:{var} does not install {needed}"
 
 
-@pytest.mark.parametrize("name", ["modal_train.py", "modal_pipeline.py"])
-def test_no_modal_image_installs_the_vision_stack(name):
+def test_no_modal_image_installs_the_vision_stack():
     """docs/decisions/0001-no-vision-in-modal-images.md. Every non-docstring string in the file
     is checked, so a shared base image or a package list variable cannot hide an install."""
-    tree = ast.parse((REPO / "naigos/rl" / name).read_text())
-    docs = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Expr)}
-    found = [n.value for n in ast.walk(tree)
-             if isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in docs
-             and re.search(r"opencv|mediapipe|\bvision\b", n.value, re.I)]
-    assert not found, f"{name} puts the vision stack in a Modal image: {found}"
+    for name in ("modal_train.py", "modal_pipeline.py"):
+        tree = ast.parse((REPO / "naigos/rl" / name).read_text(encoding="utf-8"))
+        docs = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Expr)}
+        found = [n.value for n in ast.walk(tree)
+                 if isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in docs
+                 and re.search(r"opencv|mediapipe|\bvision\b", n.value, re.I)]
+        assert not found, f"{name} puts the vision stack in a Modal image: {found}"
 
 
 def test_deployed_image_source_is_independent_and_must_match_requested_code():
@@ -228,19 +226,13 @@ def _running_run(tmp_path: Path) -> Path:
     return d
 
 
-def test_a_fetched_run_still_marked_running_does_not_verify(tmp_path):
-    assert any("status is 'running'" in p for p in rm.verify_run_dir(_running_run(tmp_path)))
-
-
-def test_the_worker_can_verify_its_own_run_before_finalizing_the_manifest(tmp_path):
-    """Otherwise the status check always fails, `artifact_fetch` is always red, and the smoke
-    marker that arms `short`/`full` and the pipeline's `require_smoke` is never written."""
-    d = _running_run(tmp_path)
-    assert rm.verify_run_dir(d, assume_finalizing=True) == []
-
-
 def test_finalizing_excuses_only_the_running_status(tmp_path):
+    """A fetched run still marked running does not verify, but the worker must be able to
+    verify its own run first, or `artifact_fetch` is always red and the smoke marker that
+    arms `short`/`full` and the pipeline's `require_smoke` is never written."""
     d = _running_run(tmp_path)
+    assert any("status is 'running'" in p for p in rm.verify_run_dir(d))
+    assert rm.verify_run_dir(d, assume_finalizing=True) == []
     (d / "ckpt_000004").unlink()
     problems = rm.verify_run_dir(d, assume_finalizing=True)
     assert problems and not any("status is" in p for p in problems)

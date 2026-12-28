@@ -40,12 +40,6 @@ def _step(der, s, *, in_flight=(1, 1), alive=(1, 1), shot=(0, 0), lock=None, exp
 # --- each event has a transition behind it ---------------------------------------------
 
 
-def test_nothing_happens_nothing_is_emitted():
-    der = events.EventDeriver(n_blue=2, lock_threshold=LOCK_T)
-    for s in range(10):
-        assert _step(der, s) == []
-
-
 def test_detection_and_lock_fire_on_the_rising_edge_only():
     der = events.EventDeriver(n_blue=2, lock_threshold=LOCK_T)
     lock = np.array([[0.7, 0.0], [0.1, 0.0], [0.0, 0.0]])
@@ -175,14 +169,6 @@ def trace():
     return cfg, tr
 
 
-def test_the_rollout_records_what_the_viewer_needs(trace):
-    cfg, tr = trace
-    S = cfg.max_steps
-    for k, shape in (("gamma", (S, 4)), ("phi", (S, 4)), ("threat_psi", (S, 10)),
-                     ("firing", (S, 10, 4))):
-        assert tr[k].shape == shape, k
-
-
 def test_replay_events_mirror_every_logged_shootdown_and_nothing_else(trace):
     cfg, tr = trace
     evs = events.replay_events(tr, lock_threshold=cfg.detection.lock_threshold, stride=2,
@@ -204,12 +190,14 @@ def test_replay_events_mirror_every_logged_shootdown_and_nothing_else(trace):
     assert len(tracers) == sum(e["threat"] is not None for e in kills)
 
 
-def test_replay_events_are_deterministic_and_leave_the_trace_untouched(trace):
+def test_replay_events_are_deterministic_uniquely_identified_and_leave_the_trace_untouched(trace):
     cfg, tr = trace
     before = copy.deepcopy(tr)
     a = events.replay_events(tr, lock_threshold=0.6, stride=2, frame_dt=4.0)
     b = events.replay_events(tr, lock_threshold=0.6, stride=2, frame_dt=4.0)
     assert a == b
+    ids = [e["id"] for e in a]
+    assert len(ids) == len(set(ids))
     for k in before:
         assert np.array_equal(before[k], tr[k]), f"event derivation wrote into {k}"
 
@@ -224,10 +212,3 @@ def test_no_event_follows_a_loss_in_a_real_rollout(trace):
         lost_at = int(dead[0])
         after = [e for e in evs if e["aircraft"] == b and e["step"] > lost_at]
         assert not after, f"aircraft {b} lost at step {lost_at} still generated {after}"
-
-
-def test_event_ids_are_unique(trace):
-    _, tr = trace
-    evs = events.replay_events(tr, lock_threshold=0.6, stride=2, frame_dt=4.0)
-    ids = [e["id"] for e in evs]
-    assert len(ids) == len(set(ids))

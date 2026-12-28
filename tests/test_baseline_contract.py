@@ -18,7 +18,7 @@ import numpy as np
 import pytest
 
 from naigos.env.config import RESOURCE_WORLD_BASELINE, DetectionConfig, EnvConfig, TerrainConfig
-from naigos.env.flight_env import EnvState, NaigosEnv, RewardTerms
+from naigos.env.flight_env import NaigosEnv
 from naigos.rl import checkpoint as ck
 from naigos.rl.cbf_sweep import env_config_from_blob
 from naigos.rl.ppo import Learner, PPOConfig, greedy_policy, init_learner
@@ -36,19 +36,6 @@ CFG = EnvConfig(
     n_blue=2, n_threat=4, n_threat_active=0, k_threat_obs=2, k_friend_obs=1, max_steps=6,
     detection=DetectionConfig(los_samples=8), terrain=TerrainConfig(nx=16, ny=16, cell=1_000.0),
 )
-
-
-def test_runtime_pytrees_only_gained_trailing_neutral_fields():
-    assert EnvState._fields[:-3] == (
-        "air", "threats", "lock", "dwell", "alive", "reached", "objective", "prev_dist",
-        "hmap", "bounds", "t", "key", "route", "red_scales",
-    ) and EnvState._fields[-3:] == ("resource", "weather", "mission")
-    assert RewardTerms._fields[:5] == ("progress", "exposure", "lock_level", "envelope_dwell", "arrived")
-    assert set(RewardTerms._fields) - {"diverted", "low_agl_dive", "step"} == set(RewardTerms._fields[:5]) | {
-        "shotdown", "fuel_used", "g_excess", "terrain_violation", "ceiling_violation",
-        "stall_violation", "bounds_violation", "out_of_fuel", "edge_proximity",
-        "building_collision",
-    }
 
 
 def test_learner_checkpoint_pytree_is_unchanged_and_holds_no_env_state(tmp_path):

@@ -40,87 +40,73 @@ def _build(lay, sid, calls=None, **kw):
                           research_runner=fake_runner(calls, **kw))
 
 
-def test_a_well_formed_tree_validates(tree):
-    assert snapshot.validate_tree(tree, "owens_valley") == []
+def _edit_json(path, mutate):
+    doc = json.loads(path.read_text())
+    mutate(doc)
+    path.write_text(json.dumps(doc))
 
 
-def test_missing_bytes_are_rejected(tree):
-    (tree / "cache" / "atmosphere").joinpath(
-        next(p.name for p in (tree / "cache" / "atmosphere").iterdir())).unlink()
-    assert any("bytes missing" in p for p in snapshot.validate_tree(tree, "owens_valley"))
-
-
-def test_a_hash_mismatch_is_rejected(tree):
-    f = next((tree / "cache" / "flights").iterdir())
-    f.write_bytes(b'{"snapshots": [1]}')
-    problems = snapshot.validate_tree(tree, "owens_valley")
-    assert any("sha256 mismatch" in p for p in problems)
-
-
-def test_uncited_bytes_in_the_cache_are_rejected(tree):
-    (tree / "cache" / "stray.bin").write_bytes(b"from nowhere")
-    assert any("uncited bytes" in p for p in snapshot.validate_tree(tree, "owens_valley"))
-
-
-@pytest.mark.parametrize("sources", [[], [{"key": "some_random_blog"}]])
-def test_an_uncited_or_non_allowlisted_component_is_rejected(tree, sources):
+def _edit_both_copies(tree, name, mutate):
     for d in (tree / "components", tree / "components" / "aoi" / "owens_valley"):
-        p = d / "data.atmosphere.json"
-        doc = json.loads(p.read_text())
-        doc["sources"] = sources
-        p.write_text(json.dumps(doc))
-    problems = snapshot.validate_tree(tree, "owens_valley")
-    assert any("uncited" in p or "non-allowlisted" in p or "missing required" in p for p in problems)
+        _edit_json(d / name, mutate)
 
 
-def test_a_component_naming_bytes_the_manifest_disagrees_with_is_rejected(tree):
-    p = tree / "components" / "data.flight_envelope.json"
-    doc = json.loads(p.read_text())
-    doc["cached_artifacts"][0]["sha256"] = "0" * 64
-    p.write_text(json.dumps(doc))
-    problems = snapshot.validate_tree(tree, "owens_valley")
-    assert any("differs from the manifest" in p for p in problems)
+def test_tree_validation_rejects_every_kind_of_defect(tmp_path):
+    def missing_bytes(t):
+        next((t / "cache" / "atmosphere").iterdir()).unlink()
 
+    def hash_mismatch(t):
+        next((t / "cache" / "flights").iterdir()).write_bytes(b'{"snapshots": [1]}')
 
-def test_an_aoi_mismatch_is_rejected(tree):
-    problems = snapshot.validate_tree(tree, "front_range")
-    assert any("env.aoi names AOI" in p for p in problems)
-    assert any("components/aoi/front_range/ is missing" in p for p in problems)
+    def stray(t):
+        (t / "cache" / "stray.bin").write_bytes(b"from nowhere")
 
+    def manifest_disagrees(t):
+        _edit_json(t / "components" / "data.flight_envelope.json",
+                   lambda d: d["cached_artifacts"][0].update(sha256="0" * 64))
 
-def test_a_tampered_aoi_fingerprint_is_rejected(tree):
-    for d in (tree / "components", tree / "components" / "aoi" / "owens_valley"):
-        p = d / "env.aoi.json"
-        doc = json.loads(p.read_text())
-        doc["parameters"]["fingerprint"] = "ffffffffff"
-        p.write_text(json.dumps(doc))
-    assert any("fingerprint" in p for p in snapshot.validate_tree(tree, "owens_valley"))
+    def stale_aoi_copy(t):
+        p = t / "components" / "aoi" / "owens_valley" / "data.atmosphere.json"
+        p.write_text(p.read_text().replace('"d"', '"older decision"'))
 
+    def unsafe_path(t):
+        _edit_json(t / "cache" / "manifest.json",
+                   lambda m: next(iter(m.values())).update(path="../../etc/passwd"))
 
-def test_a_stale_aoi_scoped_copy_is_rejected(tree):
-    p = tree / "components" / "aoi" / "owens_valley" / "data.atmosphere.json"
-    p.write_text(p.read_text().replace('"d"', '"older decision"'))
-    assert any("differs from components" in p for p in snapshot.validate_tree(tree, "owens_valley"))
-
-
-def test_the_guardrail_and_evasive_invariant_are_mandatory(tree):
-    for d in (tree / "components", tree / "components" / "aoi" / "owens_valley"):
-        p = d / "model.detection.json"
-        doc = json.loads(p.read_text())
-        doc["caveats"] = ["free-space model"]
-        doc["invariants"] = ["Blue engages threats."]
-        p.write_text(json.dumps(doc))
-    problems = snapshot.validate_tree(tree, "owens_valley")
-    assert any("GUARDRAIL" in p for p in problems)
-    assert any("never acts on a threat" in p for p in problems)
-
-
-def test_unsafe_manifest_paths_are_rejected(tree):
-    mpath = tree / "cache" / "manifest.json"
-    m = json.loads(mpath.read_text())
-    next(iter(m.values()))["path"] = "../../etc/passwd"
-    mpath.write_text(json.dumps(m))
-    assert any("unsafe path" in p for p in snapshot.validate_tree(tree, "owens_valley"))
+    uncited = ("uncited", "non-allowlisted", "missing required")
+    # label: (damage, aoi, groups of needles; every group needs at least one match)
+    cases = {
+        "missing bytes": (missing_bytes, "owens_valley", [("bytes missing",)]),
+        "hash mismatch": (hash_mismatch, "owens_valley", [("sha256 mismatch",)]),
+        "stray bytes": (stray, "owens_valley", [("uncited bytes",)]),
+        "no sources": (lambda t: _edit_both_copies(t, "data.atmosphere.json", lambda d: d.update(sources=[])),
+                       "owens_valley", [uncited]),
+        "bad source": (lambda t: _edit_both_copies(
+            t, "data.atmosphere.json", lambda d: d.update(sources=[{"key": "some_random_blog"}])),
+            "owens_valley", [uncited]),
+        "manifest disagrees": (manifest_disagrees, "owens_valley", [("differs from the manifest",)]),
+        "aoi mismatch": (None, "front_range", [("env.aoi names AOI",), ("components/aoi/front_range/ is missing",)]),
+        "fingerprint": (lambda t: _edit_both_copies(
+            t, "env.aoi.json", lambda d: d["parameters"].update(fingerprint="ffffffffff")),
+            "owens_valley", [("fingerprint",)]),
+        "stale aoi copy": (stale_aoi_copy, "owens_valley", [("differs from components",)]),
+        "guardrail": (lambda t: _edit_both_copies(
+            t, "model.detection.json",
+            lambda d: d.update(caveats=["free-space model"], invariants=["Blue engages threats."])),
+            "owens_valley", [("GUARDRAIL",), ("never acts on a threat",)]),
+        "unsafe path": (unsafe_path, "owens_valley", [("unsafe path",)]),
+    }
+    good = tmp_path / "good"
+    write_research_tree(good)
+    assert snapshot.validate_tree(good, "owens_valley") == []
+    for i, (label, (damage, aoi, groups)) in enumerate(cases.items()):
+        tree = tmp_path / str(i)
+        write_research_tree(tree)
+        if damage:
+            damage(tree)
+        problems = snapshot.validate_tree(tree, aoi)
+        for needles in groups:
+            assert any(n in p for p in problems for n in needles), (label, needles, problems)
 
 
 # --- build, publish, immutability ------------------------------------------------
@@ -128,7 +114,9 @@ def test_unsafe_manifest_paths_are_rejected(tree):
 
 def test_first_build_publishes_a_complete_snapshot(tmp_path):
     lay = layout.Layout(tmp_path)
+    repo_roots = roots.current_roots()
     rec = _build(lay, SID)
+    assert roots.current_roots() == repo_roots  # the build leaves the repository roots alone
     d = lay.snapshot_dir(SID)
     assert d.is_dir() and (d / "snapshot.json").exists()
     assert rec["parents"] == {"snapshot_id": None}
@@ -164,16 +152,12 @@ def test_a_published_snapshot_is_never_rewritten(tmp_path):
     assert snapshot.content_digest(lay.snapshot_dir(SID)) == before
 
 
-def test_a_failed_build_publishes_nothing(tmp_path):
+def test_failed_invalid_or_unrecorded_builds_are_never_snapshots(tmp_path):
     lay = layout.Layout(tmp_path)
     with pytest.raises(RuntimeError, match="503"):
         _build(lay, SID, fail=True)
     assert not lay.snapshot_dir(SID).exists()
     assert snapshot.latest_completed(lay, aoi_name="owens_valley") is None
-
-
-def test_an_invalid_build_publishes_nothing(tmp_path):
-    lay = layout.Layout(tmp_path)
 
     def bad_runner(**kw):
         out = write_research_tree(kw["staging"], kw["aoi"])
@@ -181,10 +165,14 @@ def test_an_invalid_build_publishes_nothing(tmp_path):
         return out
 
     with pytest.raises(snapshot.SnapshotError, match="uncited"):
-        snapshot.build(lay, sid=SID, attempt=1, cfg=pcfg.load_default(), window="20260911",
+        snapshot.build(lay, sid=SID2, attempt=1, cfg=pcfg.load_default(), window="20260912",
                        idempotency_key="k" * 64, config_digest="c", stage_digest="d",
                        code={}, research_runner=bad_runner)
-    assert not lay.snapshot_dir(SID).exists()
+    assert not lay.snapshot_dir(SID2).exists()
+
+    write_research_tree(lay.snapshot_dir(SID))  # bytes without a record
+    assert "not a completed snapshot" in snapshot.verify_completed(lay, SID)[0]
+    assert snapshot.latest_completed(lay, aoi_name="owens_valley") is None
 
 
 def test_tampering_after_publication_is_caught_at_use(tmp_path):
@@ -196,19 +184,6 @@ def test_tampering_after_publication_is_caught_at_use(tmp_path):
     problems = snapshot.verify_completed(lay, SID)
     assert any("content hash differs" in p for p in problems)
     assert snapshot.latest_completed(lay, aoi_name="owens_valley") is None
-
-
-def test_a_directory_without_a_record_is_not_a_snapshot(tmp_path):
-    lay = layout.Layout(tmp_path)
-    write_research_tree(lay.snapshot_dir(SID))
-    assert "not a completed snapshot" in snapshot.verify_completed(lay, SID)[0]
-    assert snapshot.latest_completed(lay, aoi_name="owens_valley") is None
-
-
-def test_snapshot_build_leaves_the_repository_roots_alone(tmp_path):
-    before = roots.current_roots()
-    _build(layout.Layout(tmp_path), SID)
-    assert roots.current_roots() == before
 
 
 # --- egress guard ------------------------------------------------------------------

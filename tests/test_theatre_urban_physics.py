@@ -30,7 +30,7 @@ from _theatre_fixtures import offline_theatre, viewer_sampler
 from naigos.data import urban_obstacles as uo
 from naigos.demo import cities, physics_urban
 from naigos.research import allowlist, cache
-from naigos.research.aoi import AOIS, aoi_from_file
+from naigos.research.aoi import AOIS, ZONE_POLICIES, aoi_from_file
 
 REPO = Path(__file__).resolve().parents[1]
 THEATRES = sorted(a.name for a in AOIS.values() if a.urban_physics is not None)
@@ -78,7 +78,7 @@ def test_the_aoi_file_is_strict(aoi, tmp_path):
         aoi_from_file(bad)
 
 
-def test_the_box_is_a_broad_theatre_and_the_urban_box_is_a_small_part_of_it(aoi):
+def test_the_box_and_its_protected_zones(aoi):
     a = AOIS[aoi]
     ew, ns = a.span_km()
     assert 40.0 < ew < 100.0 and 40.0 < ns < 100.0, "broad enough for procedural threats and multi-leg missions"
@@ -90,12 +90,21 @@ def test_the_box_is_a_broad_theatre_and_the_urban_box_is_a_small_part_of_it(aoi)
     assert a.country == "US" and a.dem_source == "usgs_3dep"
     assert a.scenario == "notional contested-airspace simulation"
     assert "digital twin" not in (a.rationale + a.bounds_policy).lower().replace("not a digital twin", "")
-
-
-def test_protected_zones_name_a_box_and_a_reason_only(aoi):
     for z in AOIS[aoi].protected_zones:
-        assert z.reason and set(z.policies) <= set(__import__("naigos.research.aoi", fromlist=["x"]).ZONE_POLICIES)
+        assert z.reason and set(z.policies) <= set(ZONE_POLICIES)
         assert not re.search(r"(?i)air.?defen|radar site|missile|military|naval|army|air force|fort ", z.name), z.name
+    kinds = {p for z in a.protected_zones for p in z.policies}
+    assert {"airfield", "ambience"} <= kinds
+    # extraction zones never overlap the visual urban box (the standard), so no zone is half-cut
+    c = cities.get_city(aoi)
+    w, s, e, n = c.urban_bounds
+    for z in c.zones("extraction"):
+        zw, zs, ze, zn = z.buffered()
+        assert ze < w or zw > e or zn < s or zs > n, z.name
+    # a zone's cells, if any, are recorded as no-data in the artifact, never as open air
+    g = uo.load_urban_obstacles(fixture_dir(aoi))
+    for ex in g.meta.exclusions:
+        assert ex.cells > 0 and any(z.name == ex.name for z in a.protected_zones)
 
 
 # --- components: cited, hashed, fingerprinted ---------------------------------------------------
@@ -117,9 +126,6 @@ def test_every_component_is_cited_and_every_artifact_hashed(aoi):
         assert all(a.fingerprint in x["key"] for x in comp(aoi, cid)["cached_artifacts"]), cid
     for x in comp(aoi, "data.urban_obstacles")["cached_artifacts"]:
         assert a.fingerprint in x["key"] or x["key"].startswith(f"urban_physics/{aoi}/"), x["key"]
-
-
-def test_the_obstacle_component_cites_and_hashes_the_artifact(aoi):
     c = comp(aoi, "data.urban_obstacles")
     p = c["parameters"]
     d = fixture_dir(aoi)
@@ -149,6 +155,8 @@ def test_sources_carry_licence_hash_and_three_dates(aoi):
     assert re.search(r"20\d\d", lidar.captured), "the lidar capture date is recorded, not assumed"
     assert lidar.captured != lidar.published, "capture and publication are different dates"
     assert "public domain" in lidar.licence.lower()
+    assert not any("openstreetmap" in (s.name + s.url + s.citation).lower() for s in g.meta.sources), (
+        "presentation geometry has no route into the physics artifact")
 
 
 # --- the artifact: valid, bounded, honest ----------------------------------------------------------
@@ -167,16 +175,13 @@ def test_the_artifact_matches_the_aoi_and_the_documented_box(aoi):
     assert 100_000 < m.nx * m.ny < 1_000_000, "bounded: useful for LOS and collision, not an unbounded JAX state"
     assert g.coverage_fraction > 0.9
     assert 0.1 < g.building_cells / g.coverage.sum() < 0.9
-
-
-def test_unknown_cells_are_never_zero_height_buildings(aoi):
     g = uo.load_urban_obstacles(fixture_dir(aoi))
     unk = g.coverage == 0
     assert np.isnan(g.top_amsl_m[unk]).all() and not g.building[unk].any()
     assert g.top_with_nodata(-np.inf)[unk].max() == -np.inf
 
 
-def test_a_wrong_aoi_or_zone_is_refused(aoi):
+def test_a_wrong_aoi_corruption_and_version_changes_are_refused(aoi, tmp_path):
     a = AOIS[aoi]
     good = dict(aoi_name=aoi, aoi_fingerprint=a.fingerprint, aoi_bounds_wgs84=a.bbox,
                 utm_epsg=comp(aoi, "env.aoi")["parameters"]["utm_epsg"])
@@ -184,9 +189,6 @@ def test_a_wrong_aoi_or_zone_is_refused(aoi):
                  dict(aoi_name="mecca_urban")):
         with pytest.raises(uo.UrbanObstacleError):
             uo.load_urban_obstacles(fixture_dir(aoi), uo.ExpectedFrame(**{**good, **over}))
-
-
-def test_corruption_and_version_changes_are_refused(aoi, tmp_path):
     d = tmp_path / "urban_physics" / aoi / fixture_dir(aoi).name
     shutil.copytree(fixture_dir(aoi), d)
     p = d / uo.PAYLOAD_FILE
@@ -285,18 +287,14 @@ def test_committed_files_hold_no_secret_and_no_screenshot(aoi):
 # --- cameras ------------------------------------------------------------------------------------------
 
 
-def test_camera_presets_pass_the_standard_checks(aoi):
+def test_camera_presets_pass_the_standard_checks_and_keep_out_of_obstacles(aoi):
+    """A presentation camera must not sit inside the structure surface it is looking at."""
     c = cities.get_city(aoi)
     out = cities.city_presets(c, viewer_sampler(aoi))        # raises on any broken rule
     assert {"urban_overview", "street_canyon"} <= set(out) and c.default_preset == "urban_overview"
     for key, o in out.items():
         assert o["camera_agl_m"] >= cities.MIN_AGL_M[cities.PRESET_KIND[key]], key
-
-
-def test_camera_presets_keep_out_of_the_physical_obstacles(aoi):
-    """A presentation camera must not sit inside the structure surface it is looking at."""
     g = uo.load_urban_obstacles(fixture_dir(aoi))
-    c = cities.get_city(aoi)
     s = viewer_sampler(aoi)
     from pyproj import Transformer
 
@@ -312,19 +310,3 @@ def test_camera_presets_keep_out_of_the_physical_obstacles(aoi):
         cam_h = o["camera_height_m"]
         assert cam_h > g.top_amsl_m[j, i] + 5.0, f"{key} camera is inside a structure"
     assert checked >= 1, "at least the street canyon is inside the physics box"
-
-
-def test_zones_are_enforced_by_the_policies_they_name(aoi):
-    a = AOIS[aoi]
-    kinds = {p for z in a.protected_zones for p in z.policies}
-    assert {"airfield", "ambience"} <= kinds
-    # extraction zones never overlap the visual urban box (the standard), so no zone is half-cut
-    c = cities.get_city(aoi)
-    w, s, e, n = c.urban_bounds
-    for z in c.zones("extraction"):
-        zw, zs, ze, zn = z.buffered()
-        assert ze < w or zw > e or zn < s or zs > n, z.name
-    # a zone's cells, if any, are recorded as no-data in the artifact, never as open air
-    g = uo.load_urban_obstacles(fixture_dir(aoi))
-    for ex in g.meta.exclusions:
-        assert ex.cells > 0 and any(z.name == ex.name for z in a.protected_zones)

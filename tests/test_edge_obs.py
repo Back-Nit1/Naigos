@@ -34,15 +34,13 @@ def _obs(cfg):
     return NaigosEnv(cfg).reset(jax.random.PRNGKey(0))[1]
 
 
-def test_flag_off_is_the_old_ten_wide_ego():
+def test_flag_off_is_the_old_ten_wide_ego_and_flag_on_appends_four():
     assert CFG.ego_dim == 10
     off = _obs(CFG)
     on = _obs(CFG.replace(obs_edge_features=True))
     assert off.ego.shape == (CFG.n_blue, 10)
     np.testing.assert_array_equal(np.asarray(off.ego), np.asarray(on.ego[:, :10]))
 
-
-def test_flag_on_appends_four():
     cfg = CFG.replace(obs_edge_features=True)
     assert cfg.ego_dim == 14
     o = _obs(cfg)
@@ -51,7 +49,7 @@ def test_flag_on_appends_four():
     assert bool(jnp.all((o.ego[:, 10:] >= 0.0) & (o.ego[:, 10:] <= 2.0)))
 
 
-def test_heading_east_and_north():
+def test_edge_distances_are_body_frame_clipped_to_two_and_zero_outside():
     x, y = 20_000.0, 15_000.0
     pos = jnp.array([[x, y]])
     east = edge_distances(pos, jnp.array([0.0]), X_MIN, X_MAX, Y_MIN, Y_MAX)[0]
@@ -63,8 +61,6 @@ def test_heading_east_and_north():
     f, l, r, b = want
     np.testing.assert_allclose(np.asarray(north), [l, b, f, r], rtol=1e-5)
 
-
-def test_clipped_to_two():
     # on the west edge facing east, 100 km of room = exactly 2.0; a wider box clips
     pos = jnp.array([[0.0, 20_000.0]])
     d = edge_distances(pos, jnp.array([0.0]), X_MIN, X_MAX, Y_MIN, Y_MAX)[0]
@@ -73,8 +69,6 @@ def test_clipped_to_two():
     wide = edge_distances(pos, jnp.array([0.0]), X_MIN, 300_000.0, Y_MIN, Y_MAX)[0]
     assert float(wide[0]) == 2.0
 
-
-def test_outside_the_box_is_zero():
     pos = jnp.array([[-1_000.0, 20_000.0], [50_000.0, 41_000.0], [101_000.0, -5.0]])
     d = edge_distances(pos, jnp.array([0.0, 1.0, -2.0]), X_MIN, X_MAX, Y_MIN, Y_MAX)
     np.testing.assert_array_equal(np.asarray(d), np.zeros((3, 4)))

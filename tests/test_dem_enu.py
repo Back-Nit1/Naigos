@@ -63,30 +63,24 @@ def test_utm_round_trip_is_exact():
 # --- shape and bounds ------------------------------------------------------------------
 
 
-def test_requested_shape_and_dtype_are_honoured():
+def test_resampled_grid_shape_extent_and_finiteness():
     g = real_terrain(nx=13, ny=17, cell_m=250.0, grid=north_ramp_grid())
     assert g.heightmap.shape == (17, 13)
     assert g.heightmap.dtype == np.float32
     assert g.extent_m == (12 * 250.0, 16 * 250.0)
+    src = north_ramp_grid()
+    nx, ny = natural_grid_shape(500.0, src)
+    g = real_terrain(nx=nx, ny=ny, cell_m=500.0, grid=src)  # must not raise
+    min_x, min_y, max_x, max_y = src.bounds
+    assert g.extent_m[0] <= max_x - min_x and g.extent_m[1] <= max_y - min_y
+    g = real_terrain(nx=30, ny=30, cell_m=300.0, grid=north_ramp_grid())
+    assert np.isfinite(g.heightmap).all()
 
 
 def test_a_grid_larger_than_the_dem_is_refused_not_padded():
     """Padding would invent flat ground, and flat ground is perfect radar visibility."""
     with pytest.raises(TheatreTooSmall, match="widen the AOI"):
         real_terrain(nx=500, ny=500, cell_m=1000.0, grid=north_ramp_grid())
-
-
-def test_natural_grid_shape_fits_inside_the_dem():
-    src = north_ramp_grid()
-    nx, ny = natural_grid_shape(500.0, src)
-    g = real_terrain(nx=nx, ny=ny, cell_m=500.0, grid=src)  # must not raise
-    min_x, min_y, max_x, max_y = src.bounds
-    assert g.extent_m[0] <= max_x - min_x and g.extent_m[1] <= max_y - min_y
-
-
-def test_the_heightmap_is_always_finite():
-    g = real_terrain(nx=30, ny=30, cell_m=300.0, grid=north_ramp_grid())
-    assert np.isfinite(g.heightmap).all()
 
 
 def test_edge_gaps_are_filled_from_neighbours_not_with_a_constant():

@@ -117,9 +117,8 @@ def test_axis_order_does_not_change_the_expansion():
     assert a == b
 
 
-@pytest.mark.parametrize(
-    "kw, needle",
-    [
+def test_invalid_grids_raise_explicitly():
+    for kw, needle in (
         (dict(margins=()), "margins is empty"),
         (dict(threat_counts=()), "threat_counts is empty"),
         (dict(red_levels=()), "red_levels is empty"),
@@ -130,14 +129,13 @@ def test_axis_order_does_not_change_the_expansion():
         (dict(threat_counts=(-2,)), "negative"),
         (dict(margins=(0.0, 0.0)), "duplicates"),
         (dict(threat_counts=(6, 6)), "duplicates"),
-    ],
-)
-def test_invalid_grids_raise_explicitly(kw, needle):
-    base = dict(margins=(0.0,), threat_counts=(4,), red_levels=(0.3,))
-    base.update(kw)
-    with pytest.raises(SweepConfigError) as e:
-        SweepGrid(**base).validate()
-    assert needle in str(e.value)
+    ):
+        base = dict(margins=(0.0,), threat_counts=(4,), red_levels=(0.3,))
+        base.update(kw)
+        with pytest.raises(SweepConfigError) as e:
+            SweepGrid(**base).validate()
+            pytest.fail(f"accepted {kw}")
+        assert needle in str(e.value), kw
 
 
 def test_threat_count_above_the_padding_capacity_is_refused():
@@ -147,8 +145,6 @@ def test_threat_count_above_the_padding_capacity_is_refused():
         grid.validate(TINY)
     assert "n_threat=8" in str(e.value)
 
-
-def test_a_cell_over_capacity_is_refused_at_config_time():
     with pytest.raises(SweepConfigError):
         cell_env_config(TINY, GridCell(0.0, 99, 0.3), RedCurriculum())
 
@@ -259,6 +255,9 @@ def test_raising_the_density_adds_threats_without_moving_the_existing_ones():
 
 
 def test_both_arms_report_the_full_metric_schema():
+    """Every metric, the hand-named outcome rates, the deltas, and a fuel rate
+    that is a per-sortie fraction (running dry keeps its flag raised, so a sum
+    over steps would exceed 1.0)."""
     payload = _tiny_sweep()
     assert payload["metric_keys"] == list(METRIC_KEYS)
     for row in payload["cells"]:
@@ -272,10 +271,6 @@ def test_both_arms_report_the_full_metric_schema():
                 row["arms"]["cbf"][k] - row["arms"]["no_cbf"][k]
             )
 
-
-def test_the_required_outcome_rates_are_all_present():
-    """The brief names these by hand; assert them by hand so a rename upstream
-    cannot quietly drop one."""
     required = {
         "survival_rate",
         "objective_rate",
@@ -291,8 +286,12 @@ def test_the_required_outcome_rates_are_all_present():
         "cumulative_exposure_per_sortie",
     }
     assert required <= set(METRIC_KEYS)
-    row = _tiny_sweep()["cells"][0]
+    row = payload["cells"][0]
     assert required <= set(row["arms"]["cbf"])
+
+    for row in payload["cells"]:
+        for arm in ARMS:
+            assert 0.0 <= row["arms"][arm]["fuel_loss_rate"] <= 1.0
 
 
 def test_the_no_cbf_arm_can_be_switched_off_and_the_schema_says_so():
@@ -317,14 +316,6 @@ def test_the_infeasible_rate_is_surfaced_not_hidden():
     # and the unfiltered arm reports 0.0 by construction, which is a fact about
     # there being no filter -- not evidence that the filter was feasible
     assert all(r["arms"]["no_cbf"]["cbf_infeasible_rate"] == 0.0 for r in payload["cells"])
-
-
-def test_the_fuel_rate_is_a_per_sortie_fraction_not_a_time_sum():
-    """Running dry does not kill the aircraft, so the flag stays raised for the
-    rest of the episode. Summing it over steps would exceed 1.0."""
-    for row in _tiny_sweep()["cells"]:
-        for arm in ARMS:
-            assert 0.0 <= row["arms"][arm]["fuel_loss_rate"] <= 1.0
 
 
 # --- provenance ---------------------------------------------------------------
@@ -362,7 +353,7 @@ def test_every_cell_records_the_configuration_it_was_actually_flown_with():
         assert row["env_config"]["red_lethal_scale"] == pytest.approx(expected.red_lethal_scale)
 
 
-def test_checkpoint_provenance_identifies_the_artefact():
+def test_a_real_checkpoint_sweep_completes_and_identifies_the_artefact():
     ckpt = _require_ckpt()
     blob = load_checkpoint(ckpt)
     payload = _tiny_sweep(
@@ -371,7 +362,7 @@ def test_checkpoint_provenance_identifies_the_artefact():
         policy_provenance=None,
         base_env_cfg=None,
         env_overrides={"n_blue": 2, "n_threat": 8, "max_steps": 12},
-        grid=SweepGrid(margins=(1_500.0,), threat_counts=(4,), red_levels=(0.3,)),
+        grid=SweepGrid(margins=(0.0, 1_500.0), threat_counts=(4,), red_levels=(0.3,)),
     )
     prov = payload["policy"]
     assert prov["kind"] == "checkpoint"
@@ -385,18 +376,6 @@ def test_checkpoint_provenance_identifies_the_artefact():
     assert payload["base_env_config"]["n_blue"] == 2
     assert len(payload["base_env_config"]["threat_kinds"]) == len(
         prov["trained_env_cfg"]["threat_kinds"]
-    )
-
-
-def test_a_tiny_real_sweep_completes_offline():
-    ckpt = _require_ckpt()
-    payload = _tiny_sweep(
-        checkpoint=ckpt,
-        make_policy=None,
-        policy_provenance=None,
-        base_env_cfg=None,
-        env_overrides={"n_blue": 2, "n_threat": 8, "max_steps": 12},
-        grid=SweepGrid(margins=(0.0, 1_500.0), threat_counts=(4,), red_levels=(0.3,)),
     )
     assert len(payload["cells"]) == 2
     for row in payload["cells"]:
@@ -441,17 +420,14 @@ def test_env_config_from_blob_round_trips_the_trained_configuration():
 # --- serialization ------------------------------------------------------------
 
 
-def test_serialization_is_deterministic_for_the_same_sweep():
+def test_serialization_is_deterministic_sorted_and_newline_terminated():
     a = _tiny_sweep()
     b = _tiny_sweep()
     assert canonical_json(a) == canonical_json(b)
     # and the volatile keys are exactly the ones excluded, not a silent superset
     assert json.loads(canonical_json(a)).keys() == a.keys() - {"created_utc", "runtime"}
 
-
-def test_serialize_is_sorted_stable_and_newline_terminated():
-    payload = _tiny_sweep()
-    text = serialize(payload)
+    text = serialize(a)
     assert text.endswith("\n")
     assert text == serialize(json.loads(text))
     keys = list(json.loads(text))
@@ -471,7 +447,7 @@ def test_a_written_result_round_trips_and_a_wrong_schema_is_refused(tmp_path):
 # --- reporting ----------------------------------------------------------------
 
 
-def test_the_table_and_the_markdown_are_sorted_by_margin():
+def test_the_table_and_the_markdown_are_sorted_and_name_their_provenance():
     payload = _tiny_sweep(
         grid=SweepGrid(margins=(3_000.0, 0.0, 1_500.0), threat_counts=(4,), red_levels=(0.3,))
     )
@@ -492,10 +468,6 @@ def test_the_table_and_the_markdown_are_sorted_by_margin():
         ]
         assert margins == [0.0, 1_500.0, 3_000.0]
 
-
-def test_the_markdown_names_its_provenance():
-    payload = _tiny_sweep()
-    md = markdown_summary(payload)
     assert f"schema `{SCHEMA_VERSION}`" in md
     assert "held-out, identical in every cell" in md
     assert str(payload["code"]["commit"]) in md

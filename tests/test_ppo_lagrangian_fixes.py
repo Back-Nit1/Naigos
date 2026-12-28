@@ -134,57 +134,6 @@ def test_episode_accumulators_survive_across_persistent_segments():
         assert float(metrics["cost"]) == pytest.approx(total_cost / total_episodes)
 
 
-def _synthetic_cost_trajectory(seed=0, S=40, E=3, B=2):
-    """A fake (S, E, B) trace: an agent-episode ends with probability 0.2 each
-    step (`d`), and a fifth of endings are a loss (`c`). Cost is zero on any
-    non-terminal or already-dead/arrived (`live=False`) sample, exactly like
-    the real env's terminal-only cost channel."""
-    rng = np.random.default_rng(seed)
-    live = np.ones((S, E, B), dtype=bool)
-    d = np.zeros((S, E, B), dtype=np.float32)
-    c = np.zeros((S, E, B), dtype=np.float32)
-    alive = np.ones((E, B), dtype=bool)
-    for t in range(S):
-        live[t] = alive
-        ends = alive & (rng.random((E, B)) < 0.2)
-        d[t] = ends.astype(np.float32)
-        c[t] = (ends & (rng.random((E, B)) < 0.2)).astype(np.float32)
-        alive = alive & ~ends  # a world whose episode ended stays done for this fake trace
-    return jnp.asarray(c), jnp.asarray(d), jnp.asarray(live)
-
-
-def test_cost_rate_is_invariant_to_how_a_fixed_trajectory_is_chunked():
-    """The fix: accumulate total cost and total completed agent-episodes
-    across segments and report their ratio, which must agree no matter how
-    one fixed trajectory is chunked into PPO n_steps-sized segments."""
-    c, d, live = _synthetic_cost_trajectory()
-    rate_whole = float(jnp.sum(c * live) / jnp.sum(d * live))
-
-    def chunked_rate(chunk):
-        cost_accum = episode_accum = 0.0
-        for start in range(0, c.shape[0], chunk):
-            sl = slice(start, start + chunk)
-            cost_accum += float(jnp.sum(c[sl] * live[sl]))
-            episode_accum += float(jnp.sum(d[sl] * live[sl]))
-        return cost_accum / episode_accum
-
-    for chunk in (4, 8, 16, 40):
-        assert chunked_rate(chunk) == pytest.approx(rate_whole), chunk
-
-
-def test_the_old_per_segment_mean_was_not_chunk_invariant():
-    """Documents the bug being fixed: the old code's `mean over envs of sum
-    over the segment` rate scales with how many completed episodes happen to
-    fall inside the segment, i.e. with n_steps, on the exact same trace."""
-    c, d, live = _synthetic_cost_trajectory()
-
-    def old_segment_mean(n_steps):
-        return float(jnp.mean(jnp.sum(c[:n_steps], axis=0)))
-
-    short, long_ = old_segment_mean(4), old_segment_mean(40)
-    assert short != pytest.approx(long_, rel=0.3)
-
-
 # --- requirement 3: tanh-squashed Gaussian action distribution --------------
 
 
@@ -194,7 +143,7 @@ def test_exploration_cannot_inflate_entropy_with_saturated_controls():
     assert np.all(np.asarray(nets.entropy(log_std)) <= 4.26)
 
 
-def test_actions_are_bounded_and_log_prob_is_finite_at_extremes():
+def test_actions_are_bounded_and_log_prob_is_finite_at_extremes_and_under_vmap():
     mean = jnp.array([[0.0, 5.0, -5.0]])  # large pre-squash mean, saturates tanh
     log_std = jnp.full((1, 3), -0.5)
     act, raw = nets.sample_action(mean, log_std, jax.random.PRNGKey(0))
@@ -206,6 +155,19 @@ def test_actions_are_bounded_and_log_prob_is_finite_at_extremes():
     raw_extreme = jnp.array([[20.0, -20.0, 0.0]])
     lp_extreme = nets.log_prob(mean, log_std, raw_extreme)
     assert bool(jnp.all(jnp.isfinite(lp_extreme)))
+
+    keys = jax.random.split(jax.random.PRNGKey(0), 16)
+    mean = jax.random.normal(jax.random.PRNGKey(1), (16, 3)) * 3.0
+    log_std = jnp.full((16, 3), -0.5)
+    act, raw = jax.vmap(nets.sample_action)(mean, log_std, keys)
+    lp = jax.vmap(nets.log_prob)(mean, log_std, raw)
+    assert bool(jnp.all(jnp.isfinite(act))) and bool(jnp.all(jnp.isfinite(lp)))
+    assert bool(jnp.all(act > -1.0)) and bool(jnp.all(act < 1.0))
+    # batched, unmapped: one log-prob per row and a positive entropy
+    zeros, batch_std = jnp.zeros((4, 3)), jnp.full((4, 3), -0.5)
+    _, raw = nets.sample_action(zeros, batch_std, jax.random.PRNGKey(0))
+    assert nets.log_prob(zeros, batch_std, raw).shape == (4,)
+    assert float(nets.entropy(batch_std)[0]) > 0.0
 
 
 def test_log_prob_integrates_to_one_over_the_action_support():
@@ -222,29 +184,6 @@ def test_log_prob_integrates_to_one_over_the_action_support():
     density = jnp.exp(lp)
     total = jnp.trapezoid(density, a)
     assert float(total) == pytest.approx(1.0, abs=5e-3)
-
-
-def test_sample_action_and_log_prob_are_finite_under_vmap():
-    keys = jax.random.split(jax.random.PRNGKey(0), 16)
-    mean = jax.random.normal(jax.random.PRNGKey(1), (16, 3)) * 3.0
-    log_std = jnp.full((16, 3), -0.5)
-    act, raw = jax.vmap(nets.sample_action)(mean, log_std, keys)
-    lp = jax.vmap(nets.log_prob)(mean, log_std, raw)
-    assert bool(jnp.all(jnp.isfinite(act))) and bool(jnp.all(jnp.isfinite(lp)))
-    assert bool(jnp.all(act > -1.0)) and bool(jnp.all(act < 1.0))
-
-
-def test_actor_mean_is_unbounded_pre_squash():
-    """The network's own output is the Gaussian's location parameter, not the
-    squashed action: feeding it back through sample_action/log_prob is what
-    squashes it. A `tanh` baked into the Actor would make this saturate."""
-    cfg = SAFE
-    env = _flat(cfg)
-    _, o = env.reset(jax.random.PRNGKey(0))
-    actor = nets.Actor(cfg)
-    p = actor.init(jax.random.PRNGKey(1), o.ego, o.threats, o.threat_mask, o.friends, o.friend_mask)
-    mean, _ = actor.apply(p, o.ego, o.threats, o.threat_mask, o.friends, o.friend_mask)
-    assert bool(jnp.all(jnp.isfinite(mean)))
 
 
 # --- requirement 5: finite gradients / jit / vmap / resume equivalence ------

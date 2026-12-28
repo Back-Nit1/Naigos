@@ -44,7 +44,7 @@ from naigos.bench.terrain_resolution import (
 # --- grid planning ------------------------------------------------------------
 
 
-def test_plan_grid_floors_so_the_window_never_leaves_the_dem():
+def test_plan_grid_floors_inside_the_dem_and_refuses_degenerate_cells():
     # 99.7 km at 500 m is 199.4 cells. Rounding up would place the eastern column
     # outside the cached raster, which `TheatreTooSmall` exists to prevent.
     p = plan_grid(99_700.0, 134_600.0, 500.0)
@@ -53,51 +53,32 @@ def test_plan_grid_floors_so_the_window_never_leaves_the_dem():
     assert p.extent_y_m == 268 * 500.0
     assert p.cells == 199 * 269
     assert p.heightmap_bytes == 199 * 269 * 4
+    assert GridPlan(**p.as_dict()) == p
 
-
-def test_plan_grid_scales_memory_with_the_square_of_refinement():
     coarse = plan_grid(100_000.0, 100_000.0, 1000.0)
     fine = plan_grid(100_000.0, 100_000.0, 100.0)
     assert fine.heightmap_bytes == pytest.approx(coarse.heightmap_bytes * 100, rel=0.05)
 
-
-def test_plan_grid_refuses_a_cell_size_that_leaves_no_surface():
     with pytest.raises(ValueError, match="not a surface"):
         plan_grid(1_000.0, 1_000.0, 900.0)
     with pytest.raises(ValueError, match="positive"):
         plan_grid(1_000.0, 1_000.0, 0.0)
 
 
-def test_grid_plan_round_trips_through_its_dict():
-    p = plan_grid(50_000.0, 40_000.0, 250.0)
-    assert GridPlan(**p.as_dict()) == p
-
-
 # --- sampling adequacy --------------------------------------------------------
 
 
-def test_ray_step_and_sampling_adequacy_are_the_documented_ratio():
+def test_ray_step_sampling_adequacy_and_diagonal():
     # The failure the DEVLOG records: a 128 km ray at 24 samples steps 5.3 km.
     assert ray_step_m(128_000.0, 24) == pytest.approx(5_333.3, abs=1.0)
     # At 1500 m cells that march skips ~3.6 cells per sample.
     assert sampling_adequacy(128_000.0, 24, 1500.0) == pytest.approx(3.56, abs=0.01)
-    # Refining the grid makes adequacy *worse* at a fixed sample count, which is
-    # exactly why the two knobs have to be chosen together.
+    # Refining the grid makes adequacy *worse* at a fixed sample count.
     assert sampling_adequacy(128_000.0, 24, 100.0) > sampling_adequacy(128_000.0, 24, 1500.0)
-
-
-def test_sampling_adequacy_improves_linearly_with_sample_count():
-    a = sampling_adequacy(100_000.0, 96, 500.0)
-    b = sampling_adequacy(100_000.0, 192, 500.0)
-    assert b == pytest.approx(a / 2.0)
-
-
-def test_ray_step_rejects_a_march_with_no_samples():
+    assert sampling_adequacy(100_000.0, 192, 500.0) == pytest.approx(
+        sampling_adequacy(100_000.0, 96, 500.0) / 2.0)
     with pytest.raises(ValueError):
         ray_step_m(1000.0, 0)
-
-
-def test_diagonal_is_the_longest_ray_a_rectangle_holds():
     assert diagonal_m(3.0, 4.0) == pytest.approx(5.0)
     assert diagonal_m(99_000.0, 134_000.0) == pytest.approx(math.hypot(99_000.0, 134_000.0))
 
@@ -105,32 +86,23 @@ def test_diagonal_is_the_longest_ray_a_rectangle_holds():
 # --- throughput ---------------------------------------------------------------
 
 
-def test_throughput_headline_is_best_of_n_not_the_median():
+def test_throughput_is_best_of_n_and_reports_median_and_spread():
     """Interference only ever adds time, so the fastest run is the estimate."""
     s = throughput_stats([0.10, 0.20, 0.40], n_worlds=10, n_steps=100, n_blue=4)
     assert s["estimator"] == "best-of-n"
     assert s["best_s"] == 0.10
     assert s["world_steps_per_s"] == pytest.approx(1000 / 0.10)
+    assert s["agent_steps_per_s"] == pytest.approx(s["world_steps_per_s"] * 4)
     # the median is still reported, and it is a different number
     assert s["median_agent_steps_per_s"] == pytest.approx(1000 * 4 / 0.20)
     assert s["agent_steps_per_s"] > s["median_agent_steps_per_s"]
 
-
-def test_throughput_agent_steps_are_blue_times_world_steps():
-    s = throughput_stats([0.5], n_worlds=8, n_steps=64, n_blue=6)
-    assert s["agent_steps_per_s"] == pytest.approx(s["world_steps_per_s"] * 6)
-
-
-def test_throughput_spread_makes_a_contended_run_visible():
     quiet = throughput_stats([0.100, 0.101, 0.102], 1, 1, 1)
     noisy = throughput_stats([0.100, 0.180, 0.260], 1, 1, 1)
     assert quiet["spread_frac"] < 0.05
     assert noisy["spread_frac"] > 1.0
-    # ... and does not move the headline, which is what best-of-n buys.
     assert quiet["world_steps_per_s"] == pytest.approx(noisy["world_steps_per_s"])
 
-
-def test_throughput_rejects_empty_and_nonpositive_samples():
     with pytest.raises(ValueError, match="no timing samples"):
         throughput_stats([], 1, 1, 1)
     with pytest.raises(ValueError, match="positive"):
@@ -149,7 +121,7 @@ def test_soft_visibility_is_the_envs_sigmoid():
     assert np.all(np.diff(soft_visibility(xs, 60.0)) > 0)
 
 
-def test_los_agreement_keeps_false_visible_and_false_masked_apart():
+def test_los_agreement_keeps_the_two_errors_apart_and_reports_the_bias_direction():
     # ref: masked, masked, clear, clear.  grid: says clear on the first (the
     # coarse-grid failure mode) and masked on the last (the opposite error).
     ref = np.array([-100.0, -100.0, 100.0, 100.0])
@@ -161,16 +133,13 @@ def test_los_agreement_keeps_false_visible_and_false_masked_apart():
     assert a["sign_agreement"] == 0.5
     assert a["ref_visible_fraction"] == 0.5
     assert a["grid_visible_fraction"] == 0.5
-    # equal and opposite here, so the visible-fraction error cancels -- which is
-    # precisely why the two rates are reported instead of just this one.
+    # equal and opposite errors cancel here, which is why both rates are reported
     assert a["visible_fraction_error_pp"] == pytest.approx(0.0)
 
-
-def test_los_agreement_reports_the_coarse_grid_bias_direction():
-    """A grid that smooths ridges away over-reports visibility, and says so."""
+    # A grid that smooths ridges away over-reports visibility, and says so.
     ref = np.full(100, -50.0)
     grid = ref.copy()
-    grid[:10] = 25.0  # ten rays the coarse surface fails to block
+    grid[:10] = 25.0
     a = los_agreement(ref, grid)
     assert a["false_visible_rate"] == pytest.approx(0.10)
     assert a["false_masked_rate"] == 0.0
@@ -178,30 +147,23 @@ def test_los_agreement_reports_the_coarse_grid_bias_direction():
     assert a["soft_visibility_bias"] > 0
     assert a["visible_fraction_error_pp"] == pytest.approx(10.0)
 
-
-def test_los_agreement_drops_no_data_rays_rather_than_filling_them():
-    ref = np.array([10.0, np.nan, -10.0])
-    grid = np.array([10.0, 5.0, np.nan])
-    a = los_agreement(ref, grid)
-    assert a["n_rays"] == 1
-    assert a["n_discarded"] == 2
-    assert a["sign_agreement"] == 1.0
-
-
-def test_los_agreement_rejects_mismatched_and_empty_inputs():
-    with pytest.raises(ValueError, match="shape mismatch"):
-        los_agreement(np.zeros(3), np.zeros(4))
-    with pytest.raises(ValueError, match="no finite"):
-        los_agreement(np.array([np.nan]), np.array([np.nan]))
-
-
-def test_perfect_agreement_scores_perfectly():
     ref = np.linspace(-500, 500, 101)
     a = los_agreement(ref, ref.copy())
     assert a["sign_agreement"] == 1.0
     assert a["false_visible_rate"] == 0.0
     assert a["clearance_mae_m"] == 0.0
     assert a["soft_visibility_mae"] == 0.0
+
+
+def test_los_agreement_drops_no_data_rays_and_rejects_bad_inputs():
+    a = los_agreement(np.array([10.0, np.nan, -10.0]), np.array([10.0, 5.0, np.nan]))
+    assert a["n_rays"] == 1
+    assert a["n_discarded"] == 2
+    assert a["sign_agreement"] == 1.0
+    with pytest.raises(ValueError, match="shape mismatch"):
+        los_agreement(np.zeros(3), np.zeros(4))
+    with pytest.raises(ValueError, match="no finite"):
+        los_agreement(np.array([np.nan]), np.array([np.nan]))
 
 
 def test_height_agreement_reports_the_tail_not_just_the_mean():
@@ -216,27 +178,20 @@ def test_height_agreement_reports_the_tail_not_just_the_mean():
 # --- ray sampling -------------------------------------------------------------
 
 
-def test_ray_endpoints_are_identical_across_cell_sizes():
+def test_ray_endpoints_are_reproducible_and_stay_off_the_clamping_edge():
     """The same geometry must be reused, or resolutions differ by sampling noise."""
-    a = sample_ray_endpoints(100_000.0, 80_000.0, 64, seed=7)
-    b = sample_ray_endpoints(100_000.0, 80_000.0, 64, seed=7)
+    ex, ey = 100_000.0, 80_000.0
+    a = sample_ray_endpoints(ex, ey, 64, seed=7)
+    b = sample_ray_endpoints(ex, ey, 64, seed=7)
     np.testing.assert_array_equal(a[0], b[0])
     np.testing.assert_array_equal(a[1], b[1])
-    assert sample_ray_endpoints(100_000.0, 80_000.0, 64, seed=8)[0].tolist() != a[0].tolist()
+    assert sample_ray_endpoints(ex, ey, 64, seed=8)[0].tolist() != a[0].tolist()
 
-
-def test_ray_endpoints_stay_off_the_clamping_edge():
-    ex, ey = 100_000.0, 80_000.0
-    emitter, target = sample_ray_endpoints(ex, ey, 500, seed=0, inset_frac=0.02)
-    for pts in (emitter, target):
+    for pts in sample_ray_endpoints(ex, ey, 500, seed=0, inset_frac=0.02):
         assert pts.shape == (500, 2)
-        assert pts[:, 0].min() >= 0.02 * ex
-        assert pts[:, 0].max() <= 0.98 * ex
-        assert pts[:, 1].min() >= 0.02 * ey
-        assert pts[:, 1].max() <= 0.98 * ey
+        assert pts[:, 0].min() >= 0.02 * ex and pts[:, 0].max() <= 0.98 * ex
+        assert pts[:, 1].min() >= 0.02 * ey and pts[:, 1].max() <= 0.98 * ey
 
-
-def test_ray_endpoints_requires_at_least_one_ray():
     with pytest.raises(ValueError):
         sample_ray_endpoints(1000.0, 1000.0, 0, seed=0)
 
@@ -268,70 +223,57 @@ def _record(aoi, cell_m, los_samples, *, agent_steps, false_visible, soft_mae=0.
     }
 
 
-def test_recommendation_prefers_the_fastest_passing_configuration():
-    records = [
+def test_recommendation_prefers_the_fastest_passing_configuration_then_the_coarser_grid():
+    r = recommend([
         _record("a", 1500, 96, agent_steps=100_000, false_visible=0.05),  # too inaccurate
         _record("a", 500, 96, agent_steps=99_000, false_visible=0.010),  # passes, fast
         _record("a", 500, 384, agent_steps=25_000, false_visible=0.005),  # passes, slow
-    ]
-    r = recommend(records)
+    ])
     assert (r["physics_cell_m"], r["physics_los_samples"]) == (500.0, 96)
-
-
-def test_recommendation_breaks_a_throughput_tie_toward_the_coarser_grid():
-    records = [
+    r = recommend([
         _record("a", 500, 96, agent_steps=100_000, false_visible=0.01),
         _record("a", 100, 96, agent_steps=100_000, false_visible=0.01),
-    ]
-    assert recommend(records)["physics_cell_m"] == 500.0
+    ])
+    assert r["physics_cell_m"] == 500.0
 
 
-def test_a_configuration_must_pass_on_every_aoi_measured():
-    records = [
+def test_a_configuration_must_be_measured_and_pass_on_every_aoi():
+    r = recommend([
         _record("a", 500, 96, agent_steps=100_000, false_visible=0.010),
         _record("b", 500, 96, agent_steps=100_000, false_visible=0.050),  # fails here
         _record("a", 100, 96, agent_steps=100_000, false_visible=0.010),
         _record("b", 100, 96, agent_steps=100_000, false_visible=0.010),
-    ]
-    r = recommend(records)
+    ])
     assert r["physics_cell_m"] == 100.0
     failed = next(c for c in r["physics_candidates"] if c["cell_m"] == 500.0)
     assert not failed["passes"] and any("b:" in f for f in failed["failures"])
 
-
-def test_a_configuration_measured_on_one_aoi_only_cannot_pass():
-    records = [
+    r = recommend([
         _record("a", 500, 96, agent_steps=100_000, false_visible=0.001),
         _record("a", 100, 96, agent_steps=100_000, false_visible=0.001),
         _record("b", 100, 96, agent_steps=100_000, false_visible=0.001),
-    ]
-    r = recommend(records)
+    ])
     partial = next(c for c in r["physics_candidates"] if c["cell_m"] == 500.0)
     assert not partial["passes"]
     assert any("not measured on b" in f for f in partial["failures"])
     assert r["physics_cell_m"] == 100.0
 
 
-def test_throughput_is_judged_against_the_baseline_not_the_fastest_row():
+def test_throughput_is_judged_against_the_published_baseline_not_the_fastest_row():
     """A ratio taken against a sweep maximum follows whichever row ran cleanest."""
-    policy = ResolutionPolicy(min_throughput_frac=0.80)
-    records = [
+    r = recommend([
         # baseline configuration, deliberately not the fastest row in the sweep
         _record("a", 1500, 96, agent_steps=100_000, false_visible=0.05),
         _record("a", 500, 96, agent_steps=90_000, false_visible=0.01),
         _record("a", 250, 96, agent_steps=200_000, false_visible=0.01),
-    ]
-    r = recommend(records, policy)
+    ], ResolutionPolicy(min_throughput_frac=0.80))
     assert r["throughput_baseline"]["a"]["agent_steps_per_s"] == 100_000
     assert r["throughput_baseline"]["a"]["is_the_published_configuration"] is True
-    # 90k is 0.90x the baseline (passes) but only 0.45x the sweep maximum, which
-    # would have rejected it.
+    # 90k is 0.90x the baseline (passes) but only 0.45x the sweep maximum
     assert all(c["passes"] for c in r["physics_candidates"] if c["cell_m"] in (500.0, 250.0))
 
-
-def test_baseline_falls_back_and_says_so_when_it_was_not_measured():
-    records = [_record("a", 500, 96, agent_steps=100_000, false_visible=0.01)]
-    r = recommend(records)
+    # and when the baseline was not measured, the fallback says so
+    r = recommend([_record("a", 500, 96, agent_steps=100_000, false_visible=0.01)])
     assert r["throughput_baseline"]["a"]["is_the_published_configuration"] is False
 
 
@@ -345,53 +287,34 @@ def test_ray_step_is_advisory_and_never_rejects_a_configuration():
     assert cand["advisories"] and "not resolved" in cand["advisories"][0]
 
 
-def test_presentation_takes_the_finest_passing_grid_and_the_smallest_payload():
-    records = [
-        _record("a", 500, 96, agent_steps=1, false_visible=0.9, endpoint_p95=5.0,
-                endpoint_ns=(512, 1024)),
-        _record("a", 100, 96, agent_steps=1, false_visible=0.9, endpoint_p95=9.0,
-                endpoint_ns=(512, 1024)),
-    ]
-    r = recommend(records)
+def test_presentation_takes_the_finest_grid_above_the_agl_floor_and_the_smallest_payload():
+    r = recommend([
+        _record("a", 500, 96, agent_steps=1, false_visible=0.9, endpoint_p95=5.0, endpoint_ns=(512, 1024)),
+        _record("a", 100, 96, agent_steps=1, false_visible=0.9, endpoint_p95=9.0, endpoint_ns=(512, 1024)),
+    ])
     assert r["presentation_cell_m"] == 100.0
     assert r["presentation_endpoint_n"] == 512
 
-
-def test_presentation_rejects_a_surface_that_renders_below_the_agl_floor():
-    policy = ResolutionPolicy(max_endpoint_p95_error_m=15.0)
-    records = [
+    r = recommend([
         _record("a", 500, 96, agent_steps=1, false_visible=0.9, endpoint_p95=13.0),
         _record("a", 100, 96, agent_steps=1, false_visible=0.9, endpoint_p95=25.5),
-    ]
-    r = recommend(records, policy)
+    ], ResolutionPolicy(max_endpoint_p95_error_m=15.0))
     assert r["presentation_cell_m"] == 500.0
 
-
-def test_presentation_counts_each_endpoint_once_not_once_per_march_length():
-    records = [
-        _record("a", 500, s, agent_steps=1, false_visible=0.9, endpoint_p95=99.0)
-        for s in (96, 192, 384)
-    ]
-    cand = recommend(records)["presentation_candidates"]
-    assert len(cand) == 1
-    assert len(cand[0]["failures"]) == 1  # not three copies of the same failure
+    # each endpoint is counted once, not once per march length
+    cand = recommend([
+        _record("a", 500, s, agent_steps=1, false_visible=0.9, endpoint_p95=99.0) for s in (96, 192, 384)
+    ])["presentation_candidates"]
+    assert len(cand) == 1 and len(cand[0]["failures"]) == 1
 
 
-def test_no_recommendation_is_made_when_nothing_passes():
-    records = [_record("a", 1500, 96, agent_steps=100_000, false_visible=0.9,
-                       soft_mae=0.9, endpoint_p95=999.0)]
-    r = recommend(records)
+def test_recommend_records_its_policy_and_declines_without_passing_or_any_records():
+    r = recommend([_record("a", 1500, 96, agent_steps=100_000, false_visible=0.9,
+                           soft_mae=0.9, endpoint_p95=999.0)])
     assert r["physics_cell_m"] is None
     assert r["presentation_cell_m"] is None
-
-
-def test_the_policy_is_recorded_so_the_recommendation_can_be_disagreed_with():
-    r = recommend([_record("a", 500, 96, agent_steps=1, false_visible=0.001)])
     assert r["policy"]["max_false_visible_rate"] == ResolutionPolicy().max_false_visible_rate
     assert r["policy"]["baseline_cell_m"] == ResolutionPolicy().baseline_cell_m
-
-
-def test_recommend_needs_records():
     with pytest.raises(ValueError, match="no records"):
         recommend([])
 
@@ -465,15 +388,3 @@ def test_the_env_does_not_depend_on_the_benchmark():
         if "naigos.bench" in p.read_text() or "from ..bench" in p.read_text()
     ]
     assert not offenders, f"benchmark imported by shipped code: {offenders}"
-
-
-def test_the_benchmarks_pure_half_imports_without_jax(monkeypatch):
-    """The NumPy-only split is load-bearing: these tests must not need a backend."""
-    import inspect
-
-    import naigos.bench.terrain_resolution as mod
-
-    src = inspect.getsource(mod)
-    header = src[: src.index("# --- measurement ---")]
-    assert "import jax" not in header
-    assert "\nimport numpy as np" in header

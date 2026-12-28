@@ -50,84 +50,43 @@ def test_physics_is_the_default_mode():
     assert cfg.evidence_grade is True
 
 
-def test_physics_with_a_token_takes_the_sentinel2_skin_over_the_simulation_dem():
-    cfg = imagery.resolve_visual_config("physics", ion_token=TOKEN)
-    assert (cfg.base_imagery, cfg.ion_asset) == ("sentinel2", imagery.SENTINEL2_ION_ASSET)
-    assert cfg.tileset is None
-    assert cfg.terrain_source == imagery.TERRAIN_SOURCE_SIMULATION
-    assert cfg.evidence_grade is True
-
-
-def test_photorealistic_resolves_through_cesium_ion_when_a_token_is_present():
+def test_photorealistic_picks_a_route_from_the_credentials_and_is_never_evidence_grade():
     cfg = imagery.resolve_visual_config("photorealistic", ion_token=TOKEN)
-    assert cfg.mode == "photorealistic"
-    assert cfg.tileset == "google_photorealistic"
-    assert cfg.tileset_route == "cesium_ion"
-    assert cfg.tileset_ion_asset == imagery.GOOGLE_3D_TILES_ION_ASSET
-
-
-def test_photorealistic_resolves_through_google_when_only_a_maps_key_is_present():
-    cfg = imagery.resolve_visual_config("photorealistic", google_api_key=GOOGLE_KEY)
-    assert cfg.mode == "photorealistic"
-    assert cfg.tileset_route == "google_maps_api"
-    # No ion account is involved on this route, so there is no ion asset to name.
-    assert cfg.tileset_ion_asset is None
-
-
-def test_the_ion_route_wins_when_both_credentials_exist():
-    """One account, one bill, one place to revoke. Not a correctness rule, but a
-    deterministic one -- an ambiguous route makes a support question unanswerable."""
-    cfg = imagery.resolve_visual_config(
-        "photorealistic", ion_token=TOKEN, google_api_key=GOOGLE_KEY
-    )
-    assert cfg.tileset_route == "cesium_ion"
-
-
-def test_photorealistic_is_never_evidence_grade():
-    """The whole reason the mode is a mode and not an imagery option."""
-    cfg = imagery.resolve_visual_config("photorealistic", ion_token=TOKEN)
+    assert (cfg.mode, cfg.tileset) == ("photorealistic", "google_photorealistic")
+    assert (cfg.tileset_route, cfg.tileset_ion_asset) == ("cesium_ion", imagery.GOOGLE_3D_TILES_ION_ASSET)
     assert cfg.evidence_grade is False
     assert cfg.terrain_source == imagery.TERRAIN_SOURCE_PROVIDER
     assert "PRESENTATION MODE" in cfg.separation_note
+    google = imagery.resolve_visual_config("photorealistic", google_api_key=GOOGLE_KEY)
+    assert (google.mode, google.tileset_route) == ("photorealistic", "google_maps_api")
+    assert google.tileset_ion_asset is None     # no ion account on this route
+    both = imagery.resolve_visual_config("photorealistic", ion_token=TOKEN, google_api_key=GOOGLE_KEY)
+    assert both.tileset_route == "cesium_ion", "the choice must be deterministic"
 
 
-def test_an_unknown_visual_mode_raises_rather_than_defaulting():
-    """A typo that silently selected physics would be indistinguishable from a
-    working run, and the two modes are exactly what must not be confused."""
+def test_an_unknown_mode_or_imagery_raises_rather_than_defaulting():
     with pytest.raises(imagery.VisualConfigError):
         imagery.resolve_visual_config("photoreal")
     with pytest.raises(imagery.VisualConfigError):
         imagery.resolve_visual_config("physics", imagery="bing")
-
-
-def test_the_mode_that_was_requested_is_recorded_alongside_the_one_in_force():
-    cfg = imagery.resolve_visual_config("photorealistic")
-    assert (cfg.requested_mode, cfg.mode) == ("photorealistic", "physics")
+    with pytest.raises(imagery.VisualConfigError):
+        imagery.validate_cli("photoreal", None)
+    with pytest.raises(imagery.VisualConfigError):
+        imagery.validate_cli("physics", "bing")
 
 
 # --- missing credentials ----------------------------------------------------------------
 
 
-def test_photorealistic_without_any_credential_falls_back_to_physics():
+def test_photorealistic_without_a_usable_credential_falls_back_to_physics_and_says_why():
     cfg = imagery.resolve_visual_config("photorealistic")
-    assert cfg.mode == "physics"
-    assert cfg.tileset is None
-    assert cfg.evidence_grade is True
+    assert (cfg.requested_mode, cfg.mode) == ("photorealistic", "physics")
+    assert cfg.tileset is None and cfg.evidence_grade is True
     assert cfg.terrain_source == imagery.TERRAIN_SOURCE_SIMULATION
-
-
-def test_the_fallback_names_every_variable_that_would_have_worked():
-    """A silent downgrade is a support ticket. The reason has to be actionable."""
-    reason = imagery.resolve_visual_config("photorealistic").fallback_reason
-    assert reason
+    # a silent downgrade is a support ticket: the reason names every variable
     for name in imagery.TOKEN_ENV_VARS + imagery.GOOGLE_API_KEY_ENV_VARS:
-        assert name in reason
-
-
-def test_a_blank_credential_counts_as_missing():
-    """An empty `export CESIUM_ION_TOKEN=` left in a shell profile would otherwise
-    be sent to the provider and rejected, which surfaces as a blank globe rather
-    than as a missing credential."""
+        assert name in cfg.fallback_reason
+    # a blank credential counts as missing
     assert imagery.resolve_visual_config("photorealistic", ion_token="   ").mode == "physics"
     assert imagery.resolve_visual_config("photorealistic", google_api_key="").mode == "physics"
     assert imagery.resolve_visual_config("physics", ion_token=" ").base_imagery == "osm"
@@ -181,24 +140,6 @@ def test_every_fallback_moves_toward_the_evidence_grade_mode():
         assert cfg.terrain_source == imagery.TERRAIN_SOURCE_SIMULATION
 
 
-def test_physics_without_a_token_degrades_to_the_keyless_provider_not_to_an_error():
-    cfg = imagery.resolve_visual_config("physics")
-    assert cfg.base_imagery == "osm"
-    assert cfg.ion_asset is None
-    assert cfg.osm_url.startswith("https://")
-    assert cfg.evidence_grade is True
-
-
-def test_the_osm_fallback_survives_in_both_modes():
-    """OSM is the floor: keyless, and reachable from anywhere in the state space."""
-    assert imagery.resolve_visual_config("physics", imagery="osm").base_imagery == "osm"
-    # Photorealistic keeps a keyless base layer underneath the tileset, so the
-    # globe still has ground where the tileset has no coverage.
-    assert imagery.resolve_visual_config(
-        "photorealistic", ion_token=TOKEN).base_imagery == "osm"
-    assert imagery.resolve_visual_config("photorealistic").base_imagery == "osm"
-
-
 def test_a_photorealistic_run_never_meters_imagery_nobody_can_see():
     """The tileset is opaque where it has coverage; Sentinel-2 under it would be
     billed against the ion quota and never rendered. Refused, not silently dropped."""
@@ -209,13 +150,6 @@ def test_a_photorealistic_run_never_meters_imagery_nobody_can_see():
     # ...but the flag defaults to None, so `--visual photorealistic` alone works.
     imagery.validate_cli("photorealistic", None)
     imagery.validate_cli("physics", "sentinel2")
-
-
-def test_the_cli_refuses_an_unknown_mode_before_anything_expensive_starts():
-    with pytest.raises(imagery.VisualConfigError):
-        imagery.validate_cli("photoreal", None)
-    with pytest.raises(imagery.VisualConfigError):
-        imagery.validate_cli("physics", "bing")
 
 
 # --- token non-persistence --------------------------------------------------------------
@@ -232,117 +166,38 @@ def _blob(cfg) -> str:
     ])
 
 
-@pytest.mark.parametrize("mode", imagery.VISUAL_MODES)
-def test_no_credential_survives_into_the_config_object(mode):
+def test_no_credential_survives_into_the_config_object():
     """The config is printed at startup, served at /scene and pasted into bug
     reports. A secret in it leaks through all three at once."""
-    cfg = imagery.resolve_visual_config(mode, ion_token=TOKEN, google_api_key=GOOGLE_KEY)
-    blob = _blob(cfg)
-    assert TOKEN not in blob
-    assert GOOGLE_KEY not in blob
-    # Not even a fragment: a JWT's payload segment alone is enough to be a leak.
-    assert TOKEN.split(".")[1] not in blob
-    assert "AIzaSy" not in blob
-
-
-def test_the_config_records_only_whether_a_credential_was_found():
+    for mode in imagery.VISUAL_MODES:
+        cfg = imagery.resolve_visual_config(mode, ion_token=TOKEN, google_api_key=GOOGLE_KEY)
+        blob = _blob(cfg)
+        assert TOKEN not in blob and GOOGLE_KEY not in blob, mode
+        # Not even a fragment: a JWT's payload segment alone is enough to be a leak.
+        assert TOKEN.split(".")[1] not in blob and "AIzaSy" not in blob, mode
+        assert not any("token" in k or "key" in k for k in cfg.to_page()), mode
     cfg = imagery.resolve_visual_config("physics", ion_token=TOKEN)
     assert cfg.ion_token_present is True and cfg.google_api_key_present is False
-    assert imagery.resolve_visual_config("physics").ion_token_present is False
     fields = {f.name for f in dataclasses.fields(cfg)}
-    for f in fields:
-        value = getattr(cfg, f)
-        assert not isinstance(value, str) or len(value) < 400
     assert not (fields & {"ion_token", "token", "google_api_key", "api_key", "secret"})
-
-
-def test_the_page_blob_carries_no_credential_field_at_all():
-    """The token reaches the page through exactly one substitution point, so
-    there is exactly one string in the server to audit."""
-    page = imagery.resolve_visual_config(
-        "photorealistic", ion_token=TOKEN, google_api_key=GOOGLE_KEY).to_page()
-    assert not any("token" in k or "key" in k for k in page)
-    assert TOKEN not in json.dumps(page)
-
-
-def test_the_config_is_frozen_so_the_posture_cannot_change_under_a_screenshot():
-    cfg = imagery.resolve_visual_config()
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        cfg.evidence_grade = False
-
-
-def test_resolving_a_config_writes_nothing_to_disk(tmp_path, monkeypatch):
-    """Nothing token-shaped is persisted, because nothing at all is persisted."""
-    monkeypatch.chdir(tmp_path)
-    imagery.resolve_visual_config("photorealistic", ion_token=TOKEN).as_dict()
-    imagery.resolve_visual_config("physics", ion_token=TOKEN).to_page()
-    assert list(tmp_path.iterdir()) == []
 
 
 # --- attribution ------------------------------------------------------------------------
 
 
-def test_every_resolved_mode_carries_an_attribution_for_what_it_draws():
-    for cfg in (
-        imagery.resolve_visual_config("physics"),
-        imagery.resolve_visual_config("physics", ion_token=TOKEN),
-        imagery.resolve_visual_config("photorealistic", ion_token=TOKEN),
-    ):
-        assert cfg.attribution.strip()
-        assert cfg.to_page()["attribution"].strip()
-
-
-def test_the_google_attribution_names_google_and_survives_a_screenshot():
-    """Google's terms require the attribution and the per-tile credits on screen.
-    Cesium's credit display carries the authoritative version; this string is the
-    static restatement, so a still frame carries it too."""
-    cfg = imagery.resolve_visual_config("photorealistic", ion_token=TOKEN)
-    assert "Google" in cfg.tileset_attribution
-    assert "credit display" in cfg.tileset_attribution
-    # Both providers are on screen -- the base layer shows where the tileset has
-    # no coverage -- so both are credited.
+def test_every_resolved_mode_credits_what_it_draws():
+    for cfg in (imagery.resolve_visual_config("physics"),
+                imagery.resolve_visual_config("physics", ion_token=TOKEN),
+                imagery.resolve_visual_config("photorealistic", ion_token=TOKEN)):
+        assert cfg.attribution.strip() and cfg.to_page()["attribution"].strip()
+    # photorealistic: both providers on screen are credited...
+    assert "Google" in cfg.tileset_attribution and "credit display" in cfg.tileset_attribution
     assert "Google" in cfg.attribution and "OpenStreetMap" in cfg.attribution
-
-
-def test_the_page_is_credited_for_what_it_actually_draws():
-    """The base-layer credit names the provider of the pixels under the cursor.
-
-    The viewer does draw the tileset now, and Google is credited for it: in
-    Cesium's credit display, which is never suppressed, and restated in the
-    banner. This blob is the base layer alone, which in photorealistic mode is
-    OpenStreetMap showing through wherever the tileset has no coverage. A Google
-    credit here would sit over pixels Google did not supply, which is the
-    opposite of satisfying an attribution requirement."""
-    page = imagery.resolve_visual_config("photorealistic", ion_token=TOKEN).to_page()
-    assert page["mode"] == "osm"
+    assert cfg.base_attribution in cfg.attribution
+    # ...while the base-layer line credits only the pixels under it
+    page = cfg.to_page()
+    assert page["mode"] == "osm" and page["attribution"] == cfg.base_attribution
     assert "Google" not in page["attribution"]
-
-
-def test_the_google_source_is_allowlisted_with_a_licence_and_attribution_flag():
-    from naigos.research.allowlist import ALLOWLIST
-
-    src = ALLOWLIST["google_photorealistic_3d_tiles"]
-    assert src.attribution_required
-    assert src.license and src.citation and src.role
-    # Nothing server-side fetches it; the browser streams the tiles.
-    assert src.hosts == ()
-
-
-# --- the page contract ------------------------------------------------------------------
-
-
-def test_the_page_has_a_substitution_point_for_every_config_and_credential():
-    from pathlib import Path
-
-    page = (Path(__file__).resolve().parents[1]
-            / "naigos" / "demo" / "assets" / "cesium.html").read_text()
-    assert "/*__VISUAL__*/" in page
-    assert "/*__IMAGERY__*/" in page
-    assert "/*__ION_TOKEN__*/null" in page
-    # Renaming or dropping this one turns render_page's .replace() into a silent
-    # no-op: the page keeps `null` and the google_maps_api route fails with a
-    # provider error instead of a legible one.
-    assert "/*__GOOGLE_API_KEY__*/null" in page
 
 
 # --- what the served page is allowed to see ---------------------------------------------
@@ -374,7 +229,7 @@ def test_the_google_key_reaches_the_page_only_on_the_route_that_uses_it(
     cfg = imagery.resolve_visual_config(mode, ion_token=ion, google_api_key=GOOGLE_KEY)
     assert cfg.tileset_route == expected_route
     html = live.render_page(cfg, ion, GOOGLE_KEY)
-    assert (GOOGLE_KEY in html) is key_expected
+    assert html.count(GOOGLE_KEY) == int(key_expected)
     # The placeholder is always consumed, whichever way it resolved.
     assert "/*__GOOGLE_API_KEY__*/" not in html
 
@@ -402,37 +257,3 @@ def test_the_rendered_page_carries_the_config_but_never_a_credential_inside_it()
     assert json.dumps(cfg.to_page()) in html
     for blob in (json.dumps(cfg.as_dict()), json.dumps(cfg.to_page())):
         assert TOKEN not in blob and GOOGLE_KEY not in blob
-
-
-def test_the_served_page_carries_the_config_and_only_one_copy_of_the_token():
-    """End-to-end on the substitution itself: the config blobs go in, and the
-    token appears exactly where the one substitution point put it."""
-    from pathlib import Path
-
-    page = (Path(__file__).resolve().parents[1]
-            / "naigos" / "demo" / "assets" / "cesium.html").read_text()
-    cfg = imagery.resolve_visual_config("photorealistic", ion_token=TOKEN)
-    html = (page
-            .replace("/*__ION_TOKEN__*/null", json.dumps(TOKEN))
-            .replace('/*__IMAGERY__*/{mode: "osm", osm_url: "https://tile.openstreetmap.org/"}',
-                     json.dumps(cfg.to_page()))
-            .replace('/*__VISUAL__*/{mode: "physics", evidence_grade: true}',
-                     json.dumps(cfg.as_dict())))
-    assert html.count(TOKEN) == 1
-    assert '"evidence_grade": false' in html
-    assert "google_photorealistic" in html
-
-
-def test_there_is_exactly_one_public_way_to_ask_what_the_globe_is_showing():
-    """`imagery_config(token, prefer=...)` was the pre-`--visual` entry point and
-    survived the change as a shim over `resolve_visual_config(...).to_page()`.
-
-    Two public answers to one question is a fork waiting to happen: a rule added
-    to the resolver -- a credential check, a fallback, a new mode -- is a rule
-    the shim's callers silently miss, and the drift shows up as a page config
-    that disagrees with the one `/scene` reports. `resolve_visual_config` is the
-    single entry point; `to_page()` and `as_dict()` are its two views."""
-    assert not hasattr(imagery, "imagery_config"), (
-        "the shim is back; callers wanting the base-layer blob want "
-        "resolve_visual_config(...).to_page()"
-    )

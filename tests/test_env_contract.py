@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
-import pytest
 
 from naigos.env.config import EnvConfig
 from naigos.env.flight_env import NaigosEnv
@@ -17,15 +16,20 @@ def straight(obs, key):
     return jnp.stack([jnp.clip(h * 2.0, -1, 1), jnp.zeros_like(h), jnp.full_like(h, 0.6)], -1)
 
 
-def test_reset_shapes():
-    env = NaigosEnv(CFG)
-    st, o = env.reset(jax.random.PRNGKey(0))
-    assert st.air.pos.shape == (CFG.n_blue, 3)
-    assert st.lock.shape == (CFG.n_threat, CFG.n_blue)
-    assert o.ego.shape == (CFG.n_blue, CFG.ego_dim)
-    assert o.threats.shape == (CFG.n_blue, CFG.k_threat_obs, CFG.threat_feat_dim)
-    assert o.threat_mask.shape == (CFG.n_blue, CFG.k_threat_obs)
-    assert o.friends.shape == (CFG.n_blue, CFG.k_friend_obs, CFG.friend_feat_dim)
+def test_shapes_are_fixed_under_jit_at_any_active_threat_count():
+    for n_threat_active in (0, 3, CFG.n_threat_active, 8):
+        cfg = EnvConfig(n_blue=3, n_threat=8, n_threat_active=n_threat_active, max_steps=10)
+        env = NaigosEnv(cfg)
+        st, o = env.reset(jax.random.PRNGKey(0))
+        assert st.air.pos.shape == (cfg.n_blue, 3)
+        assert st.lock.shape == (cfg.n_threat, cfg.n_blue)
+        assert o.ego.shape == (cfg.n_blue, cfg.ego_dim)
+        assert o.threats.shape == (cfg.n_blue, cfg.k_threat_obs, cfg.threat_feat_dim)
+        assert o.threat_mask.shape == (cfg.n_blue, cfg.k_threat_obs)
+        assert o.friends.shape == (cfg.n_blue, cfg.k_friend_obs, cfg.friend_feat_dim)
+        s2, o2, terms, done, info = jax.jit(env.step)(st, jnp.zeros((cfg.n_blue, 3)))
+        assert s2.air.pos.shape == st.air.pos.shape and o2.threats.shape == o.threats.shape, n_threat_active
+        assert done.dtype == jnp.bool_
 
 
 def test_reset_is_deterministic_in_the_key():
@@ -37,26 +41,12 @@ def test_reset_is_deterministic_in_the_key():
     assert not jnp.allclose(a.air.pos, c.air.pos)
 
 
-def test_step_is_jit_able():
-    env = NaigosEnv(CFG)
-    st, _ = env.reset(jax.random.PRNGKey(0))
-    f = jax.jit(env.step)
-    s2, o2, terms, done, info = f(st, jnp.zeros((CFG.n_blue, 3)))
-    assert s2.air.pos.shape == st.air.pos.shape
-    assert done.dtype == jnp.bool_
-
-
-def test_rollout_is_vmap_able_over_worlds():
+def test_vmapped_rollout_and_observations_are_finite_and_padded_with_zeros():
     env = NaigosEnv(CFG)
     n = 4
     final, traj = jax.jit(jax.vmap(lambda k: env.rollout(k, straight)))(jax.random.split(jax.random.PRNGKey(0), n))
     assert traj["pos"].shape == (n, CFG.max_steps, CFG.n_blue, 3)
     assert final.alive.shape == (n, CFG.n_blue)
-
-
-def test_observation_features_are_finite_and_bounded():
-    env = NaigosEnv(CFG)
-    _, traj = jax.jit(jax.vmap(lambda k: env.rollout(k, straight)))(jax.random.split(jax.random.PRNGKey(1), 4))
     assert jnp.all(jnp.isfinite(traj["pos"]))
     st, o = env.reset(jax.random.PRNGKey(2))
     for arr in (o.ego, o.threats, o.friends):
@@ -82,22 +72,6 @@ def test_dead_aircraft_stop_moving():
     s2, *_ = env.step(st, jnp.full((CFG.n_blue, 3), 0.5))
     assert not jnp.allclose(s2.air.pos[0], st.air.pos[0])
     assert jnp.allclose(s2.air.pos[1:], st.air.pos[1:])
-
-
-def test_episode_terminates_by_max_steps():
-    env = NaigosEnv(CFG)
-    _, traj = env.rollout(jax.random.PRNGKey(0), straight)
-    assert bool(traj["done"][-1]) or traj["alive"][-1].sum() >= 0
-
-
-@pytest.mark.parametrize("n_threat_active", [0, 3, 8])
-def test_threat_count_does_not_change_shapes(n_threat_active):
-    cfg = EnvConfig(n_blue=3, n_threat=8, n_threat_active=n_threat_active, max_steps=10)
-    env = NaigosEnv(cfg)
-    st, o = env.reset(jax.random.PRNGKey(0))
-    assert o.threats.shape == (3, cfg.k_threat_obs, cfg.threat_feat_dim)
-    s2, o2, *_ = env.step(st, jnp.zeros((3, 3)))
-    assert o2.threats.shape == o.threats.shape
 
 
 def test_no_threats_means_no_detections():

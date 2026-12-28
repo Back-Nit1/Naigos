@@ -28,7 +28,6 @@ from naigos.vision import (
     DownwardCamera,
     PlaneMissionState,
     StrandedGroup,
-    VisionDetection,
     VisionPipeline,
 )
 
@@ -75,19 +74,19 @@ def test_pyproject_vision_extra_is_optional_and_excluded_from_all():
     assert "vision" not in all_str
 
 
-@pytest.mark.parametrize("package", ["env", "rl", "data"])
-def test_simulation_packages_never_import_vision_cv2_or_mediapipe(package: str):
+def test_simulation_packages_never_import_vision_cv2_or_mediapipe():
     offenders = []
     forbidden_roots = {"cv2", "mediapipe"}
-    for path in sorted((PKG / package).rglob("*.py")):
-        for mod in _imported_modules(path):
-            parts = mod.split(".")
-            if parts[0] in forbidden_roots or "vision" in parts:
-                offenders.append(f"{path.relative_to(REPO)} -> {mod}")
+    for package in ("env", "rl", "data"):
+        for path in sorted((PKG / package).rglob("*.py")):
+            for mod in _imported_modules(path):
+                parts = mod.split(".")
+                if parts[0] in forbidden_roots or "vision" in parts:
+                    offenders.append(f"{path.relative_to(REPO)} -> {mod}")
     assert not offenders, f"simulation imports vision stack: {offenders}"
 
 
-def test_blank_terrain_produces_no_detection():
+def test_blank_terrain_and_an_out_of_range_marker_produce_no_detection():
     cam = DownwardCamera()
     pipe = VisionPipeline()
     for psi in (0.0, 1.1, -2.3):
@@ -101,20 +100,19 @@ def test_blank_terrain_produces_no_detection():
             assert det.pose_signal == "NONE"
             assert det.pose_backend == "none"
             assert "scanning" in det.readout.lower()
+    far = StrandedGroup(group_id=1, pos_enu=(68_000.0, 50_000.0, 100.0))
+    near_range = DownwardCamera(CameraConfig(max_range_m=6000.0))
+    frame = near_range.render([50_000.0, 50_000.0, 2600.0], 0.0, 0.0, 2500.0, groups=[far])
+    assert pipe.analyze(frame, 2500.0).marker_found is False
 
 
-def test_out_of_range_marker_is_not_detected():
-    cam = DownwardCamera(CameraConfig(max_range_m=6000.0))
+def test_directional_marker_bearings_and_readouts():
+    cam = DownwardCamera()
     pipe = VisionPipeline()
-    far_group = StrandedGroup(group_id=1, pos_enu=(68_000.0, 50_000.0, 100.0))
-    frame = cam.render([50_000.0, 50_000.0, 2600.0], 0.0, 0.0, 2500.0, groups=[far_group])
-    det = pipe.analyze(frame, 2500.0)
-    assert det.marker_found is False
-
-
-@pytest.mark.parametrize(
-    ("psi", "fwd_m", "left_m", "expected_label", "sign_x", "sign_y"),
-    [
+    pos = np.array([50_000.0, 50_000.0, 1_500.0])
+    alt = 1_400.0  # high enough that pose is NONE on search pass, or verifies offset cleanly
+    #   psi, forward m, left m, expected label, sign of image x, sign of image y
+    for case in (
         (0.0, 0.0, 0.0, "directly below", 0, 0),
         (0.0, 0.0, 280.0, "to my left", -1, 0),
         (0.0, 0.0, -280.0, "to my right", 1, 0),
@@ -124,45 +122,26 @@ def test_out_of_range_marker_is_not_detected():
         (0.0, 240.0, -240.0, "ahead-right", 1, -1),
         (math.pi / 2.0, 0.0, 280.0, "to my left", -1, 0),
         (math.pi / 2.0, 280.0, 0.0, "ahead", 0, -1),
-    ],
-)
-def test_directional_marker_bearings_and_readouts(
-    psi: float,
-    fwd_m: float,
-    left_m: float,
-    expected_label: str,
-    sign_x: int,
-    sign_y: int,
-):
-    cam = DownwardCamera()
-    pipe = VisionPipeline()
-    pos = np.array([50_000.0, 50_000.0, 1_500.0])
-    alt = 1_400.0  # high enough that pose is NONE on search pass, or verifies offset cleanly
-    gx = pos[0] + fwd_m * math.cos(psi) - left_m * math.sin(psi)
-    gy = pos[1] + fwd_m * math.sin(psi) + left_m * math.cos(psi)
-    grp = StrandedGroup(group_id=1, pos_enu=(gx, gy, 100.0))
+    ):
+        psi, fwd_m, left_m, expected_label, sign_x, sign_y = case
+        gx = pos[0] + fwd_m * math.cos(psi) - left_m * math.sin(psi)
+        gy = pos[1] + fwd_m * math.sin(psi) + left_m * math.cos(psi)
+        grp = StrandedGroup(group_id=1, pos_enu=(gx, gy, 100.0))
 
-    frame = cam.render(pos, psi, 0.0, alt, groups=[grp], sim_t=0.5)
-    det = pipe.analyze(frame, alt)
-    assert det.marker_found is True
-    assert det.bearing_label == expected_label
-    assert det.orange_area_px >= 4
-    assert det.bbox is not None
-    if sign_x < 0:
-        assert det.rel_x_norm < -0.15
-        assert det.est_ground_offset_m[1] > 150.0
-    elif sign_x > 0:
-        assert det.rel_x_norm > 0.15
-        assert det.est_ground_offset_m[1] < -150.0
-    if sign_y < 0:
-        assert det.rel_y_norm < -0.15
-        assert det.est_ground_offset_m[0] > 150.0
-    elif sign_y > 0:
-        assert det.rel_y_norm > 0.15
-        assert det.est_ground_offset_m[0] < -150.0
-    if expected_label == "directly below":
-        assert abs(det.rel_x_norm) < 0.15 and abs(det.rel_y_norm) < 0.15
-    assert expected_label in det.readout.lower()
+        frame = cam.render(pos, psi, 0.0, alt, groups=[grp], sim_t=0.5)
+        det = pipe.analyze(frame, alt)
+        assert det.marker_found is True, case
+        assert det.bearing_label == expected_label, case
+        assert det.orange_area_px >= 4 and det.bbox is not None, case
+        if sign_x:
+            assert det.rel_x_norm * sign_x > 0.15, case
+            assert det.est_ground_offset_m[1] * -sign_x > 150.0, case
+        if sign_y:
+            assert det.rel_y_norm * sign_y > 0.15, case
+            assert det.est_ground_offset_m[0] * -sign_y > 150.0, case
+        if expected_label == "directly below":
+            assert abs(det.rel_x_norm) < 0.15 and abs(det.rel_y_norm) < 0.15, case
+        assert expected_label in det.readout.lower(), case
 
 
 def test_high_bank_angle_reduces_sharpness_and_triggers_blur_gate():

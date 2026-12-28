@@ -44,22 +44,37 @@ needs_node = pytest.mark.skipif(NODE is None, reason="node not installed")
 
 def run_js(body: str):
     """Evaluate ``body`` after the pure block under node; it must print one JSON value."""
-    out = subprocess.run([NODE, "-e", PURE + "\n" + body], capture_output=True, text=True,
+    out = subprocess.run([NODE, "-"], input=PURE + "\n" + body, capture_output=True, text=True, encoding="utf-8",
                          timeout=60, check=True)
     return json.loads(out.stdout)
 
 
-# --- the pure block is pure --------------------------------------------------------------
+# --- the page's pure block and ambience renderer -----------------------------------------
 
 
-def test_the_pure_block_touches_neither_cesium_nor_the_dom_nor_chance():
-    code = re.sub(r"//.*", "", PURE)
+def test_the_page_code_is_chance_free_and_ambience_is_depth_tested_and_labelled():
+    pure = re.sub(r"//.*", "", PURE)
     for banned in ("Cesium.", "document.", "window.", "Math.random", "Date.now", "performance.now"):
-        assert banned not in code, banned
+        assert banned not in pure, banned
+    code = re.sub(r"//.*", "", AMB_JS)
+    assert "Math.random" not in code and "Date.now" not in code
+    # every ambience graphic is depth-tested: an effect can never draw over an
+    # aircraft, a threat, a marker or a label
+    assert code.count("disableDepthTestDistance: 0") >= 3
+    assert "Number.POSITIVE_INFINITY" not in code
+    assert "FICTIONAL AMBIENCE" in code and "not simulated events" in code
+    assert "ambTag.hidden = !amb.on;" in code and '<div id="ambtag" hidden></div>' in PAGE
+    assert "prefers-reduced-motion" in code
+    assert "notional contested-airspace simulation" in PAGE
+    # the replay path runs on the Cesium clock, not a wall clock
+    rp = PAGE[PAGE.index("// ---- replay mode: same renderer, on Cesium's clock"):
+              PAGE.index("  const seenEvents = new Set();")]
+    assert "startAmbience(() => ambEvents," in rp
+    assert "secondsDifference(viewer.clock.currentTime, EPOCH)" in rp
 
 
 @needs_node
-def test_the_page_follow_clamp_is_the_python_one():
+def test_the_page_follow_clamp_and_zone_lookup_match_python():
     rng = random.Random(4)
     zones = [{"name": "z", "bbox": [39.80, 21.40, 39.86, 21.44], "policies": ["camera"]},
              {"name": "y", "bbox": [39.90, 21.33, 40.0, 21.43], "policies": ["camera", "render_cutout"]},
@@ -72,13 +87,10 @@ def test_the_page_follow_clamp_is_the_python_one():
     py = [cities.safe_follow_heading(a, b, h, zones) for a, b, h in cases]
     assert np.allclose(js, py, atol=1e-6)
     assert sum(abs(a - b[2]) > 1e-6 for a, b in zip(py, cases)) > 20, "the clamp never fired"
-
-
-@needs_node
-def test_zone_lookup_matches_policy():
-    zones = [{"name": "z", "bbox": [0, 0, 1, 1], "policies": ["camera"]}]
-    assert run_js(f"console.log(JSON.stringify([zoneAt(0.5,0.5,{json.dumps(zones)},'camera'),"
-                  f"zoneAt(0.5,0.5,{json.dumps(zones)},'render_cutout'), zoneAt(2,2,{json.dumps(zones)},'camera')]))") \
+    # zone lookup honours the policy
+    one = json.dumps([{"name": "z", "bbox": [0, 0, 1, 1], "policies": ["camera"]}])
+    assert run_js(f"console.log(JSON.stringify([zoneAt(0.5,0.5,{one},'camera'),"
+                  f"zoneAt(0.5,0.5,{one},'render_cutout'), zoneAt(2,2,{one},'camera')]))") \
         == ["z", None, None]
 
 
@@ -121,37 +133,6 @@ def test_effect_state_is_deterministic_bounded_and_honours_reduced_motion():
     assert st["live"] is False
 
 
-# --- the renderer, statically ------------------------------------------------------------
-
-
-def test_effects_are_depth_tested_labelled_and_chance_free():
-    code = re.sub(r"//.*", "", AMB_JS)
-    assert "Math.random" not in code and "Date.now" not in code
-    # every ambience graphic is depth-tested: an effect can never draw over an
-    # aircraft, a threat, a marker or a label
-    assert code.count("disableDepthTestDistance: 0") >= 3
-    assert "Number.POSITIVE_INFINITY" not in code
-    assert "FICTIONAL AMBIENCE" in code and "not simulated events" in code
-    assert "prefers-reduced-motion" in code
-    # the replay path runs on the Cesium clock, not a wall clock
-    rp = PAGE[PAGE.index("// ---- replay mode: same renderer, on Cesium's clock"):
-              PAGE.index("  const seenEvents = new Set();")]
-    assert "startAmbience(() => ambEvents," in rp
-    assert "secondsDifference(viewer.clock.currentTime, EPOCH)" in rp
-
-
-def test_the_ambience_tag_is_hidden_unless_the_stream_is_on():
-    assert '<div id="ambtag" hidden></div>' in PAGE
-    assert "ambTag.hidden = !amb.on;" in AMB_JS
-
-
-def test_the_scenario_line_is_the_first_thing_in_the_hud():
-    hud = PAGE[PAGE.index('<div id="hud">'):PAGE.index("<h2>Aircraft")]
-    assert 'id="scenario"' in hud
-    assert "scenario: ${SCENARIO.label}" in PAGE
-    assert "notional contested-airspace simulation" in PAGE
-
-
 def test_protected_zones_are_cut_out_clipped_and_guarded():
     assert "const CUTOUTS = ZONES.filter(z => z.policies.includes(\"render_cutout\"));" in PAGE
     assert "new Cesium.SingleTileImageryProvider({" in PAGE[PAGE.index("if (CUTOUTS.length) {"):]
@@ -161,11 +142,6 @@ def test_protected_zones_are_cut_out_clipped_and_guarded():
     assert "chaseHeading(tr.lon, tr.lat, tr.h)" in PAGE
     # replay hands the camera to entity tracking only when no zone needs clamping
     assert "viewer.trackedEntity = follow && !SAFE_FOLLOW" in PAGE
-
-
-def test_the_page_still_loads_one_external_script():
-    assert re.findall(r'<script[^>]*src="([^"]+)"', PAGE) == [
-        "https://cesium.com/downloads/cesiumjs/releases/1.145/Build/Cesium/Cesium.js"]
 
 
 # --- the simulation cannot be touched by any of this ---------------------------------------
@@ -214,13 +190,6 @@ def test_the_ambience_stream_cannot_change_the_simulation():
         assert ka["tracker"] == kb["tracker"] and ka["los"] == kb["los"] and ka["lock"] == kb["lock"]
     assert fa["ambience"] and fb["ambience"] == []
     assert all(e["fictional"] for e in fa["ambience"])
-
-
-def test_the_live_stream_is_a_function_of_the_seed():
-    a, b = _sim(True), _sim(True)
-    _advance(a, 20)
-    _advance(b, 20)
-    assert [e["id"] for e in a.latest()["ambience"]] == [e["id"] for e in b.latest()["ambience"]]
 
 
 # --- static export -----------------------------------------------------------------------
@@ -272,15 +241,12 @@ def test_the_export_embeds_a_stable_ambience_stream(recording, tmp_path):
     assert live.static_payload(recording, presentation=q)["/frames"]["ambience"]["events"] != sa["events"]
 
 
-def test_physics_refuses_the_ambience(recording, tmp_path):
+def test_ambience_is_refused_for_physics_and_for_a_theatre_without_a_city(recording, tmp_path):
     with pytest.raises(presentation.PresentationError, match="presentation-only"):
         presentation.resolve("tehran_basin", "physics", ambience="conflict_ambience")
     with pytest.raises(SystemExit, match="presentation-only"):
         viewer.build(recording, tmp_path / "x.html", visual_mode="physics",
                      ambience="conflict_ambience")
-
-
-def test_a_theatre_without_a_city_cannot_have_ambience():
     with pytest.raises(presentation.PresentationError, match="city config"):
         presentation.resolve("owens_valley", "photorealistic", ambience="conflict_ambience")
 

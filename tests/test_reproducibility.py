@@ -25,20 +25,7 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 # --- 1. Open-Meteo pinned date window -----------------------------------------------------
 
 
-def test_open_meteo_request_uses_pinned_historical_window_without_relative_days():
-    aoi = get_aoi("owens_valley")
-    url, params = atmosphere.profile_request(aoi)
-
-    assert url == atmosphere.HISTORICAL_FORECAST_URL
-    assert "historical-forecast-api.open-meteo.com" in url
-    assert params["start_date"] == atmosphere.PINNED_START_DATE
-    assert params["end_date"] == atmosphere.PINNED_END_DATE
-    assert params["timezone"] == "GMT"
-    assert "past_days" not in params
-    assert "forecast_days" not in params
-
-
-def test_open_meteo_request_is_independent_of_wall_clock_date(monkeypatch):
+def test_open_meteo_request_is_pinned_and_independent_of_wall_clock_date(monkeypatch):
     """Changing the current calendar date must not change the Open-Meteo request."""
 
     class FutureDate(datetime.date):
@@ -54,13 +41,17 @@ def test_open_meteo_request_is_independent_of_wall_clock_date(monkeypatch):
     aoi = get_aoi("tehran_basin")
     monkeypatch.setattr(atmosphere, "date", PastDate)
     req_past = atmosphere.profile_request(aoi)
-
     monkeypatch.setattr(atmosphere, "date", FutureDate)
-    req_future = atmosphere.profile_request(aoi)
+    assert atmosphere.profile_request(aoi) == req_past
 
-    assert req_past == req_future
-    assert req_future[1]["start_date"] == atmosphere.PINNED_START_DATE
-    assert req_future[1]["end_date"] == atmosphere.PINNED_END_DATE
+    url, params = req_past
+    assert url == atmosphere.HISTORICAL_FORECAST_URL
+    assert "historical-forecast-api.open-meteo.com" in url
+    assert params["start_date"] == atmosphere.PINNED_START_DATE
+    assert params["end_date"] == atmosphere.PINNED_END_DATE
+    assert params["timezone"] == "GMT"
+    assert "past_days" not in params
+    assert "forecast_days" not in params
 
 
 def test_open_meteo_historical_host_is_allowlisted_and_permitted_by_egress():
@@ -69,18 +60,15 @@ def test_open_meteo_historical_host_is_allowlisted_and_permitted_by_egress():
     assert "historical-forecast-api.open-meteo.com" in egress.allowlisted_hosts()
 
 
-@pytest.mark.parametrize(
-    "start_date,end_date",
-    [
+def test_open_meteo_profile_request_rejects_invalid_dates():
+    aoi = get_aoi("owens_valley")
+    for start_date, end_date in (
         ("2026-09-09", "2026-09-08"),  # inverted range
         ("not-a-date", "2026-09-08"),
         ("2026-09-06", "2026-13-45"),
-    ],
-)
-def test_open_meteo_profile_request_rejects_invalid_dates(start_date, end_date):
-    aoi = get_aoi("owens_valley")
-    with pytest.raises(ValueError):
-        atmosphere.profile_request(aoi, start_date=start_date, end_date=end_date)
+    ):
+        with pytest.raises(ValueError):
+            atmosphere.profile_request(aoi, start_date=start_date, end_date=end_date)
 
 
 def test_fetch_profile_sends_pinned_dates_and_separates_custom_window_cache(tmp_path, monkeypatch):

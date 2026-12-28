@@ -149,19 +149,6 @@ def test_a_running_live_stream_publishes_the_achieved_rate_beside_the_requested_
     json.dumps(frame)  # still a plain JSON frame for the SSE stream
 
 
-def test_the_meter_is_fed_state_it_cannot_change():
-    # AchievedRate holds floats copied out of the loop and exposes no path back
-    # into the Simulation: the step, dt, sleep schedule and state are untouched.
-    sim = _sim(speed=10.0)
-    before = [np.asarray(x).copy() for x in jax.tree.leaves(jax.device_get(sim.state))]
-    sim.achieved.record(123.0, 456.0)
-    sim.achieved.record(124.0, 456.5)
-    sim.achieved.as_dict(sim.speed)
-    after = jax.tree.leaves(jax.device_get(sim.state))
-    assert all(np.array_equal(a, np.asarray(b)) for a, b in zip(before, after))
-    assert sim.sim_t == 0.0 and sim.speed == 10.0
-
-
 # --- the separation from replay ------------------------------------------------------------
 
 

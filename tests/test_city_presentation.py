@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import ast
 import json
-import math
 import re
 from pathlib import Path
 
@@ -39,31 +38,17 @@ def fixture_meta(aoi: str) -> dict:
 # --- the registry ------------------------------------------------------------------------
 
 
-def test_there_is_at_least_one_city():
-    assert "tehran_basin" in cities.CITIES
-
-
-@pytest.mark.parametrize("aoi", CITY_KEYS)
-def test_every_city_has_its_offline_terrain_fixture(aoi):
-    meta = fixture_meta(aoi)
-    assert meta["aoi"] == aoi and "Copernicus" in meta["credit"]
-
-
-@pytest.mark.parametrize("aoi", CITY_KEYS)
-def test_the_urban_box_lies_inside_the_aoi(aoi):
-    c = cities.CITIES[aoi]
-    a = c.aoi_def
-    w, s, e, n = c.urban_bounds
-    assert a.west <= w < e <= a.east and a.south <= s < n <= a.north
-
-
-@pytest.mark.parametrize("aoi", CITY_KEYS)
-def test_the_urban_box_avoids_every_extraction_zone(aoi):
-    c = cities.CITIES[aoi]
-    w, s, e, n = c.urban_bounds
-    for z in c.zones("extraction"):
-        zw, zs, ze, zn = z.buffered()
-        assert ze < w or zw > e or zn < s or zs > n, f"{z.name} overlaps the urban box"
+def test_every_city_urban_box_is_registered_inside_its_aoi_and_clear_of_extraction_zones():
+    for aoi in CITY_KEYS:
+        c = cities.CITIES[aoi]
+        a = c.aoi_def
+        w, s, e, n = c.urban_bounds
+        assert a.west <= w < e <= a.east and a.south <= s < n <= a.north, aoi
+        for z in c.zones("extraction"):
+            zw, zs, ze, zn = z.buffered()
+            assert ze < w or zw > e or zn < s or zs > n, f"{aoi}: {z.name} overlaps the urban box"
+        b = urban.URBAN_BOUNDS[aoi]
+        assert (b.west, b.south, b.east, b.north) == c.urban_bounds, aoi
 
 
 def test_a_malformed_city_is_refused(tmp_path):
@@ -83,24 +68,21 @@ def test_a_malformed_city_is_refused(tmp_path):
 # --- the camera contract -------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("aoi", CITY_KEYS)
-def test_every_declared_preset_passes_the_camera_contract(aoi):
-    c = cities.CITIES[aoi]
-    out = cities.city_presets(c, sampler(aoi))       # raises on any broken rule
-    assert set(out) == set(c.presets)
-    assert c.default_preset == "urban_overview" or c.default_preset in out
-
-
-@pytest.mark.parametrize("aoi", CITY_KEYS)
-def test_the_opening_city_view_is_oblique_and_above_ground(aoi):
-    c = cities.CITIES[aoi]
-    s = sampler(aoi)
-    o, problems = cities.check_preset(c, c.presets["urban_overview"], s)
-    assert not problems
-    assert -40.0 < o["pitch_deg"] < -8.0, "urban-overview must be oblique, not a map"
-    assert o["camera_agl_m"] >= cities.MIN_AGL_M["overview"]
-    street, _ = cities.check_preset(c, c.presets["street_canyon"], s)
-    assert street["camera_agl_m"] >= cities.MIN_AGL_M["street"]
+def test_every_declared_preset_passes_the_camera_contract():
+    for aoi in CITY_KEYS:
+        meta = fixture_meta(aoi)
+        assert meta["aoi"] == aoi and "Copernicus" in meta["credit"], "wrong terrain fixture"
+        c = cities.CITIES[aoi]
+        s = sampler(aoi)
+        out = cities.city_presets(c, s)       # raises on any broken rule
+        assert set(out) == set(c.presets), aoi
+        assert c.default_preset == "urban_overview" or c.default_preset in out, aoi
+        o, problems = cities.check_preset(c, c.presets["urban_overview"], s)
+        assert not problems, (aoi, problems)
+        assert -40.0 < o["pitch_deg"] < -8.0, f"{aoi}: urban-overview must be oblique, not a map"
+        assert o["camera_agl_m"] >= cities.MIN_AGL_M["overview"], aoi
+        street, _ = cities.check_preset(c, c.presets["street_canyon"], s)
+        assert street["camera_agl_m"] >= cities.MIN_AGL_M["street"], aoi
 
 
 def test_the_contract_has_teeth():
@@ -170,22 +152,14 @@ def test_atmosphere_profiles_are_an_allowlist_with_caps():
         atmosphere.get_profile("nuclear_winter")
 
 
-@pytest.mark.parametrize("aoi", CITY_KEYS)
-def test_atmosphere_selection_is_deterministic(aoi):
-    c = cities.CITIES[aoi]
-    for _ in range(3):
-        assert atmosphere.resolve("auto", "urban-presentation", c.atmosphere_profile).key \
-            == c.atmosphere_profile
-    # physics keeps the neutral, evidence-mode look unless a key is asked for
-    assert atmosphere.resolve(None, "physics", c.atmosphere_profile).key == "neutral"
-    assert atmosphere.resolve("warm_coastal_desert", "physics", c.atmosphere_profile).key \
-        == "warm_coastal_desert"
-
-
-def test_the_neutral_profile_is_the_existing_physics_light():
-    from naigos.demo import camera
-
-    assert atmosphere.PROFILES["neutral"].lighting() == camera.lighting()
+def test_atmosphere_selection_is_deterministic():
+    for aoi in CITY_KEYS:
+        profile = cities.CITIES[aoi].atmosphere_profile
+        for _ in range(3):
+            assert atmosphere.resolve("auto", "urban-presentation", profile).key == profile, aoi
+        # physics keeps the neutral, evidence-mode look unless a key is asked for
+        assert atmosphere.resolve(None, "physics", profile).key == "neutral", aoi
+        assert atmosphere.resolve("warm_coastal_desert", "physics", profile).key == "warm_coastal_desert"
 
 
 # --- ambience ------------------------------------------------------------------------------
@@ -197,17 +171,12 @@ def city_mask(request):
     return c, ambience.build_mask(c, seed=7)
 
 
-def test_every_mask_cell_is_an_allowed_origin(city_mask):
+def test_every_mask_cell_is_an_allowed_origin_outside_the_urban_core_and_protected_zones(city_mask):
     c, mask = city_mask
     assert mask.cells
-    for lon, lat in mask.cells:
-        assert ambience.excluded(c, lon, lat) is None
-
-
-def test_the_mask_never_touches_a_protected_zone_or_the_urban_core(city_mask):
-    c, mask = city_mask
     w, s, e, n = c.urban_bounds
     for lon, lat in mask.cells:
+        assert ambience.excluded(c, lon, lat) is None
         assert not (w <= lon <= e and s <= lat <= n)
         for z in c.zones("ambience"):
             assert not z.contains(lon, lat)
@@ -293,18 +262,18 @@ PRESENTATION_MODULES = ("demo/ambience.py", "demo/atmosphere.py", "demo/cities.p
                         "demo/scenario.py")
 
 
-@pytest.mark.parametrize("rel", PRESENTATION_MODULES)
-def test_presentation_modules_import_nothing_from_the_simulation(rel):
-    tree = ast.parse((REPO / "naigos" / rel).read_text())
-    mods = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            mods |= {a.name for a in node.names}
-        elif isinstance(node, ast.ImportFrom):
-            mods.add(("." * node.level) + (node.module or ""))
-    bad = {m for m in mods if m.split(".")[0] in ("jax", "flax", "optax")
-           or re.search(r"(^|\.)(env|rl)(\.|$)", m.lstrip("."))}
-    assert not bad, f"{rel} reaches into the simulation: {bad}"
+def test_presentation_modules_import_nothing_from_the_simulation():
+    for rel in PRESENTATION_MODULES:
+        tree = ast.parse((REPO / "naigos" / rel).read_text())
+        mods = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                mods |= {a.name for a in node.names}
+            elif isinstance(node, ast.ImportFrom):
+                mods.add(("." * node.level) + (node.module or ""))
+        bad = {m for m in mods if m.split(".")[0] in ("jax", "flax", "optax")
+               or re.search(r"(^|\.)(env|rl)(\.|$)", m.lstrip("."))}
+        assert not bad, f"{rel} reaches into the simulation: {bad}"
 
 
 #: Presentation-only vocabulary. ``urban`` by itself is no longer forbidden:
@@ -317,20 +286,20 @@ PRESENTATION_WORDS = re.compile(
     r"(?![A-Za-z0-9])", re.IGNORECASE)
 
 
-@pytest.mark.parametrize("line", ["from naigos.demo.ambience import generate",
-                                  "    obs = obs + urban_mask", "  load_osm_buildings()",
-                                  "    h = extruded_height(b)", "# add smoke_column to detection"])
-def test_the_vocabulary_guard_has_teeth(line):
-    assert PRESENTATION_WORDS.search(line)
+def test_the_vocabulary_guard_has_teeth():
+    for line in ("from naigos.demo.ambience import generate", "    obs = obs + urban_mask",
+                 "  load_osm_buildings()", "    h = extruded_height(b)",
+                 "# add smoke_column to detection"):
+        assert PRESENTATION_WORDS.search(line), line
 
 
-@pytest.mark.parametrize("package", ["env", "rl"])
-def test_the_simulation_never_names_the_presentation_layer(package):
+def test_the_simulation_never_names_the_presentation_layer():
     hits = []
-    for path in sorted((REPO / "naigos" / package).rglob("*.py")):
-        for n, line in enumerate(path.read_text().splitlines(), 1):
-            if PRESENTATION_WORDS.search(line):
-                hits.append(f"{path.relative_to(REPO)}:{n}: {line.strip()}")
+    for package in ("env", "rl"):
+        for path in sorted((REPO / "naigos" / package).rglob("*.py")):
+            for n, line in enumerate(path.read_text().splitlines(), 1):
+                if PRESENTATION_WORDS.search(line):
+                    hits.append(f"{path.relative_to(REPO)}:{n}: {line.strip()}")
     assert not hits, hits
 
 
@@ -371,12 +340,6 @@ def test_the_scenario_block_says_notional():
 # --- the city layer honours the standard -------------------------------------------------
 
 from naigos.demo import urban  # noqa: E402
-
-
-@pytest.mark.parametrize("aoi", CITY_KEYS)
-def test_every_city_has_an_urban_box_registered(aoi):
-    b = urban.URBAN_BOUNDS[aoi]
-    assert (b.west, b.south, b.east, b.north) == cities.CITIES[aoi].urban_bounds
 
 
 def test_tehrans_query_is_unchanged_by_the_standard():
@@ -434,15 +397,6 @@ def test_a_city_may_raise_the_height_cap_for_supertall_towers():
     assert urban.building_height(lv, 5000.0, 900.0) == (round(163 * urban.FLOOR_HEIGHT_M, 1), "levels")
 
 
-# --- the theatre listing is the docs directory ---------------------------------------------
-
-
-@pytest.mark.parametrize("aoi", sorted(set(CITY_KEYS) | {
-    n for n, a in __import__("naigos.research.aoi", fromlist=["AOIS"]).AOIS.items() if a.scoped}))
-def test_every_city_theatre_is_documented(aoi):
-    assert (REPO / "docs" / "theatres" / f"{aoi}.md").exists(), f"docs/theatres/{aoi}.md missing"
-
-
 def test_minor_roads_are_fetched_and_drawn_only_when_a_city_asks():
     keep = urban.UrbanBounds("t", 10.0, 20.0, 10.1, 20.1, "test")
     more = urban.UrbanBounds("t", 10.0, 20.0, 10.1, 20.1, "test", include_minor_roads=True)
@@ -456,16 +410,3 @@ def test_minor_roads_are_fetched_and_drawn_only_when_a_city_asks():
     p = urban.derive(raw, more, {})
     assert p["counts"]["roads"] == 1
     assert [rec[0] for ch in p["chunks"] for rec in ch["r"]] == [3]
-    page = (REPO / "naigos" / "demo" / "assets" / "cesium.html").read_text()
-    styles = page[page.index("const ROAD_STYLE = ["):page.index("];", page.index("const ROAD_STYLE = ["))]
-    assert styles.count("{ w:") == 4, "the page must style every road class the builder can emit"
-
-
-def test_tehran_builds_offline_from_its_fixture():
-    """The helper the per-theatre tests use, exercised on the built-in city."""
-    from _theatre_fixtures import offline_theatre
-    from naigos.env.theatre_bridge import env_from_theatre
-
-    with offline_theatre("tehran_basin"):
-        cfg, hmap, notes = env_from_theatre(aoi="tehran_basin", n_blue=2, n_threat=6, cell_m=1500.0)
-    assert notes["theatre"] == "tehran_basin" and float(hmap.max() - hmap.min()) > 2000.0

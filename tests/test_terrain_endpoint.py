@@ -82,7 +82,7 @@ def _errors(Z, meta, sim, cfg, hmap, n=4000):
     return np.abs(_bilinear(Z, meta, lon, lat) - modelled)
 
 
-def test_payload_decodes_at_the_declared_shape(sim_and_notes):
+def test_terrain_payload_shape_cache_and_scene(sim_and_notes):
     sim, cfg, _, notes = sim_and_notes
     body, meta = sim.terrain_grid(notes)
     assert len(body) == meta["nx"] * meta["ny"] * 2
@@ -90,6 +90,14 @@ def test_payload_decodes_at_the_declared_shape(sim_and_notes):
     assert Z.shape == (meta["ny"], meta["nx"])
     assert meta["cell_m"] == cfg.terrain.cell
     assert meta["min_m"] < meta["max_m"]
+    a = sim.terrain_grid(notes)
+    b = sim.terrain_grid(notes)
+    assert a[0] is b[0]
+    sc = sim.scene(notes)
+    json.dumps(sc)
+    assert sc["mode"] == "live"
+    for k in ("west", "east", "south", "north", "nx", "ny", "cell_m", "grid"):
+        assert k in sc["terrain"]
 
 
 def test_served_surface_reproduces_the_modelled_one(sim_and_notes):
@@ -101,32 +109,10 @@ def test_served_surface_reproduces_the_modelled_one(sim_and_notes):
     assert d.mean() < 5.0, f"mean divergence {d.mean():.1f} m"
     assert np.percentile(d, 95) < 25.0
     assert d.max() < 100.0, f"max divergence {d.max():.1f} m"
-
-
-def test_a_transposed_grid_would_be_caught(sim_and_notes):
-    """Proves the check above is not vacuous -- the same failure class that hit
-    the env/data seam once already (see docs/DEVLOG.md)."""
-    sim, cfg, hmap, notes = sim_and_notes
-    body, meta = sim.terrain_grid(notes)
+    # not vacuous: a mirrored grid must fail (the env/data seam bug, see docs/DEVLOG.md)
     Z = _decode(body, meta)
     d = _errors(np.flipud(Z), meta, sim, cfg, hmap)
     assert d.mean() > 50.0, "a north-south mirrored surface should be obvious"
-
-
-def test_terrain_is_cached_not_rebuilt(sim_and_notes):
-    sim, _, _, notes = sim_and_notes
-    a = sim.terrain_grid(notes)
-    b = sim.terrain_grid(notes)
-    assert a[0] is b[0]
-
-
-def test_scene_advertises_the_terrain_grid(sim_and_notes):
-    sim, cfg, _, notes = sim_and_notes
-    sc = sim.scene(notes)
-    json.dumps(sc)
-    assert sc["mode"] == "live"
-    for k in ("west", "east", "south", "north", "nx", "ny", "cell_m", "grid"):
-        assert k in sc["terrain"]
 
 
 def test_frame_carries_the_tracker_ray(sim_and_notes):
@@ -150,7 +136,7 @@ def test_frame_carries_the_tracker_ray(sim_and_notes):
 
 
 # ------------------------------------------------------------------- replay ---
-def test_replay_refuses_an_untagged_recording(tmp_path, sim_and_notes):
+def test_replay_refuses_untagged_and_mismatched_recordings(tmp_path, sim_and_notes):
     """A recording is positions in a LOCAL frame. Replaying it against the wrong
     theatre silently relocates the whole sortie to another continent."""
     sim, cfg, _, _ = sim_and_notes
@@ -158,10 +144,6 @@ def test_replay_refuses_an_untagged_recording(tmp_path, sim_and_notes):
     p.write_text(json.dumps({"worlds": {}, "summaries": {}}))
     with pytest.raises(SystemExit, match="predates theatre tagging"):
         replay_payload(p, sim.georef, cfg)
-
-
-def test_replay_refuses_a_theatre_mismatch(tmp_path, sim_and_notes):
-    sim, cfg, _, _ = sim_and_notes
     p = tmp_path / "owens.json"
     p.write_text(json.dumps({"theatre": "owens_valley", "worlds": {}, "summaries": {}}))
     with pytest.raises(SystemExit, match="recorded on theatre"):

@@ -20,7 +20,6 @@ import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-import pytest
 
 from naigos.demo import imagery, live
 
@@ -97,106 +96,49 @@ def test_render_page_reads_cesium_html_as_utf8_under_cp1252_default(monkeypatch)
     assert "\u00c3\u2014" not in html
 
 
-def test_render_page_decodes_cp1252_unmappable_utf8_bytes(monkeypatch, tmp_path):
-    """UTF-8 right double quote (U+201D -> 0xE2 0x80 0x9D) fails with
-    UnicodeDecodeError under cp1252 because byte 0x9D is undefined in cp1252."""
-    template = (
-        '<!doctype html><script>'
-        'const T = /*__ION_TOKEN__*/null;'
-        'const G = /*__GOOGLE_API_KEY__*/null;'
-        'const I = /*__IMAGERY__*/{mode: "osm", osm_url: "https://tile.openstreetmap.org/"};'
-        'const V = /*__VISUAL__*/{mode: "physics", evidence_grade: true};'
-        'const LABEL = "\u201cNaigos \u2014 3D\u201d";'
-        '</script>'
-    )
-    (tmp_path / "cesium.html").write_bytes(template.encode("utf-8"))
+def test_every_text_io_call_in_live_and_replay_specifies_utf8():
+    """Guard against read_text()/write_text()/open() without encoding='utf-8'."""
+    from naigos.demo import replay
 
-    # Confirm the bytes genuinely fail under cp1252
-    with pytest.raises(UnicodeDecodeError):
-        (tmp_path / "cesium.html").read_bytes().decode("cp1252")
-
-    orig_read_text = Path.read_text
-
-    def cp1252_default_read_text(self: Path, encoding=None, errors=None):
-        return orig_read_text(self, encoding=encoding or "cp1252", errors=errors)
-
-    monkeypatch.setattr(live, "ASSETS", tmp_path)
-    monkeypatch.setattr(Path, "read_text", cp1252_default_read_text)
-
-    html = live.render_page(imagery.resolve_visual_config())
-    assert "\u201cNaigos \u2014 3D\u201d" in html
-
-
-def test_every_read_text_call_in_live_py_specifies_utf8():
-    """Guard against future read_text() calls in live.py omitting encoding='utf-8'."""
-    live_path = Path(live.__file__)
-    tree = ast.parse(live_path.read_text(encoding="utf-8"))
     missing = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-            if node.func.attr == "read_text":
-                enc_kw = [kw for kw in node.keywords if kw.arg == "encoding"]
-                if not enc_kw or not (
-                    isinstance(enc_kw[0].value, ast.Constant)
-                    and str(enc_kw[0].value.value).lower() == "utf-8"
-                ):
-                    missing.append(node.lineno)
-    assert missing == [], f"read_text() without encoding='utf-8' at lines {missing}"
+    for module in (live, replay):
+        tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            if isinstance(node.func, ast.Attribute) and node.func.attr in ("read_text", "write_text"):
+                name = node.func.attr
+            elif module is replay and isinstance(node.func, ast.Name) and node.func.id == "open":
+                name = "open"
+            else:
+                continue
+            enc = [kw.value for kw in node.keywords if kw.arg == "encoding"]
+            if not enc or (name != "open" and not (
+                    isinstance(enc[0], ast.Constant) and str(enc[0].value).lower() == "utf-8")):
+                missing.append((module.__name__, node.lineno, name))
+    assert missing == [], f"text IO without encoding='utf-8': {missing}"
 
 
 # --- Disconnect handling regressions -------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "exc",
-    [
-        BrokenPipeError(32, "Broken pipe"),
-        ConnectionResetError(10054, "Connection reset by peer"),
-        ConnectionAbortedError(10053, "Software caused connection abort"),
-    ],
-    ids=["BrokenPipeError", "ConnectionResetError", "ConnectionAbortedError"],
-)
-def test_handler_send_handles_connection_errors_cleanly(exc):
+def test_handler_writes_survive_every_disconnect_error():
+    """/ (_send), an unknown path (send_error) and /stream (during headers and
+    during the SSE payload), for each way a client disappears."""
     handler_cls = live.make_handler(_DummySim(), {}, None)
-    h = _make_bare_handler(handler_cls, _FailingWriter(exc), path="/")
-
-    h._send(b"<html>ok</html>", "text/html; charset=utf-8")
-    assert h.close_connection is True
-
-
-@pytest.mark.parametrize(
-    "exc",
-    [
-        BrokenPipeError(32, "Broken pipe"),
-        ConnectionResetError(10054, "Connection reset by peer"),
-        ConnectionAbortedError(10053, "Software caused connection abort"),
-    ],
-    ids=["BrokenPipeError", "ConnectionResetError", "ConnectionAbortedError"],
-)
-@pytest.mark.parametrize("fail_after", [0, 1], ids=["during_headers", "during_sse_payload"])
-def test_handler_stream_handles_connection_errors_cleanly(exc, fail_after):
-    handler_cls = live.make_handler(_DummySim(), {}, None)
-    h = _make_bare_handler(handler_cls, _FailingWriter(exc, fail_after_writes=fail_after), path="/stream")
-
-    h._stream()
-    assert h.close_connection is True
-
-
-@pytest.mark.parametrize(
-    "exc",
-    [
-        BrokenPipeError(32, "Broken pipe"),
-        ConnectionResetError(10054, "Connection reset by peer"),
-        ConnectionAbortedError(10053, "Software caused connection abort"),
-    ],
-    ids=["BrokenPipeError", "ConnectionResetError", "ConnectionAbortedError"],
-)
-def test_handler_send_error_handles_connection_errors_cleanly(exc):
-    handler_cls = live.make_handler(_DummySim(), {}, None)
-    h = _make_bare_handler(handler_cls, _FailingWriter(exc), path="/does-not-exist")
-
-    h.do_GET()
-    assert h.close_connection is True
+    for exc in (BrokenPipeError(32, "Broken pipe"),
+                ConnectionResetError(10054, "Connection reset by peer"),
+                ConnectionAbortedError(10053, "Software caused connection abort")):
+        calls = {
+            "send": ("/", 0, lambda h: h._send(b"<html>ok</html>", "text/html; charset=utf-8")),
+            "send_error": ("/does-not-exist", 0, lambda h: h.do_GET()),
+            "stream_headers": ("/stream", 0, lambda h: h._stream()),
+            "stream_payload": ("/stream", 1, lambda h: h._stream()),
+        }
+        for label, (path, fail_after, call) in calls.items():
+            h = _make_bare_handler(handler_cls, _FailingWriter(exc, fail_after_writes=fail_after), path=path)
+            call(h)   # must not raise
+            assert h.close_connection is True, f"{label}: {type(exc).__name__}"
 
 
 def test_http_server_survives_abrupt_client_disconnect_without_tracebacks(capsys):

@@ -43,7 +43,7 @@ def _frame(value: float = 0.0):
     }
 
 
-def test_intent_vocabulary_is_exactly_nine_evasive_route_choices():
+def test_intents_are_exactly_nine_evasive_route_choices_and_never_move_the_primary():
     assert INTENT_LABELS == tuple("ABCDEFGHI")
     assert len(INTENTS) == 9
     assert {(i.cross_track_m, i.altitude_reference, i.altitude_m) for i in INTENTS} == {
@@ -54,8 +54,7 @@ def test_intent_vocabulary_is_exactly_nine_evasive_route_choices():
     with pytest.raises(ValueError):
         intent_for_label("turn left")
 
-
-def test_route_adapter_clips_xy_and_resolves_agl_without_changing_primary():
+    # the route adapter clips xy and resolves AGL without changing the primary target
     pos = np.array([50_000.0, 50_000.0, 2_000.0])
     primary = np.array([90_000.0, 50_000.0, 1_000.0])
     before = primary.copy()
@@ -117,7 +116,7 @@ def _record_short_rollout(tmp_path: Path):
     return entry
 
 
-def test_prepare_streams_only_labeled_causal_windows(tmp_path):
+def test_prepare_and_weak_labeler_work_from_one_recorded_trace(tmp_path):
     entry = _record_short_rollout(tmp_path)
     labels = tmp_path / "labels.jsonl"
     rows = [
@@ -142,16 +141,14 @@ def test_prepare_streams_only_labeled_causal_windows(tmp_path):
     with pytest.raises(PlannerDatasetError, match="refusing to overwrite"):
         prepare_dataset([entry["path"]], labels, output)
 
-
-def test_behavior_labeler_is_explicitly_weak_and_trace_anchored(tmp_path):
-    entry = _record_short_rollout(tmp_path)
-    labels = tmp_path / "weak-labels.jsonl"
+    # the behaviour labeler is explicitly weak and anchored to the trace
+    weak = tmp_path / "weak-labels.jsonl"
     report = derive_behavior_labels(
-        [entry["path"]], labels, split="train", stride=4, horizon=4,
+        [entry["path"]], weak, split="train", stride=4, horizon=4,
         successful_only=False,
     )
     assert report["records"] > 0 and report["counterfactual_optimal"] is False
-    rows = [json.loads(line) for line in labels.read_text().splitlines()]
+    rows = [json.loads(line) for line in weak.read_text().splitlines()]
     assert all(row["content_sha256"] == entry["content_sha256"] for row in rows)
     assert all(row["label_source"]["method"] == "behavior-imitation-v1" for row in rows)
     assert all(row["label"] in INTENT_LABELS for row in rows)
