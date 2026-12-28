@@ -56,9 +56,8 @@ class SetEncoder(nn.Module):
         h = nn.Dense(self.hidden)(h)
         h = nn.tanh(h) * m
 
-        # Pooling gives the same summary for any ordering of valid contacts.
-        # The mean represents the group while the maximum preserves strong
-        # individual features that averaging could dilute.
+        # Pool the contacts into one summary that does not depend on their order. Use
+        # both the average and the maximum, so one strong threat is not averaged away.
         count = jnp.maximum(jnp.sum(m, axis=-2), 1.0)
         mean = jnp.sum(h, axis=-2) / count
         # -inf on masked slots so an empty set pools to zeros, not to garbage
@@ -69,8 +68,8 @@ class SetEncoder(nn.Module):
         pooled = jnp.concatenate([mean, mx], axis=-1)
 
         if self.attention:
-            # The aircraft's own state supplies the attention query. The same set of
-            # contacts can receive different weights as the aircraft turns or climbs.
+            # Attention: the aircraft's own state decides how much weight each contact gets,
+            # so the weighting changes as it turns or climbs.
             q = nn.Dense(self.hidden)(ego)[..., None, :]  # (..., 1, H)
             attn = nn.MultiHeadDotProductAttention(num_heads=self.n_heads, qkv_features=self.hidden)
             # mask shape for flax attention: (..., heads, q_len, kv_len)
@@ -190,8 +189,8 @@ def log_prob(mean, log_std, raw):
     """
     var = jnp.exp(2 * log_std)
     gaussian_lp = -0.5 * (((raw - mean) ** 2) / var + 2 * log_std + jnp.log(2 * jnp.pi))
-    # The change of variables through tanh changes the action density. This
-    # softplus form stays finite when tanh(raw) rounds to exactly +1 or -1.
+    # Correct the probability for squashing the action with tanh. This softplus form
+    # stays finite even when tanh(raw) rounds to exactly 1 or -1.
     log_jacobian = 2.0 * (jnp.log(2.0) - raw - jax.nn.softplus(-2.0 * raw))
     return jnp.sum(gaussian_lp - log_jacobian, axis=-1)
 

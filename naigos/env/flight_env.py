@@ -575,9 +575,10 @@ class NaigosEnv:
         live = live_mask.astype(jnp.float32)
         pd = det["pd"] * live[None, :]
 
-        # Detection changes the track gradually. A ridge can reduce detection now
-        # while a previous lock still supports engagement. Dwell resets only when
-        # the track falls below the lock threshold.
+        # `lock` is how firmly each threat is tracking each aircraft, and it changes
+        # gradually. Ducking behind a ridge lowers detection at once, but the lock can
+        # last long enough to still fire. `dwell` (time tracked) resets only when the lock
+        # drops below the threshold.
         lock = det_mod.update_track(state.lock, pd, tparams, dt)
         locked = lock >= cfg.detection.lock_threshold
         dwell = jnp.where(locked, state.dwell + dt, 0.0)
@@ -591,9 +592,9 @@ class NaigosEnv:
         shot = (jax.random.uniform(k_kill, (cfg.n_blue,)) < hazard) & live_mask
 
         alt_agl = det["alt_agl"]
-        # The default check samples the end of the step. A narrow crest crossed
-        # between endpoints can escape this check. Urban mode below checks the
-        # swept path and can report a smaller clearance than the endpoint AGL.
+        # Ground collision check. By default it looks only at where the step ends, so a
+        # thin ridge crossed mid-step can be missed. Urban mode (below) checks the whole
+        # path.
         terrain_hit = (alt_agl < cfg.airframe.floor_agl) & ~frozen
         building_hit = jnp.zeros((cfg.n_blue,), dtype=bool)
         obstacle_clearance = alt_agl
@@ -678,9 +679,9 @@ class NaigosEnv:
         vz = air.speed * jnp.sin(air.gamma)
         dive_rate = jnp.maximum(-vz, 0.0)
         clearance = jnp.maximum(alt_agl - cfg.airframe.floor_agl, 1.0)
-        # Estimate time to the floor assuming constant descent over level ground.
-        # This shaping signal ignores approaching slopes and pull-out lag. It also
-        # misses level flight into rising ground because the dive rate is zero.
+        # Time to hit the floor if the current descent continues over flat ground. It is
+        # only a reward signal. It ignores rising terrain and pull-out delay, and level
+        # flight into a hill does not trigger it.
         tti = clearance / jnp.maximum(dive_rate, 1e-3)
         tti_risk = jnp.clip((12.0 - tti) / 12.0, 0.0, 1.0)
         low_agl_dive = jnp.where(
@@ -690,8 +691,8 @@ class NaigosEnv:
         )
 
         terms = RewardTerms(
-            # Signed change in distance to the objective in metres. A detour can
-            # lose progress now even if it improves the chance of arriving later.
+            # Metres gained toward the objective this step (negative if moving away). A
+            # detour scores badly now even if it pays off later.
             progress=jnp.where(frozen, 0.0, state.prev_dist - dist),
             exposure=jnp.max(pd, axis=0),
             lock_level=jnp.max(lock, axis=0) * live,

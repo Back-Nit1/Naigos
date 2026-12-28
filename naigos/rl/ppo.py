@@ -189,9 +189,9 @@ def gae(rewards, values, dones, last_value, gamma, lam):
     def body(carry, x):
         adv, next_value = carry
         r, v, d = x
-        # Start the reverse scan with the critic's estimate for the next state if
-        # the segment cuts through a flight. On a terminal step, cut both the value
-        # estimate and the advantage trace to keep the next episode separate.
+        # GAE works backwards through the segment. If a flight is still going at the end,
+        # start from the critic's value estimate. If it ended (nonterm = 0), carry nothing
+        # over from the next episode.
         nonterm = 1.0 - d
         delta = r + gamma * next_value * nonterm - v
         adv = delta + gamma * lam * nonterm * adv
@@ -240,8 +240,8 @@ def _make_feedforward_train(env: NaigosEnv, ppo: PPOConfig, weights: RewardWeigh
 
     def policy_step(params, obs: Observation, key):
         mean, log_std = actor_apply(params, obs.ego, obs.threats, obs.threat_mask, obs.friends, obs.friend_mask)
-        # The simulator needs the bounded action. Keep the original Gaussian sample
-        # for PPO so a saturated tanh never has to be inverted to score it again.
+        # `act` (in [-1, 1]) goes to the simulator. Keep `raw`, the value before tanh, so
+        # PPO can recompute its probability later without inverting tanh.
         act, raw = nets.sample_action(mean, log_std, key)
         return act, raw, nets.log_prob(mean, log_std, raw)
 
@@ -260,8 +260,8 @@ def _make_feedforward_train(env: NaigosEnv, ppo: PPOConfig, weights: RewardWeigh
                 # Recorded BEFORE the step, so the step on which an aircraft is
                 # killed or arrives is live; every later sample of it is not.
                 live = active_agent_mask(st)
-                # Read the mask before stepping. A plane that crashes on this step must
-                # still contribute its last action, reward and loss to the update.
+                # Read the "still flying" mask before stepping, so the step where an aircraft
+                # crashes still counts in training.
                 st2, ob2, terms, done, info = env.step(st, act)
                 # The first terminal step remains live. Frozen samples after a
                 # per-agent terminal state carry no reward, cost, or gradient.
@@ -322,17 +322,16 @@ def _make_feedforward_train(env: NaigosEnv, ppo: PPOConfig, weights: RewardWeigh
 
         # samples of aircraft already killed or arrived carry no signal
         live = batch["live"]
-        # Each advantage measures a surprise relative to the critic's prediction.
-        # An action that raised expected losses can outweigh a gain in task reward.
-        # Normalize after combining them to preserve the price set by lambda.
+        # The advantage says how much better an action did than the critic expected.
+        # Subtract lambda times the cost advantage (lambda is the Lagrange multiplier, the
+        # price of losses). Normalize after combining so that price is kept.
         adv = batch["adv"] - lam * batch["adv_c"]
         adv_mean = masked_mean(adv, live)
         adv_std = jnp.sqrt(masked_mean((adv - adv_mean) ** 2, live))
         adv = (adv - adv_mean) / (adv_std + 1e-8)
 
-        # The ratio compares the updated actor with the actor that flew this segment.
-        # Taking the smaller objective limits the benefit of making a good action much
-        # more likely or a bad one much less likely in a single update.
+        # PPO clipping: `ratio` compares the new policy with the one that flew. Clipping
+        # limits how far one update can move the policy.
         pg1 = ratio * adv
         pg2 = jnp.clip(ratio, 1 - ppo.clip_eps, 1 + ppo.clip_eps) * adv
         pg_loss = -masked_mean(jnp.minimum(pg1, pg2), live)
@@ -366,8 +365,8 @@ def _make_feedforward_train(env: NaigosEnv, ppo: PPOConfig, weights: RewardWeigh
         live = traj["live"]
         cost_accum = learner.cost_accum + jnp.sum(traj["c"] * live)
         episode_accum = learner.episode_accum + jnp.sum(traj["completed"])
-        # Before the first completion the reported cost is zero by convention.
-        # Later, the lifetime average can lag a change in policy or difficulty.
+        # j_cost is the average cost per finished episode over the whole run (0 until one
+        # finishes), so it reacts slowly to recent changes.
         j_cost = jnp.where(episode_accum > 0, cost_accum / jnp.maximum(episode_accum, 1.0), 0.0)
         violation = j_cost - ppo.cost_budget
 
@@ -410,8 +409,8 @@ def _make_feedforward_train(env: NaigosEnv, ppo: PPOConfig, weights: RewardWeigh
                 actor, critic = carry2
                 idx = jax.lax.dynamic_slice(perm, (i * mb,), (mb,))
                 batch = jax.tree.map(lambda x: x[idx], flat)
-                # The flat index runs through aircraft first, then worlds, then time.
-                # Recover the shared scene and the focal aircraft's identity after shuffling.
+                # The flat sample index is ordered time, then world, then aircraft (aircraft
+                # changes fastest). Recover which world scene and which aircraft each sample is.
                 ws_idx = idx // n_blue
                 ag_idx = idx % n_blue
                 batch["gs"] = jnp.concatenate(
@@ -628,9 +627,8 @@ def _make_recurrent_train(env: NaigosEnv, ppo: PPOConfig, weights: RewardWeights
 
     def sequence_batch(tree):
         """(time, env, agent, ...) -> (sequence, seq_len, ...)."""
-        # Keep each aircraft's observations in time order within a chunk. The GRU
-        # replays them from the recorded starting memory. Shuffling individual frames
-        # would train the actor on histories that never occurred.
+        # The policy has memory (a GRU), so cut the data into chunks that keep each
+        # aircraft's steps in time order. Shuffling single steps would break the history.
         chunks = ppo.n_steps // seq_len
 
         def one(x):
@@ -658,8 +656,8 @@ def _make_recurrent_train(env: NaigosEnv, ppo: PPOConfig, weights: RewardWeights
         live = traj["live"]
         cost_accum = learner.cost_accum + jnp.sum(traj["c"] * live)
         episode_accum = learner.episode_accum + jnp.sum(traj["completed"])
-        # As in feedforward PPO, the denominator counts completed aircraft
-        # episodes. The episodes_completed metric below counts world resets.
+        # Same as the feedforward version: divide by finished aircraft episodes. The
+        # episodes_completed metric below counts world resets instead.
         j_cost = jnp.where(
             episode_accum > 0,
             cost_accum / jnp.maximum(episode_accum, 1.0), 0.0,
@@ -674,9 +672,8 @@ def _make_recurrent_train(env: NaigosEnv, ppo: PPOConfig, weights: RewardWeights
         chunks = ppo.n_steps // seq_len
         n_blue = cfg.n_blue
 
-        # The critic needs a full scene at each time in the chunk. Keep one copy
-        # per world and use the sequence index below to pair each aircraft with
-        # its scene when building the minibatch.
+        # The critic reads the whole scene. Store one copy per world; the minibatch code
+        # matches each aircraft's chunk to it.
         def world_sequences(x):
             x = x.reshape((chunks, seq_len, ppo.n_envs, -1))
             return jnp.transpose(x, (0, 2, 1, 3)).reshape((-1, seq_len, x.shape[-1]))
@@ -698,8 +695,8 @@ def _make_recurrent_train(env: NaigosEnv, ppo: PPOConfig, weights: RewardWeights
         })
         # Only the chunk-entry state is an input to truncated BPTT; slice before
         # reshaping instead of transposing all n_steps of memory.
-        # Gradients flow through the steps of this chunk. The recorded memory at
-        # its start supplies context from earlier steps without replaying them.
+        # Keep only the memory at the start of each chunk. Gradients flow within the
+        # chunk (truncated backpropagation through time).
         mem_starts = traj["memory"][::seq_len]
         sequences["memory"] = mem_starts.reshape((-1,) + mem_starts.shape[3:])
         n = sequences["adv"].shape[0]

@@ -1,41 +1,40 @@
-"""Higher-order CBF-QP runtime safety backstop.
+"""Safety filter that can override the policy's action before it is flown.
 
-`a_exec = filter(a_policy, state)` -- exactly the Nomos contract. Two barrier
-families, both relative-degree 2 in the controls (the controls enter through the
-accelerations, not the positions, so a plain first-order CBF cannot express them):
+The learned policy proposes an action. The filter returns the closest action it
+can find that keeps the aircraft clear of the hazards it models:
 
-  1. **Lethal-envelope keep-out** (horizontal). h = |p_xy - c| - r for each
-     *known* envelope. Actuated by bank (lateral acceleration) and throttle
-     (longitudinal acceleration).
-  2. **Terrain floor** (vertical). h = alt_agl - floor. Actuated by the
-     flight-path angle, with the terrain gradient along track included so the
-     barrier anticipates rising ground instead of reacting to it.
-  3. **Map boundary** (horizontal). h = distance to the nearest edge. MEASURED
-     NECESSITY: without it the filter satisfies envelope keep-out by pushing the
-     aircraft off the map -- bounds losses tripled (28 -> 88 of 192 sorties) and
-     net survival fell from 0.651 to 0.474, so the "backstop" made things worse.
-     A keep-out filter with an incomplete set of barriers will always discharge
-     the constraint into whatever it was not told about.
+  1. Threat envelopes it has sensed (horizontal). Fixed by banking or throttling.
+  2. The ground (vertical). Fixed by asking for a steeper climb. The slope of the
+     terrain along the flight path is included, so it reacts before the ground
+     arrives.
+  3. The map edge (horizontal). This one is required. Without it the filter
+     dodged threats by flying off the map: out-of-bounds losses went from 28 to
+     88 out of 192 flights and survival fell from 0.651 to 0.474.
 
-HOCBF construction, per barrier:
+The method is a higher-order control barrier function (HOCBF). For each hazard,
+h is the safe distance left (h < 0 means unsafe). The controls change
+acceleration, so they only show up in the second derivative of h. We define
+
     psi0 = h
     psi1 = hdot + a1 * psi0
-    enforce:  psi1dot + a2 * psi1 >= 0
-which expands to a constraint **linear in the control accelerations**.
+    require  psi1dot + a2 * psi1 >= 0
 
-HONEST CAVEAT (the same one Nomos carries): this guarantees safety only while
-the QP is feasible. At high threat density the intersection of the half-spaces
-with the actuator box can be empty -- overlapping envelopes with no gap simply
-cannot be flown out of. The filter's value is bounded above by how good the
-learned policy already is. It is a backstop, not the plan. `filter_action`
-returns a `feasible` flag; do not silently ignore it.
+which gives one inequality per hazard, linear in the accelerations.
 
-SOLVER: the QP is
-    min ||u - u_pol||^2  s.t.  A u >= b,  u in box
-solved by fixed-iteration cyclic projection onto the half-spaces and the box
-(Dykstra-free alternating projections). That converges for a feasible convex
-intersection, is jit-able with static shapes, and needs no external QP library.
-It is NOT an exact active-set solver -- see next-steps.md gap S-1.
+The horizontal inequalities form a small quadratic program (QP): stay as close
+to the policy's accelerations as possible, within what the airframe can do.
+
+    min ||u - u_pol||^2  such that  A u >= b  and  u inside the actuator limits
+
+It is solved by repeatedly projecting u onto each constraint in turn, for a
+fixed number of rounds. That works with `jax.jit` and needs no QP library, but
+it is an approximate solver (see next-steps.md, gap S-1). The ground barrier is
+applied separately, after the QP.
+
+Limits: nothing is guaranteed when the constraints cannot all be met, for
+example when threat envelopes overlap with no gap between them. `filter_action`
+returns a `feasible` flag for the horizontal constraints, and callers should
+check it. The filter is a backstop for a good policy, not a replacement.
 """
 
 from __future__ import annotations
@@ -49,7 +48,7 @@ from ..env.config import G0, EnvConfig
 from ..env import terrain as terrain_mod
 from ..env import urban as urban_mod
 
-
+# Bit flags saying why the filter stepped in. Several can be set at once.
 CBF_REASON_TERRAIN = 1 << 0
 CBF_REASON_URBAN = 1 << 1
 CBF_REASON_THREAT = 1 << 2
@@ -61,42 +60,41 @@ CBF_CONTRACT_ID = "cbf-weather-urban-v1"
 
 @dataclasses.dataclass(frozen=True)
 class CBFConfig:
-    alpha1: float = 0.01  # 1/s, outer class-K gain. alpha1 * h is the closing
-    # speed the barrier will tolerate, so 0.01 starts biting ~20 km out at 200 m/s.
-    alpha2: float = 0.15  # 1/s, inner class-K gain
-    w_long: float = 4.0  # cost weight on longitudinal (throttle) corrections
-    # relative to lateral (bank) ones. Turning around a SAM is nearly free;
-    # decelerating in its envelope is not, so the QP should prefer to turn.
-    margin: float = 1_500.0  # m, inflate every envelope by this before filtering
-    # The vertical barrier gets its OWN gains. Its natural timescale is the
-    # flight-path-angle lag (~1 s), two orders of magnitude faster than the
-    # horizontal closing geometry, so sharing alpha1/alpha2 with the envelope
-    # barrier made the filter cap descent at 8 m/s while 6 km above the ridge.
-    # alpha1_terrain reads as "allowed descent rate per metre of clearance":
-    # 0.05 permits 0.5 m/s at 10 m of margin and 290 m/s at 5.8 km, so it is
-    # binding exactly where it should be and inert everywhere else.
+    # How early the barriers act (units 1/s). The filter lets the aircraft close
+    # on an envelope at up to alpha1 * h m/s. At 200 m/s, 0.01 therefore starts
+    # to matter about 20 km out.
+    alpha1: float = 0.01
+    alpha2: float = 0.15  # second HOCBF gain (1/s)
+    # Makes throttle changes cost more than bank changes in the QP. Turning away
+    # from a missile site is cheap, slowing down inside its range is dangerous.
+    w_long: float = 4.0
+    margin: float = 1_500.0  # m added to every threat radius
+    # The ground barrier has its own gains because climb angle responds in about
+    # 1 s, far faster than the horizontal geometry changes. With shared gains the
+    # filter limited descent to 8 m/s while the aircraft was 6 km above a ridge.
+    # alpha1_terrain is the allowed descent rate per metre of clearance: 0.05
+    # allows 0.5 m/s with 10 m to spare and 290 m/s with 5.8 km to spare.
     alpha1_terrain: float = 0.05
     alpha2_terrain: float = 0.5
-    terrain_margin: float = 150.0  # m above the hard AGL floor the barrier holds
-    n_iters: int = 24  # projection iterations
-    a_long_max: float = 25.0  # m/s^2 achievable longitudinal acceleration
+    terrain_margin: float = 150.0  # m kept above the minimum height (floor_agl)
+    n_iters: int = 24  # rounds of the QP solver
+    a_long_max: float = 25.0  # m/s^2, strongest speed-up or slow-down
     enable_terrain: bool = True
     enable_envelope: bool = True
     enable_bounds: bool = True
-    bounds_margin: float = 3_000.0  # m inside the map edge the barrier holds
+    bounds_margin: float = 3_000.0  # m kept inside the map edge
 
 
 def _envelope_constraints(cbf: CBFConfig, pos, vel, centers, radii, active):
-    """Linear constraints A u >= b from the horizontal keep-out barriers.
+    """Build the QP constraints A u >= b that keep the aircraft out of threat circles.
 
-    Distance form, h = |d| - r, rather than the squared form. The squared form
-    is algebraically simpler but numerically awful here: h and hdot then scale
-    with the square of a 10^4-metre range, so a class-K gain that behaves at
-    1 km is off by four orders of magnitude at 100 km and the filter either does
-    nothing or saturates. The distance form keeps every term in metres and
-    metres/second, so alpha1 and alpha2 have units of 1/s and mean what they say.
+    h is the distance to the circle's edge: h = |d| - r. We do not use the
+    squared form |d|^2 - r^2. Its values grow with the square of the range, so
+    gains tuned at 1 km are badly wrong at 100 km. In plain metres, alpha1 and
+    alpha2 mean the same thing at any range.
 
-    u = (a_long, a_lat) in the body frame. Returns A (T, 2), b (T,).
+    u = (a_long, a_lat) are accelerations along and across the direction of
+    travel. Returns A with shape (T, 2) and b with shape (T,), one row per threat.
     """
     d = pos[:2] - centers[:, :2]  # (T, 2)
     rng = jnp.linalg.norm(d, axis=-1) + 1e-6
@@ -111,13 +109,13 @@ def _envelope_constraints(cbf: CBFConfig, pos, vel, centers, radii, active):
     t_hat = v / (jnp.linalg.norm(v) + 1e-6)
     n_hat = jnp.stack([-t_hat[1], t_hat[0]])
 
-    # hddot = (|v|^2 - hdot^2)/rng + dhat . a
+    # second derivative: hddot = (|v|^2 - hdot^2) / range + dhat . a
     A = jnp.stack([jnp.sum(dhat * t_hat[None, :], axis=-1), jnp.sum(dhat * n_hat[None, :], axis=-1)], axis=-1)
     psi1 = hdot + cbf.alpha1 * h
     const = (speed2 - hdot**2) / rng + cbf.alpha1 * hdot + cbf.alpha2 * psi1
     b = -const
 
-    # inactive / unknown envelopes impose nothing: A=0, b=-inf-ish
+    # For unused threat slots, A = 0 and b = -1e9, which is always satisfied.
     keep = active.astype(A.dtype)[:, None]
     A = A * keep
     b = jnp.where(active, b, -1e9)
@@ -125,28 +123,28 @@ def _envelope_constraints(cbf: CBFConfig, pos, vel, centers, radii, active):
 
 
 def _terrain_constraint(cbf: CBFConfig, cfg: EnvConfig, hmap, pos, psi, speed, gamma):
-    """Vertical barrier on AGL clearance. Returns (a_gamma_min,) as a scalar
-    lower bound on the commanded flight-path angle rate contribution.
+    """Return the lowest climb angle (radians) that keeps clear of the ground.
 
-    h    = z - ground(x, y) - floor
-    hdot = V sin(gamma) - V cos(gamma) * (dh/dx cos psi + dh/dy sin psi)
-    The control (commanded gamma) enters hdot's derivative through the actuator
-    lag, so this is again relative degree 2 and yields a lower bound on the
-    commanded gamma.
+    h    = altitude - ground height - floor - margin
+    hdot = V sin(gamma) - V cos(gamma) * slope
+
+    gamma is the climb angle (flight-path angle). It follows its command with a
+    delay (tau_gamma), so we solve for the command that changes gamma fast enough.
     """
     ground = terrain_mod.sample_height(hmap, cfg.terrain, pos[0], pos[1])
     gx, gy = terrain_mod.terrain_gradient(hmap, cfg.terrain, pos[0], pos[1])
-    slope = gx * jnp.cos(psi) + gy * jnp.sin(psi)  # m per m along track
+    slope = gx * jnp.cos(psi) + gy * jnp.sin(psi)  # ground rise per metre flown
 
     h = pos[2] - ground - cfg.airframe.floor_agl - cbf.terrain_margin
-    # Clearance changes with vertical speed minus the rise of the ground under
-    # the moving aircraft. This local slope estimate can miss a steeper face
-    # beyond the current cell. The urban branch samples ahead separately.
+    # Clearance shrinks when we descend or when the ground rises under us. The
+    # slope is measured only at the current position, so a steeper face further
+    # ahead is missed. Urban mode uses _urban_surface_constraint, which looks ahead.
     hdot = speed * (jnp.sin(gamma) - jnp.cos(gamma) * slope)
     psi1 = hdot + cbf.alpha1_terrain * h
 
-    # required hddot >= -alpha1*hdot - alpha2*psi1; with gammadot = (g_cmd - g)/tau
-    # and hddot ~= speed*cos(gamma)*gammadot, solve for g_cmd.
+    # The barrier needs hddot >= -alpha1*hdot - alpha2*psi1. Using
+    # gamma_dot = (command - gamma) / tau and hddot ~= V cos(gamma) * gamma_dot,
+    # solve for the command.
     need = -cbf.alpha1_terrain * hdot - cbf.alpha2_terrain * psi1
     denom = speed * jnp.cos(gamma) / jnp.maximum(cfg.airframe.tau_gamma, 1e-3)
     gamma_min = gamma + need / jnp.maximum(denom, 1e-3)
@@ -154,13 +152,12 @@ def _terrain_constraint(cbf: CBFConfig, cfg: EnvConfig, hmap, pos, psi, speed, g
 
 
 def _bounds_constraints(cbf: CBFConfig, cfg: EnvConfig, pos, vel, bounds=None):
-    """Four half-space barriers, one per map edge. Same distance form as the
-    envelope barrier so the gains mean the same thing."""
+    """Build one QP constraint per map edge, measured as distance to the edge."""
     if bounds is None:
         bounds = jnp.array([0.0, cfg.terrain.extent_x, 0.0, cfg.terrain.extent_y])
     x0, x1, y0, y1 = bounds
     m = cbf.bounds_margin
-    # outward normals of the *inside* region: h = n . p - c >= 0
+    # Each normal points into the map, so h >= 0 means inside the margin line.
     normals = jnp.array([[1.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [0.0, -1.0]])
     offsets = jnp.array([x0 + m, -(x1 - m), y0 + m, -(y1 - m)])
     h = normals @ pos[:2] - offsets  # (4,)
@@ -170,7 +167,7 @@ def _bounds_constraints(cbf: CBFConfig, cfg: EnvConfig, pos, vel, bounds=None):
     t_hat = v / (jnp.linalg.norm(v) + 1e-6)
     n_hat = jnp.stack([-t_hat[1], t_hat[0]])
 
-    # hddot = n . a, exactly linear in the control accelerations (no curvature term)
+    # An edge is straight, so hddot = normal . acceleration with no extra term.
     A = jnp.stack([normals @ t_hat, normals @ n_hat], axis=-1)  # (4, 2)
     psi1 = hdot + cbf.alpha1 * h
     b = -(cbf.alpha1 * hdot + cbf.alpha2 * psi1)
@@ -178,21 +175,20 @@ def _bounds_constraints(cbf: CBFConfig, cfg: EnvConfig, pos, vel, bounds=None):
 
 
 def _urban_surface_constraint(cbf, cfg, surface, hmap, pos, psi, speed, gamma, ground_vel, authority):
-    """Look-ahead vertical constraint over the validated combined top surface.
+    """Ground barrier for urban mode, where building tops count as ground.
 
-    Raster roofs are discontinuous, so a local terrain gradient is not useful at
-    a facade.  The new rung instead samples the current top and the top reached
-    after one decision plus gamma-actuator time constant.  The resulting
-    secant slope is conservative at the artifact resolution and remains a
-    fixed-shape JAX computation.  Unknown coverage retains the artifact
-    contract's explicit terrain-only semantics.
+    Roof heights jump at walls, so a slope measured at one point is no help.
+    Instead this samples the surface from here to where the aircraft will be
+    after one decision step plus the climb-angle delay, takes the highest point,
+    and uses the slope up to it. Outside the building data, only terrain is used.
+
+    Returns (lowest safe climb angle, whether a building is involved).
     """
     horizon = cfg.dt + cfg.airframe.tau_gamma / jnp.maximum(authority, 1e-3)
     ahead = pos + horizon * ground_vel
     top0, building0, _ = urban_mod.sample(surface, hmap, cfg.terrain, pos[0], pos[1])
-    # Endpoint-only lookahead would tunnel over a narrow roof for exactly the
-    # same reason endpoint-only collision detection does. A bounded broad-phase
-    # ray samples the validated raster between now and the delayed response.
+    # Sample along the whole path. Checking only the far end could step over a
+    # narrow roof.
     count = min(cfg.urban.collision_samples, 32)
     fractions = jnp.linspace(0.0, 1.0, count + 1, dtype=jnp.float32)
     samples = pos[None, :] + fractions[:, None] * (ahead - pos)[None, :]
@@ -213,10 +209,13 @@ def _urban_surface_constraint(cbf, cfg, surface, hmap, pos, psi, speed, gamma, g
 
 
 def _project_qp(u0, A, b, lo, hi, n_iters: int, w=None):
-    """min ||W^(1/2)(u - u0)||^2 s.t. A u >= b, lo <= u <= hi.
+    """Solve the QP: find u closest to u0 with A u >= b and lo <= u <= hi.
 
-    Cyclic projection in the metric induced by the diagonal weight `w`: the
-    projection onto {a.u >= b} becomes u += viol * (W^-1 a) / (a' W^-1 a).
+    Each round visits the constraints one at a time. If u breaks one, it is moved
+    just far enough to satisfy it. Then u is clipped to the actuator limits.
+    `w` sets how costly it is to change each component of u.
+
+    Returns (u, feasible). `feasible` is True if the final u meets every constraint.
     """
     if w is None:
         w = jnp.ones_like(u0)
@@ -239,12 +238,11 @@ def _project_qp(u0, A, b, lo, hi, n_iters: int, w=None):
 
 
 def reference_project_qp_numpy(u0, A, b, lo, hi, w=None):
-    """Independent exact 2-D active-set oracle for held-out verification.
+    """Exact NumPy solver used to check `_project_qp`. Training never calls it.
 
-    This NumPy-only routine is never used by training.  It enumerates the
-    unconstrained point, every single-boundary weighted projection, and every
-    pairwise boundary intersection (including the action box), then selects the
-    feasible minimum.  Empty intersections fail closed with ``(nan, false)``.
+    It tries u0, the closest point on each constraint line, and every
+    intersection of two lines (actuator limits included), then keeps the best
+    one that satisfies everything. If none does, it returns (nan, False).
     """
     import itertools
     import numpy as np
@@ -288,14 +286,15 @@ def filter_action(
     known_radii: jnp.ndarray,  # (T,)
     known_active: jnp.ndarray,  # (T,) bool -- only envelopes the aircraft KNOWS
 ):
-    """Return `(safe_action, feasible)`. Safe action is the closest admissible
-    action to the policy's, in the same [-1, 1]^3 space.
+    """Filter one aircraft's action. Returns (safe_action, feasible).
+
+    Actions are three numbers in [-1, 1]: bank, climb angle, speed.
     """
     af = cfg.airframe
     phi_lim = jnp.arccos(1.0 / af.n_max)
     a_lat_max = G0 * jnp.tan(phi_lim)
 
-    # policy action -> requested accelerations
+    # Turn the policy's action into the accelerations it is asking for.
     phi_cmd = action[0] * phi_lim
     a_lat_pol = G0 * jnp.tan(phi_cmd)
     speed_cmd = af.v_stall + 0.5 * (action[2] + 1.0) * (af.v_max - af.v_stall)
@@ -319,7 +318,7 @@ def filter_action(
     w = jnp.array([cbf.w_long, 1.0])
     u, feasible = _project_qp(jnp.array([a_long_pol, a_lat_pol]), A, b, lo, hi, cbf.n_iters, w)
 
-    # accelerations -> action
+    # Turn the corrected accelerations back into an action.
     a_long, a_lat = u[0], u[1]
     phi_safe = jnp.arctan(a_lat / G0)
     a0 = jnp.clip(phi_safe / phi_lim, -1.0, 1.0)
@@ -331,8 +330,8 @@ def filter_action(
         gamma_from_roc = jnp.arcsin(jnp.clip(af.roc_max / jnp.maximum(speed, af.v_stall), -1.0, 1.0))
         gamma_lim = jnp.minimum(af.gamma_max, gamma_from_roc)
         gamma_min = _terrain_constraint(cbf, cfg, hmap, pos, psi, speed, gamma)
-        # This vertical correction is separate from the horizontal feasibility test.
-        # The normalized command can saturate before reaching the requested angle.
+        # Only raises the climb command, never lowers it. It is not part of
+        # `feasible`, and it caps at 1.0 even if a steeper climb is needed.
         a1 = jnp.maximum(a1, jnp.clip(gamma_min / gamma_lim, -1.0, 1.0))
 
     return jnp.stack([a0, a1, a2]), feasible
@@ -356,21 +355,23 @@ def filter_action_diagnostics(
     bounds,
     urban_surface=None,
 ):
-    """New-rung CBF with executable-authority and typed reason diagnostics.
+    """Weather-aware and urban-aware version of `filter_action`.
 
-    The wind input is the actor-visible local estimate (mean plus estimated
-    gust), never future profile truth.  Density is likewise the onboard
-    estimate.  This remains an attempted backstop: ``feasible`` reports the
-    projected intersection and the authority bit is set when it is empty.
+    Differences from `filter_action`:
+      - allows for actuator delay: only what can change within one step counts
+      - thinner air reduces control authority
+      - uses the aircraft's own estimates of wind and air density, not the truth
+      - also returns bit flags (CBF_REASON_*) saying why it stepped in
+
+    Returns (safe_action, feasible, reason_bits).
     """
     af = cfg.airframe
     rho = jnp.clip(estimated_density_ratio, 0.35, 1.25)
     authority = jnp.clip(jnp.sqrt(rho), 0.55, 1.10)
     phi_lim = jnp.arccos(1.0 / af.n_max)
 
-    # One-step executable authority: invert the same first-order actuator lag
-    # used by step_atmosphere rather than pretending the commanded bank exists
-    # instantaneously.
+    # Bank cannot jump to its command. Work out how far it can move this step,
+    # using the same delay model as step_atmosphere.
     bank_fraction = jnp.minimum(cfg.dt * authority / jnp.maximum(af.tau_bank, 1e-3), 1.0)
     phi_cmd = action[0] * phi_lim
     phi_next = phi + (phi_cmd - phi) * bank_fraction
@@ -409,7 +410,7 @@ def filter_action_diagnostics(
     hi = jnp.array([a_long_hi, a_lat_hi])
     u, feasible = _project_qp(u0, A, b, lo, hi, cbf.n_iters, jnp.array([cbf.w_long, 1.0]))
 
-    # Convert the achievable next-step accelerations back to command space.
+    # Convert the accelerations back into commands that produce them.
     next_phi = jnp.arctan(u[1] / G0)
     safe_phi_cmd = phi + (next_phi - phi) / jnp.maximum(bank_fraction, 1e-3)
     a0 = jnp.clip(safe_phi_cmd / phi_lim, -1.0, 1.0)
@@ -431,9 +432,9 @@ def filter_action_diagnostics(
             building_ahead = jnp.bool_(False)
         gamma_from_roc = jnp.arcsin(jnp.clip(af.roc_max / jnp.maximum(speed, af.v_stall), -1.0, 1.0))
         gamma_lim = jnp.minimum(af.gamma_max, gamma_from_roc) * authority
-        # The horizontal projection already set feasible. A climb demand beyond
-        # the available angle saturates here without changing that flag. A terrain
-        # reason bit records an intervention, even if the climb falls short.
+        # `feasible` covers only the horizontal QP. If the climb needed is more than
+        # the aircraft can do, the command caps at 1.0 and `feasible` is unchanged.
+        # The reason bit means the filter raised the climb, not that it was enough.
         required = jnp.clip(gamma_min / jnp.maximum(gamma_lim, 1e-3), -1.0, 1.0)
         raised = required > action[1] + 1e-6
         a1 = jnp.maximum(a1, required)
@@ -450,9 +451,9 @@ def filter_action_diagnostics(
 
 
 def make_filter(cbf: CBFConfig, cfg: EnvConfig):
-    """Vectorised over the blue cohort. `known_*` come from the observation, so
-    the filter only ever uses envelopes the aircraft has actually sensed --
-    it is not allowed to cheat with ground truth.
+    """Return `filter_action` mapped over all friendly (blue) aircraft.
+
+    Pass only threats the aircraft has sensed as `known_*`.
     """
 
     def filt(hmap, actions, air, known_centers, known_radii, known_active):
@@ -465,14 +466,13 @@ def make_filter(cbf: CBFConfig, cfg: EnvConfig):
 
 
 def make_policy_filter(cbf: CBFConfig, cfg: EnvConfig, *, urban_surface=None):
-    """Build an `action_filter(state, obs, action) -> (action, feasible)` for
-    `NaigosEnv.rollout`.
+    """Build the `action_filter(state, obs, action)` used by `NaigosEnv.rollout`.
 
-    `a_exec = filter(a_policy, state)` -- the Nomos contract. The envelopes come
-    out of the OBSERVATION, so the filter is limited to what each aircraft has
-    actually sensed; it never sees the ground-truth threat list. Ego kinematics
-    and the DEM come from the state, because absolute position is not in a
-    local, ego-frame observation and the terrain barrier needs it.
+    Threats come from the observation, so the filter knows only what the aircraft
+    has sensed. Position, speed, attitude and the terrain map come from the
+    simulator state, because the observation has no absolute position.
+
+    Returns (action, feasible), plus reason bits when weather or urban is enabled.
     """
     from ..env.obs import known_envelopes
 
@@ -481,9 +481,8 @@ def make_policy_filter(cbf: CBFConfig, cfg: EnvConfig, *, urban_surface=None):
     if cfg.urban.enabled and urban_surface is None:
         raise ValueError("urban CBF requires the validated urban obstacle surface")
 
-    # hmap varies per world but not per aircraft. Keep it outside the helper so
-    # a validated UrbanSurface remains a construction-time closure, never an
-    # environment-state payload or a file read inside jit.
+    # The height map differs per world but is shared by the aircraft in it. The
+    # urban surface is captured once here, so nothing is read from disk inside jit.
     def diagnostics(state, action, centers, radii, active):
         def one(a, p, ps, ga, ph, sp, ce, ra, ac, wi, de):
             return filter_action_diagnostics(
@@ -507,8 +506,8 @@ def make_policy_filter(cbf: CBFConfig, cfg: EnvConfig, *, urban_surface=None):
                 state.air.pos, state.air.psi, state.air.gamma, state.air.phi, state.air.speed,
                 centers, radii, active,
             )
-        # a dead or arrived aircraft is frozen anyway; leave its action alone so
-        # the feasibility statistic is not polluted by aircraft that are not flying
+        # Aircraft that are down or finished keep their action unchanged. Their
+        # `feasible` is forced to False, so count only flying aircraft in statistics.
         flying = state.alive & ~state.reached & ~state.resource.diverted
         safe = jnp.where(flying[:, None], safe, action)
         feasible = feasible & flying

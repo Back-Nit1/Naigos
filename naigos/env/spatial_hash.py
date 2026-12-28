@@ -114,17 +114,17 @@ def topk_neighbours(
         return topk_bruteforce(
             query_xy, point_xy, valid, k, radius=hcfg.query_radius, pair_valid=pair_valid
         )
-    # On this path a crowded cell can exceed its fixed capacity. The overflow
-    # count returned by build is discarded here. Check it when contacts appear
-    # to vanish in dense scenarios before blaming the sensing model.
+    # The spatial hash is a grid where each cell holds a limited number of points.
+    # Extra points are dropped, and the overflow count from build() is ignored here. If
+    # threats seem to disappear in crowded scenarios, check this first.
     table, _ = build(hcfg, tcfg, point_xy, valid)
     n_cells = grid_dims(hcfg, tcfg)[0] * grid_dims(hcfg, tcfg)[1]
     cells = cell_of(hcfg, tcfg, query_xy)  # (B,)
     cand = jax.vmap(lambda c: query(hcfg, tcfg, table, c))(cells)  # (B, 9*cap)
 
     ok = cand >= 0
-    # Use a valid index for empty slots so the gather is safe. The original
-    # validity mask must still exclude those slots from the nearest-neighbor sort.
+    # Empty slots are -1. Swap in index 0 so the lookup is valid; `ok` still keeps
+    # them out of the results.
     safe = jnp.where(ok, cand, 0)
     d2 = jnp.sum((point_xy[safe] - query_xy[:, None, :]) ** 2, axis=-1)
     within = d2 <= hcfg.query_radius**2
