@@ -245,3 +245,27 @@ def test_republish_is_idempotent_and_incomplete_dir_is_replaced(tmp_path, grid):
     (d / uo.COMPLETE_FILE).unlink()
     (d / uo.PAYLOAD_FILE).write_bytes(b"junk")
     assert uo.load_urban_obstacles(uo.write_urban_obstacles(grid, tmp_path)).hashes == grid.hashes
+
+
+def test_republish_preserves_unexpected_files(tmp_path, grid, published):
+    (published / uo.COMPLETE_FILE).unlink()
+    unrelated = published / "notes.txt"
+    unrelated.write_text("keep")
+    with pytest.raises(uo.UrbanObstacleError, match="unexpected files"):
+        uo.write_urban_obstacles(grid, tmp_path)
+    assert unrelated.read_text() == "keep"
+    assert (published / uo.PAYLOAD_FILE).is_file()
+
+
+def test_artifact_path_requires_valid_identity(tmp_path, grid):
+    with pytest.raises(uo.UrbanObstacleError, match="path components"):
+        uo.artifact_dir(tmp_path, "invalid name", grid.hashes.content_sha256)
+    with pytest.raises(uo.UrbanObstacleError, match="path components"):
+        uo.artifact_dir(tmp_path, grid.meta.aoi_name, "short")
+
+
+def test_loader_rejects_linked_payload(published, monkeypatch):
+    payload = published / uo.PAYLOAD_FILE
+    monkeypatch.setattr(Path, "is_symlink", lambda path: path == payload)
+    with pytest.raises(uo.UrbanObstacleError, match="links"):
+        uo.load_urban_obstacles(published)

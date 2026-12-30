@@ -272,7 +272,7 @@ def default_threat_kinds() -> tuple[ThreatKindConfig, ...]:
         ThreatKindConfig(
             detect_range=80_000.0,
             lethal_range=18_000.0,
-            alt_min=60.0,
+            alt_min=30.0,
             alt_max=20_000.0,
             reaction_latency=6.0,
             p_kill=0.045,
@@ -356,6 +356,11 @@ class DetectionConfig:
     # earth curvature: drop = d^2 / (2 * k * R_earth), k=4/3 for radar refraction
     earth_radius_eff: float = 8_495_000.0
     lock_threshold: float = 0.6  # track quality that counts as "locked"
+    # Radar emitter height above `threat_pos.z` (m). Ground threats gain up to
+    # `ground_emitter_boost_m` additional mast/ridge elevation as red curriculum
+    # difficulty rises (0 -> 1), improving high-altitude and over-horizon tracking.
+    emitter_height_m: float = 10.0
+    ground_emitter_boost_m: float = 110.0
 
 
 @dataclass(frozen=True)
@@ -501,6 +506,15 @@ class EnvConfig:
     red_latency_scale: float = 1.0  # >1 = slower red reaction = easier
     red_speed_scale: float = 1.0
     n_threat_active: int = 16  # <= n_threat; the rest spawn inactive (padding)
+    # Harder-run vertical ceiling boost for ground missile/SAM radars: at
+    # red_level=1.0 (detect_scale>=1.15), ground threat `alt_max` scales by
+    # `(1.0 + red_ground_alt_boost)`.
+    red_ground_alt_boost: float = 1.0
+    # Optional no-progress / stall timeout (seconds). 0.0 disables for backward
+    # compatibility; set > 0 (e.g. 10.0 s) to terminate circling/idle aircraft
+    # that fail to close their best distance by `stall_min_progress_mps`.
+    stall_timeout_s: float = 0.0
+    stall_min_progress_mps: float = 5.0
 
     # Append body-frame distances to the map edge (forward, left, right, back) to
     # the ego vector. Off by default: checkpoints trained before it existed have

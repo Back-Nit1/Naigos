@@ -208,12 +208,16 @@ def readme_records() -> dict[str, bool]:
             for spec in REGISTRY.values()}
 
 
+def _local_asset(path: Path) -> bool:
+    return not path.is_symlink() and path.is_file() and path.resolve().parent == MODELS_DIR.resolve()
+
+
 def audit() -> list[dict]:
     """Per-model status, for `--smoke-render` and the tests. No network, no GPU."""
     docs = readme_records()
     out = []
     for spec in REGISTRY.values():
-        exists = spec.path.exists()
+        exists = _local_asset(spec.path)
         errs = validate_glb(spec.path.read_bytes(), spec.required_nodes) if exists else ["missing file"]
         out.append({
             "key": spec.key, "file": spec.file, "exists": exists,
@@ -246,7 +250,7 @@ def page_registry(inline: bool = False) -> dict:
         if inline:
             d["uri"] = ("data:model/gltf-binary;base64,"
                         + base64.b64encode(spec.path.read_bytes()).decode("ascii")
-                        if spec.path.exists() else None)
+                        if _local_asset(spec.path) else None)
         else:
             d["uri"] = MODEL_ROUTE + spec.file
         models[spec.key] = d
@@ -264,4 +268,5 @@ def served_file(path: str) -> Path | None:
         return None
     name = path[len(MODEL_ROUTE):]
     allowed = {spec.file: spec.path for spec in REGISTRY.values()}
-    return allowed.get(name)
+    asset = allowed.get(name)
+    return asset if asset is not None and _local_asset(asset) else None

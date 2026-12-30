@@ -45,11 +45,12 @@ class RewardWeights:
     # Terminal; ALSO in the CMDP cost channel. Must dominate everything a
     # charge can bank (progress ~300 + dwell-free route), so a suicide charge at
     # any point of the route is worse than surviving. It is NOT scaled by the
-    # curriculum, and is inflated by gamma**-t (capped) so its PRESENT VALUE at
-    # gamma<1 does not decay below the progress already banked.
+    # curriculum, and is inflated by gamma**-t (capped above gamma**-(max_steps-1)
+    # = 12.20 at 500 steps) so its PRESENT VALUE at gamma<1 never decays below
+    # the progress already banked.
     aircraft_loss: float = 700.0
     gamma: float = 0.995  # must match PPO gamma for the loss compensation
-    loss_discount_cap: float = 4.0
+    loss_discount_cap: float = 15.0
     # The original gate discounts progress as lock builds. The floor below
     # restores credit for closing distance even inside an engagement envelope.
     lock_progress_gate: float = 1.0
@@ -62,12 +63,19 @@ class RewardWeights:
     # Safe recovery is deliberately worth less than primary completion but
     # substantially more than a loss. It is terminal, not a per-step shaping
     # bonus, so a policy cannot farm it by loitering near a gate.
+    # Horizon-equalized by gamma**max(divert_horizon_steps - step, 0) so an
+    # early diversion at a near gate (step ~86) never earns higher discounted
+    # present value than completing the primary objective late in the sortie.
     diverted: float = 100.0
+    divert_horizon_steps: float = 500.0
 
     # --- efficiency / feasibility (fades in) ---
     fuel: float = 0.02  # per kg
     g_excess: float = 0.05  # per g above 1
     step_cost: float = 0.02  # per step, kills loitering
+    # Minimum fraction of `step_cost` kept active even when efficiency_w == 0,
+    # so early-curriculum policies still pay a strictly negative idling cost.
+    step_cost_floor: float = 0.5
 
     # --- non-terminal flight-envelope violations (shaping only) ---
     ceiling: float = 5.0
@@ -86,6 +94,7 @@ class RewardWeights:
     def scaled(self, survival_w: float, efficiency_w: float) -> "RewardWeights":
         """Apply the two curriculum dials."""
         s, e = survival_w, efficiency_w
+        step_scale = self.step_cost_floor + (1.0 - self.step_cost_floor) * e
         return dataclasses.replace(
             self,
             exposure=self.exposure * s,
@@ -95,26 +104,37 @@ class RewardWeights:
             low_agl_dive=self.low_agl_dive * s,
             fuel=self.fuel * e,
             g_excess=self.g_excess * e,
-            step_cost=self.step_cost * e,
+            step_cost=self.step_cost * step_scale,
         )
 
 
 @dataclasses.dataclass(frozen=True)
 class RewardCurriculum:
-    """survival_w 1 -> 1, efficiency_w 0 -> 1 as the shootdown rate falls."""
+    """survival_w 1 -> floor, efficiency_w 0 -> 1 as loss rate falls."""
 
-    efficiency_on_below: float = 0.35  # shootdown rate at which efficiency starts
+    efficiency_on_below: float = 0.35  # loss rate at which efficiency starts
     efficiency_full_below: float = 0.10
     survival_floor: float = 0.6  # survival weight never anneals below this
 
-    def weights_for(self, base: RewardWeights, shootdown_rate: float) -> tuple[RewardWeights, float, float]:
+    def weights_for(
+        self,
+        base: RewardWeights,
+        shootdown_rate: float,
+        *,
+        loss_rate: float | None = None,
+        objective_rate: float | None = None,
+    ) -> tuple[RewardWeights, float, float]:
         lo, hi = self.efficiency_full_below, self.efficiency_on_below
-        # Phase in efficiency costs (fuel, maneuvering, time) as shootdowns become rare.
-        # They are off at the upper threshold and fully on at the lower one, while exposure
-        # shaping gets weaker. The penalty for losing an aircraft never changes.
-        e = (hi - shootdown_rate) / max(hi - lo, 1e-6)
+        # Phase in efficiency costs (fuel, maneuvering, time) as total losses become
+        # rare. When `loss_rate` is supplied, shifting losses from shootdowns to
+        # terrain/bounds/fuel crashes cannot prematurely relax survival shaping.
+        # When `objective_rate` is supplied, corner-stalling with 0% completion
+        # keeps full survival shaping (s=1.0) while still paying full efficiency costs.
+        rate = float(shootdown_rate) if loss_rate is None else max(float(shootdown_rate), float(loss_rate))
+        e = (hi - rate) / max(hi - lo, 1e-6)
         e = float(min(max(e, 0.0), 1.0))
-        s = 1.0 - (1.0 - self.survival_floor) * e
+        obj_gate = 1.0 if objective_rate is None else float(min(max(float(objective_rate) / 0.5, 0.0), 1.0))
+        s = 1.0 - (1.0 - self.survival_floor) * e * obj_gate
         return base.scaled(s, e), s, e
 
 
@@ -127,6 +147,11 @@ def aircraft_lost(terms: RewardTerms) -> jnp.ndarray:
         0.0,
         1.0,
     )
+
+
+def _fuel_rtb_mask(terms: RewardTerms) -> jnp.ndarray:
+    """True on steps where a default-mode aircraft flagged fuel-exhaustion RTB."""
+    return jnp.asarray(getattr(terms, "fuel_rtb", 0.0)) > 0.5
 
 
 def compute(terms: RewardTerms, w: RewardWeights, alive_mask=None, *, timed_out=False) -> jnp.ndarray:
@@ -142,12 +167,19 @@ def compute(terms: RewardTerms, w: RewardWeights, alive_mask=None, *, timed_out=
     prog = jnp.where(terms.progress > 0.0, terms.progress * gate, terms.progress)
     step = getattr(terms, "step", 0.0)
     # Discounting makes a late loss look cheap, so scale the penalty up with the step
-    # number. It is capped; past the cap, delaying a loss lowers its cost again.
+    # number. Cap sits above gamma**-(max_steps-1) so late timeout/loss PV does not decay.
     loss_scale = jnp.minimum(jnp.exp(-jnp.log(w.gamma) * step), w.loss_discount_cap)
+    # Horizon-equalize safe diversion so early near-gate diversion cannot outvalue
+    # late primary completion via discounting alone.
+    divert_scale = jnp.where(
+        w.divert_horizon_steps > 0.0,
+        jnp.power(w.gamma, jnp.maximum(w.divert_horizon_steps - step, 0.0)),
+        1.0,
+    )
     r = (
         w.progress * (prog / 1_000.0)  # per km
         + w.arrived * terms.arrived * (1.0 - w.arrival_lock_discount * lock_level)
-        + w.diverted * terms.diverted
+        + w.diverted * divert_scale * terms.diverted
         - w.exposure * terms.exposure
         - w.lock * (lock_level + w.lock_escalation * lock_level**2)
         # envelope_dwell counts overlapping threat envelopes (0 to 3), so being inside
@@ -165,6 +197,10 @@ def compute(terms: RewardTerms, w: RewardWeights, alive_mask=None, *, timed_out=
     )
     if alive_mask is not None:
         r = r * alive_mask.astype(r.dtype)
+    # TEMPORARY FUEL-RTB REWARD FREEZE (upcoming Modal runs):
+    # Once a plane flags itself out of fuel and turns around toward start_pos
+    # (`terms.fuel_rtb > 0.5`), stop updating points earned or lost by that plane.
+    r = jnp.where(_fuel_rtb_mask(terms), jnp.zeros_like(r), r)
     return r
 
 
@@ -188,4 +224,7 @@ def constraint_cost(terms: RewardTerms) -> jnp.ndarray:
     [0, 1] that a good policy can actually meet. Lethal-envelope dwell is still
     penalised -- as SHAPING, in the reward, where a per-step quantity belongs.
     """
-    return aircraft_lost(terms)
+    lost = aircraft_lost(terms)
+    # TEMPORARY FUEL-RTB REWARD FREEZE (upcoming Modal runs):
+    # Mirror `compute()` by zeroing CMDP cost updates on fuel-RTB flagged steps.
+    return jnp.where(_fuel_rtb_mask(terms), jnp.zeros_like(lost), lost)

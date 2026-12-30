@@ -171,9 +171,12 @@ def test_metadata_is_written_once_and_only_the_same_run_may_reopen_the_directory
 def test_write_json_leaves_no_half_written_file(tmp_path):
     p = tmp_path / "x.json"
     rm.write_json(p, {"a": 1})
+    stale = tmp_path / "x.json.tmp"
+    stale.write_text("unrelated data")
     rm.write_json(p, {"a": 2})
     assert json.loads(p.read_text()) == {"a": 2}
-    assert not list(tmp_path.glob("*.tmp"))
+    assert stale.read_text() == "unrelated data"
+    assert list(tmp_path.glob("*.tmp")) == [stale]
 
 
 # --- the smoke gate ----------------------------------------------------------

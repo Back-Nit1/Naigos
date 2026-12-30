@@ -45,7 +45,7 @@ from . import checkpoint as ckpt
 from . import policies
 from . import runmeta
 from . import trajectory_recording as trec
-from .ppo import PPOConfig, greedy_policy, init_learner, init_rollout, make_train, weights_to_array
+from .ppo import PPOConfig, greedy_policy, init_learner, init_rollout, make_train, reset_cost_accum, weights_to_array
 from .protocol_v2 import plateau_reason
 from .red_team import CurriculumDecision, CurriculumError, CurriculumState, RedCurriculum
 from .reward import RewardCurriculum, RewardWeights
@@ -158,6 +158,8 @@ def _live_mask(traj, final) -> np.ndarray:
     if not _is_l1(final) and not mission:
         return alive.astype(np.float32)
     done = np.asarray(traj["reached"]) | np.asarray(traj["diverted"]) | ~alive
+    if "outcome" in traj:
+        done = done | (np.asarray(traj["outcome"]) != resource_mod.OUTCOME_ONGOING)
     before = np.concatenate([np.zeros_like(done[:, :1]), done[:, :-1]], axis=1)
     return (~before).astype(np.float32)
 
@@ -195,16 +197,27 @@ def _exposure_metrics(traj, final, n_worlds: int, n_blue: int, *, live: np.ndarr
     }
 
 
-def _stalled_flights(traj, limit_s: float = 10.0) -> np.ndarray:
-    """Flag flights with a stretch longer than limit_s without a new closest approach."""
+def _stalled_flights(traj, limit_s: float = 10.0, min_gain_m: float = 1.0) -> np.ndarray:
+    """Flag flights with a stretch longer than limit_s without closing min_gain_m.
+
+    Quantizing cumulative closest-approach progress by `min_gain_m` catches
+    micro-creep exploits (e.g. 0.01 m/s spiral) that previously reset `last_gain`
+    on every step under a strict `best > previous` comparison.
+    """
+    progress = getattr(traj["terms"], "progress", None)
+    if progress is None or "dt_s" not in traj:
+        shape = np.asarray(traj["terms"].shotdown).shape
+        return np.zeros((shape[0], shape[2]), dtype=bool)
     # Progress is the signed distance closed since the previous step. Starting at zero
     # prevents a turn away and back from counting as a new closest approach.
-    closed = np.cumsum(np.asarray(traj["terms"].progress), axis=1, dtype=np.float64)
+    closed = np.cumsum(np.asarray(progress), axis=1, dtype=np.float64)
     best = np.maximum.accumulate(np.maximum(closed, 0.0), axis=1)
-    previous = np.concatenate([np.zeros_like(best[:, :1]), best[:, :-1]], axis=1)
+    step_m = max(float(min_gain_m), 1e-6)
+    milestones = np.floor(best / step_m)
+    previous = np.concatenate([np.zeros_like(milestones[:, :1]), milestones[:, :-1]], axis=1)
     dt = np.broadcast_to(np.asarray(traj["dt_s"], dtype=np.float64), closed.shape[:2])
     elapsed = np.cumsum(dt, axis=1)[..., None]
-    last_gain = np.maximum.accumulate(np.where(best > previous, elapsed, 0.0), axis=1)
+    last_gain = np.maximum.accumulate(np.where(milestones > previous, elapsed, 0.0), axis=1)
     return np.any(elapsed - last_gain > limit_s, axis=1)
 
 
@@ -243,15 +256,22 @@ def _outcome_metrics(final, traj, n_worlds: int, n_blue: int) -> dict:
         completed = np.asarray(final.mission.completed)
         recovered = np.asarray(final.mission.recovered) | np.asarray(final.resource.diverted)
         alive = np.asarray(final.alive)
-        successful_survival = float(((completed | recovered) & alive).mean())
+        # Never fold safe diversion/recovery into survival_rate: primary mission
+        # completion while alive is ordinary survival; recovery_rate tracks both.
+        successful_survival = float((completed & alive).mean())
+        recovery_survival = float(((completed | recovered) & alive).mean())
     else:
         successful_survival = primary
+        recovery_survival = primary + diverted
+    timed_out_mask = out == resource_mod.OUTCOME_TIMEOUT
+    stalled = timed_out_mask & _stalled_flights(traj)
     result = {
         "survival_rate": successful_survival,
         "objective_rate": share(resource_mod.OUTCOME_PRIMARY),
         "diversion_rate": diverted,
-        "recovery_rate": successful_survival if mission else primary + diverted,
+        "recovery_rate": recovery_survival,
         "timeout_rate": share(resource_mod.OUTCOME_TIMEOUT),
+        "stalled_timeout_rate": float(stalled.mean()),
         "fuel_loss_rate": share(resource_mod.OUTCOME_FUEL),
         "shootdown_rate": share(resource_mod.OUTCOME_SHOTDOWN),
         "terrain_rate": share(resource_mod.OUTCOME_TERRAIN),
@@ -274,18 +294,23 @@ def _outcome_metrics(final, traj, n_worlds: int, n_blue: int) -> dict:
     return result
 
 
-def _physics_mission_diagnostics(final, traj, n_worlds: int, n_blue: int) -> dict:
+def _physics_mission_diagnostics(
+    final, traj, n_worlds: int, n_blue: int, *, live: np.ndarray | None = None
+) -> dict:
     """Additional measurements for opt-in mission/weather/urban evaluation."""
     if not _is_mission(final, traj):
         return {}
     n = max(n_worlds * n_blue, 1)
+    if live is None:
+        live = _live_mask(traj, final)
+    live_sum = max(float(live.sum()), 1.0)
     outcome = np.asarray(traj["outcome"])
     terminal = outcome != resource_mod.OUTCOME_ONGOING
     first = np.argmax(terminal, axis=1) + 1
     first = np.where(terminal.any(axis=1), first, terminal.shape[1])
     dt_s = float(np.asarray(traj["dt_s"]).reshape(-1)[0])
     ground = np.asarray(traj["ground_velocity"])
-    route_length = dt_s * np.linalg.norm(ground, axis=-1).sum(axis=1)
+    route_length = dt_s * (np.linalg.norm(ground, axis=-1) * live).sum(axis=1)
     initial_fuel = np.asarray(final.resource.initial_fuel)
     fuel_used = initial_fuel - np.asarray(final.air.fuel)
     requested = np.asarray(traj["action_requested"])
@@ -301,13 +326,13 @@ def _physics_mission_diagnostics(final, traj, n_worlds: int, n_blue: int) -> dic
         "fuel_used_kg": float(fuel_used.sum() / n),
         "stall_envelope_rate": float(np.any((stall + ceiling) > 0, axis=1).sum() / n),
         "max_gust_mps": float(gust.max(initial=0.0)),
-        "cbf_intervention_rate": float((correction > 1e-6).mean()),
-        "cbf_correction_mean": float(correction.mean()),
-        "cbf_terrain_reason_rate": float(((reasons & 1) != 0).mean()),
-        "cbf_urban_reason_rate": float(((reasons & 2) != 0).mean()),
-        "cbf_threat_reason_rate": float(((reasons & 4) != 0).mean()),
-        "cbf_bounds_reason_rate": float(((reasons & 8) != 0).mean()),
-        "cbf_authority_exceedance_rate": float(((reasons & 16) != 0).mean()),
+        "cbf_intervention_rate": float(((correction > 1e-6) * live).sum() / live_sum),
+        "cbf_correction_mean": float((correction * live).sum() / live_sum),
+        "cbf_terrain_reason_rate": float((((reasons & 1) != 0) * live).sum() / live_sum),
+        "cbf_urban_reason_rate": float((((reasons & 2) != 0) * live).sum() / live_sum),
+        "cbf_threat_reason_rate": float((((reasons & 4) != 0) * live).sum() / live_sum),
+        "cbf_bounds_reason_rate": float((((reasons & 8) != 0) * live).sum() / live_sum),
+        "cbf_authority_exceedance_rate": float((((reasons & 16) != 0) * live).sum() / live_sum),
     }
 
 
@@ -337,10 +362,11 @@ def rollout_metrics(final, traj, n_worlds: int, n_blue: int) -> dict:
     return {
         **outcome,
         **resource,
-        **_physics_mission_diagnostics(final, traj, n_worlds, n_blue),
+        **_physics_mission_diagnostics(final, traj, n_worlds, n_blue, live=live),
         **_exposure_metrics(traj, final, n_worlds, n_blue, live=live),
         "mean_lock": float((np.asarray(traj["terms"].lock_level) * live).sum() / live_sum),
-        "mean_min_agl": float(alt_agl.min(axis=0).mean()),
+        # alt_agl has shape (W, S, B); reduce over time (axis=1) per flight, not worlds.
+        "mean_min_agl": float(alt_agl.min(axis=1).mean()),
         "mean_agl_live": float((alt_agl * live).sum() / live_sum),
         # death-cause breakdown. Without this a falling shootdown rate reads as
         # progress even when the policy has merely swapped being shot down for
@@ -465,9 +491,11 @@ def _get_eval_fn(env: NaigosEnv, *, use_cbf: bool, policy_family, policy_version
             afilter = make_policy_filter(CBFConfig(), env.cfg, urban_surface=env.urban_surface)
 
         @jax.jit
-        def fn(actor_params, keys):
+        def fn(actor_params, keys, red_scales):
             pol = greedy_policy(actor_params, env.cfg, family=policy_family, version=policy_version)
-            out = jax.vmap(lambda k: env.rollout(k, pol, action_filter=afilter, record=record))(keys)
+            out = jax.vmap(
+                lambda k: env.rollout(k, pol, action_filter=afilter, record=record, red_scales=red_scales)
+            )(keys)
             return out if record else _metrics_only(out, env.cfg)
 
         cache[cache_key] = fn
@@ -487,10 +515,12 @@ def _get_route_eval_fn(env: NaigosEnv, *, use_cbf: bool, policy_family, policy_v
             afilter = make_policy_filter(CBFConfig(), env.cfg, urban_surface=env.urban_surface)
 
         @jax.jit
-        def fn(actor_params, keys, routes):
+        def fn(actor_params, keys, routes, red_scales):
             pol = greedy_policy(actor_params, env.cfg, family=policy_family, version=policy_version)
             out = jax.vmap(
-                lambda k, r: env.rollout(k, pol, action_filter=afilter, route=r, record=record)
+                lambda k, r: env.rollout(
+                    k, pol, action_filter=afilter, route=r, record=record, red_scales=red_scales
+                )
             )(keys, routes)
             return out if record else _metrics_only(out, env.cfg)
 
@@ -505,6 +535,7 @@ def evaluate(
     key,
     use_cbf: bool = False,
     *,
+    red_scales=None,
     policy_family: policies.PolicyFamily | str = policies.DEFAULT_POLICY_FAMILY,
     policy_version: str = policies.DEFAULT_POLICY_VERSION,
     recording: trec.RecordingConfig | None = None,
@@ -515,14 +546,17 @@ def evaluate(
 ) -> dict:
     """Deterministic evaluation over full-length episodes.
 
+    `red_scales`, when supplied, overrides `env.cfg`'s static curriculum levels
+    so in-training evaluations track the live curriculum level without retracing.
     `recording` (opt-in) also writes the rollouts as one trajectory dataset; the
     returned metrics are the same either way.
     """
     record = trec.is_recording(recording)
+    scales = red_scales_from_cfg(env.cfg) if red_scales is None else red_scales
     eval_fn = _get_eval_fn(
         env, use_cbf=use_cbf, policy_family=policy_family, policy_version=policy_version, record=record
     )
-    final, traj = eval_fn(actor_params, jax.random.split(key, n_worlds))
+    final, traj = eval_fn(actor_params, jax.random.split(key, n_worlds), scales)
     if record:
         from .cbf import CBFConfig
 
@@ -756,6 +790,7 @@ def evaluate_route_bank(
     policy,
     *,
     use_cbf: bool = False,
+    red_scales=None,
     training_seeds=(),
     splits: tuple[str, ...] = ("heldout", "train_geometry"),
     recording: trec.RecordingConfig | None = None,
@@ -778,6 +813,7 @@ def evaluate_route_bank(
     assert_route_bank_disjoint(training_seeds, rows_all)
     rows = [r for r in rows_all if r.split in splits]
     keys, routes = _route_bank_inputs(rows)
+    scales = red_scales_from_cfg(env.cfg) if red_scales is None else red_scales
     record = trec.is_recording(recording)
     if record and record_policy is None:
         raise trec.RecordingError("recording the route bank needs record_policy")
@@ -789,20 +825,20 @@ def evaluate_route_bank(
             policy_version=policy._policy_version,
             record=record,
         )
-        final, traj = route_fn(policy._actor_params, keys, routes)
+        final, traj = route_fn(policy._actor_params, keys, routes, scales)
     else:
         afilter = None
         if use_cbf:
             from .cbf import CBFConfig, make_policy_filter
 
             afilter = make_policy_filter(CBFConfig(), env.cfg, urban_surface=env.urban_surface)
-        def run_fn(ks, rs):
+        def run_fn(ks, rs, sc):
             out = jax.vmap(
-                lambda k, r: env.rollout(k, policy, action_filter=afilter, route=r, record=record)
+                lambda k, r: env.rollout(k, policy, action_filter=afilter, route=r, record=record, red_scales=sc)
             )(ks, rs)
             return out if record else _metrics_only(out, env.cfg)
 
-        final, traj = jax.jit(run_fn)(keys, routes)
+        final, traj = jax.jit(run_fn)(keys, routes, scales)
     final, traj = jax.device_get((final, traj))
     if record:
         evidence = traj.pop("evidence")
@@ -1190,14 +1226,16 @@ def _run(
         wall_offset = float(rec.get("wall_s") or 0.0)
 
     cfg = red_cur.apply(env_cfg, level)
+    current_red_scales = red_scales_from_cfg(cfg)
     env = NaigosEnv(
         cfg, hmap=hmap, urban_obstacles=urban_obstacles,
         env_origin_utm_m=env_origin_utm_m,
     )
-    # Two difficulty controls: survival rate sets how strong the opponents are, and
-    # shootdown rate sets the reward weights. Fewer shootdowns raise the efficiency
-    # costs even if the losses just moved to crashes.
-    weights, sw, ew = rew_cur.weights_for(base_w, shootdown_rate)
+    loss_rate = max(shootdown_rate, 1.0 - survival_rate)
+    objective_rate = survival_rate
+    weights, sw, ew = rew_cur.weights_for(
+        base_w, shootdown_rate, loss_rate=loss_rate, objective_rate=objective_rate
+    )
 
     # `k_init` is derived from the seed the same way on a fresh run and on a
     # resume, so the learner a resume grafts onto is structurally the learner the
@@ -1221,8 +1259,11 @@ def _run(
             route_log["evaluations"] = [e for e in old.get("evaluations", []) if e["iter"] <= start_iter]
 
     def route_eval_row(it: int, phase: str, policy_name: str, policy) -> dict:
-        res = evaluate_route_bank(env, policy, use_cbf=train_cfg.use_cbf and policy_name == "learner",
-                                  training_seeds=[train_cfg.seed])
+        res = evaluate_route_bank(
+            env, policy, use_cbf=train_cfg.use_cbf and policy_name == "learner",
+            red_scales=current_red_scales,
+            training_seeds=[train_cfg.seed],
+        )
         row = {"iter": it, "phase": phase, "policy": policy_name, "red_level": level, **res}
         if train_cfg.route_eval_context is not None:
             row["context"] = dict(train_cfg.route_eval_context)
@@ -1359,14 +1400,39 @@ def _run(
             ev = evaluate(
                 env, learner.actor.params, train_cfg.eval_worlds, k_eval,
                 train_cfg.use_cbf,
+                red_scales=current_red_scales,
                 policy_family=ppo_cfg.policy_family,
                 policy_version=ppo_cfg.policy_version,
             )
-            # R and cost come from the training flights. Survival and shootdown rates come
-            # from separate evaluation flights that use the policy's best action (greedy). If
-            # the safety filter is on, those rates include its help.
-            shootdown_rate = ev["shootdown_rate"]
-            survival_rate = ev["survival_rate"]
+            # Drive both curricula from the standalone (unfiltered) policy so an
+            # evaluation-time CBF crutch cannot falsely promote an unsafe policy.
+            if train_cfg.use_cbf:
+                ev_cur = evaluate(
+                    env, learner.actor.params, train_cfg.eval_worlds, k_eval,
+                    use_cbf=False,
+                    red_scales=current_red_scales,
+                    policy_family=ppo_cfg.policy_family,
+                    policy_version=ppo_cfg.policy_version,
+                )
+                ev = {
+                    **ev,
+                    "standalone_survival_rate": ev_cur["survival_rate"],
+                    "standalone_objective_rate": ev_cur["objective_rate"],
+                    "standalone_shootdown_rate": ev_cur["shootdown_rate"],
+                }
+            else:
+                ev_cur = ev
+            shootdown_rate = ev_cur["shootdown_rate"]
+            survival_rate = ev_cur["survival_rate"]
+            objective_rate = ev_cur["objective_rate"]
+            loss_rate = min(
+                1.0,
+                ev_cur.get("shootdown_rate", 0.0)
+                + ev_cur.get("terrain_rate", 0.0)
+                + ev_cur.get("bounds_rate", 0.0)
+                + ev_cur.get("fuel_loss_rate", 0.0)
+                + ev_cur.get("building_collision_rate", 0.0),
+            )
             if route_log is not None:
                 # reported, never fed back: the curricula stay on the training
                 # distribution's rates above
@@ -1515,19 +1581,20 @@ def _run(
                 if plateau_hit:
                     print(f"[plateau {it:4d}] {plateau_hit}; the next iteration is the last")
 
-            weights, sw, ew = rew_cur.weights_for(base_w, shootdown_rate)
+            weights, sw, ew = rew_cur.weights_for(
+                base_w, shootdown_rate, loss_rate=loss_rate, objective_rate=objective_rate
+            )
             if new_level != level:
                 level = new_level
                 # The red curriculum's annealed knobs are traced EnvState, not
                 # EnvConfig fields `env` closes over (next-steps.md G-4), so a
-                # promotion needs a fresh rollout at the new level -- in-flight
-                # episodes are discarded on purpose, the same as before G-4,
-                # because continuing one mid-episode at a different threat
-                # difficulty is not a level either side of the splice was ever
-                # evaluated at -- but neither `env` nor `train_step` needs
-                # rebuilding for this alone.
-                red_scales = red_scales_from_cfg(red_cur.apply(env_cfg, level))
-                rollout = fresh_rollout(env, it, red_scales)
+                # promotion updates both the rollout and `current_red_scales` (used
+                # by evaluate() and evaluate_route_bank()) without retracing.
+                # Reset CMDP accumulators so easy-level episodes cannot shield
+                # losses at the new difficulty level.
+                current_red_scales = red_scales_from_cfg(red_cur.apply(env_cfg, level))
+                rollout = fresh_rollout(env, it, current_red_scales)
+                learner = reset_cost_accum(learner, decay=0.0)
                 if recorder is not None:
                     recorder.begin_segment(level, "curriculum-promotion")
             # Reward weights are passed as a traced array into `train_step`, so

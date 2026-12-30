@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import csv
 import io
+import math
 import re
 from typing import Any
 
@@ -63,7 +64,8 @@ def _rows(art: cache.Artifact) -> list[dict[str, str]]:
 
 def _f(value: str | None) -> float | None:
     try:
-        return float(value)  # type: ignore[arg-type]
+        number = float(value)  # type: ignore[arg-type]
+        return number if math.isfinite(number) else None
     except (TypeError, ValueError):
         return None
 

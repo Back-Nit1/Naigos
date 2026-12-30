@@ -230,20 +230,44 @@ def derive_behavior_labels(
             return 0
         actions = np.stack([row["action"] for row in episode_rows])
         ego = np.stack([row["ego"] for row in episode_rows])
-        reached = np.stack([row["reached"] for row in episode_rows])
-        n_agents = actions.shape[1]
+        alive = np.stack([row["alive"] for row in episode_rows]).astype(bool)
+        reached = np.stack([row["reached"] for row in episode_rows]).astype(bool)
+        n_steps, n_agents = alive.shape
         made = 0
         for agent in range(n_agents):
             if successful_only and not bool(np.any(reached[:, agent])):
                 continue
-            for anchor in range(HISTORY_STEPS - 1, len(episode_rows) - horizon, stride):
+            # Post-termination steps are frozen (either dead or already reached on an earlier
+            # step). Find the last step index where the agent was still active during the step:
+            # step t is active iff on all steps < t the agent remained alive and not yet reached.
+            ended = (~alive[:, agent]) | reached[:, agent]
+            if np.any(ended):
+                first_end = int(np.argmax(ended))
+                active_len = first_end + 1
+            else:
+                active_len = n_steps
+            for anchor in range(HISTORY_STEPS - 1, active_len - horizon, stride):
+                # Require the entire causal history and future horizon to be pre-termination active
+                # (the endpoint step itself may be the arrival transition, never a post-termination pad).
+                if not bool(np.all(alive[anchor - HISTORY_STEPS + 1:anchor + horizon, agent])):
+                    continue
+                if bool(np.any(reached[anchor - HISTORY_STEPS + 1:anchor + horizon, agent])):
+                    continue
                 future = actions[anchor + 1:anchor + 1 + horizon, agent]
                 mean_bank = float(np.mean(future[:, 0]))
                 lateral = 0 if mean_bank > 0.15 else (2 if mean_bank < -0.15 else 1)
                 endpoint = ego[anchor + horizon, agent]
                 agl_m = float(endpoint[2]) * 5_000.0
                 amsl_m = float(endpoint[1]) * ceiling_m
-                altitude = int(np.argmin([abs(agl_m - 200.0), abs(agl_m - 1_000.0), abs(amsl_m - 4_000.0)]))
+                ground_m = amsl_m - agl_m
+                # High-altitude AMSL band must stay strictly above the mid-AGL band on high terrain
+                # so low-AGL terrain-masking over 3.5-4.4 km mountains is never mislabeled as high transit.
+                high_band_agl = max(4_000.0 - ground_m, 1_800.0)
+                altitude = int(np.argmin([
+                    abs(agl_m - 200.0),
+                    abs(agl_m - 1_000.0),
+                    abs(agl_m - high_band_agl),
+                ]))
                 rows.append({
                     "content_sha256": content,
                     "episode_id": int(episode_rows[anchor]["episode"]),
@@ -271,7 +295,8 @@ def derive_behavior_labels(
         for chunk in reader.iter_chunks():
             for i in range(len(chunk["episode/id"])):
                 episode = int(chunk["episode/id"][i])
-                if current is not None and episode != current:
+                is_reset = bool(chunk["status/reset"][i])
+                if episode_rows and (episode != current or is_reset):
                     count += label_episode(content, episode_rows, ceiling_m)
                     episode_rows = []
                 current = episode
@@ -280,6 +305,7 @@ def derive_behavior_labels(
                     "step": int(chunk["step/index"][i]),
                     "action": np.asarray(chunk["action/executed"][i]),
                     "ego": np.asarray(chunk["observation/ego"][i]),
+                    "alive": np.asarray(chunk["status/alive"][i]),
                     "reached": np.asarray(chunk["status/reached"][i]),
                 })
         count += label_episode(content, episode_rows, ceiling_m)

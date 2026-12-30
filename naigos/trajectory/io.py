@@ -106,7 +106,16 @@ def _invalid_constant(value: str) -> None:
     raise IntegrityError(f"non-finite JSON constant {value!r}")
 
 
+def _require_local_artifact(path: Path) -> None:
+    # A dataset is self-contained, including the directory used on resume.
+    if path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction()):
+        raise IntegrityError(f'linked dataset artifact: {path}')
+
+
 def _read_json(path: Path) -> dict[str, Any]:
+    _require_local_artifact(path)
+    if not path.is_file():
+        raise IntegrityError(f"expected a regular JSON file: {path}")
     try:
         value = json.loads(
             path.read_text(encoding="utf-8"),
@@ -213,6 +222,7 @@ def _validate_file_record(record: Mapping[str, Any], path: Path, expected_relati
         raise IntegrityError(f"{where}: bytes must be a non-negative integer")
     if not isinstance(record["sha256"], str) or not _SHA256_RE.fullmatch(record["sha256"]):
         raise IntegrityError(f"{where}: sha256 must be 64 lower-case hex characters")
+    _require_local_artifact(path)
     if not path.is_file():
         raise IntegrityError(f"{where}: missing file {path}")
     actual_bytes = path.stat().st_size
@@ -583,7 +593,8 @@ def _chunk_descriptor(index: int, records: int, path: Path) -> dict[str, Any]:
 def _validate_chunk_descriptor(data: Mapping[str, Any], expected_index: int) -> None:
     _exact_keys(data, {"index", "file", "records", "bytes", "sha256"}, f"chunk {expected_index}")
     expected_file = f"{CHUNKS_DIR}/{expected_index:08d}.npz"
-    if data["index"] != expected_index or data["file"] != expected_file:
+    index = data["index"]
+    if type(index) is not int or index != expected_index or data["file"] != expected_file:
         raise IntegrityError(
             f"chunk descriptor {expected_index}: expected index/file {expected_index}/{expected_file}, "
             f"found {data.get('index')!r}/{data.get('file')!r}"
@@ -597,6 +608,7 @@ def _validate_chunk_descriptor(data: Mapping[str, Any], expected_index: int) -> 
 
 def _load_chunk(root: Path, schema: TrajectorySchema, descriptor: Mapping[str, Any]) -> dict[str, np.ndarray]:
     index = descriptor["index"]
+    _require_local_artifact(root / CHUNKS_DIR)
     path = root / descriptor["file"]
     _validate_file_record(
         {"file": descriptor["file"], "bytes": descriptor["bytes"], "sha256": descriptor["sha256"]},
@@ -608,6 +620,8 @@ def _load_chunk(root: Path, schema: TrajectorySchema, descriptor: Mapping[str, A
         with np.load(path, allow_pickle=False) as archive:
             if len(archive.files) != len(set(archive.files)):
                 raise IntegrityError(f"chunk {index}: duplicate NPZ members")
+            if set(archive.files) != set(schema.field_map):
+                raise IntegrityError(f'chunk {index}: NPZ members differ from schema')
             arrays = {name: archive[name] for name in archive.files}
     except IntegrityError:
         raise
@@ -626,6 +640,7 @@ def _load_chunk(root: Path, schema: TrajectorySchema, descriptor: Mapping[str, A
 
 def _scan_chunks(root: Path) -> tuple[list[dict[str, Any]], tuple[str, ...]]:
     chunks_dir = root / CHUNKS_DIR
+    _require_local_artifact(chunks_dir)
     if not chunks_dir.is_dir():
         return [], (f"{CHUNKS_DIR}/ directory is absent",)
     descriptors: list[dict[str, Any]] = []
@@ -829,6 +844,7 @@ class TrajectoryWriter:
         index = self._next_index
         sequence = _advance_sequence(self._sequence, values, where=f"chunk {index}")
         chunks_dir = self.root / CHUNKS_DIR
+        _require_local_artifact(chunks_dir)
         payload_path = chunks_dir / f"{index:08d}.npz"
         descriptor_path = chunks_dir / f"{index:08d}.json"
         if payload_path.exists() or descriptor_path.exists():

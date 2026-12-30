@@ -82,6 +82,14 @@ class EnvState(NamedTuple):
     # vehicle-weather environment identity is selected.
     weather: weather_mod.WeatherState
     mission: mission_mod.MissionState
+    # Spawn coordinates for fuel-exhaustion RTB rerouting, monotonic high-water
+    # mark distance (prevents yo-yo progress farming), latched RTB/timeout flags,
+    # and consecutive no-progress seconds for optional stall timeouts.
+    start_pos: jax.Array  # (B, 3)
+    best_dist: jax.Array  # (B,)
+    fuel_rtb: jax.Array  # (B,) bool
+    no_progress_s: jax.Array  # (B,) float32
+    timed_out: jax.Array  # (B,) bool
 
 
 class RewardTerms(NamedTuple):
@@ -105,6 +113,7 @@ class RewardTerms(NamedTuple):
     building_collision: jax.Array  # (B,) evidence-grade structure impact
     low_agl_dive: jax.Array = 0.0  # (B,) low-altitude steep-dive CFIT risk
     step: jax.Array = 0.0  # (B,) step index, for gamma-compensated terminal loss
+    fuel_rtb: jax.Array = 0.0  # (B,) 1 while out-of-fuel RTB reward freeze is active
 
 
 class NaigosEnv:
@@ -240,11 +249,13 @@ class NaigosEnv:
         mission = mission_mod.initial_state(
             cfg.mission, key, start, objective, resource.diversion_pos,
             resource.diversion_active, cfg.dt,
+            hmap=hmap, terrain_cfg=cfg.terrain, bounds=bounds,
         )
         if cfg.mission.enabled:
             objective = mission_mod.current_target(mission)
             to_obj = objective - start
 
+        init_dist = jnp.linalg.norm(to_obj[:, :2], axis=-1)
         state = EnvState(
             air=air,
             threats=tstate,
@@ -253,7 +264,7 @@ class NaigosEnv:
             alive=jnp.ones((B,), dtype=bool),
             reached=jnp.zeros((B,), dtype=bool),
             objective=objective,
-            prev_dist=jnp.linalg.norm(to_obj[:, :2], axis=-1),
+            prev_dist=init_dist,
             hmap=hmap,
             bounds=bounds,
             t=jnp.int32(0),
@@ -263,6 +274,11 @@ class NaigosEnv:
             resource=resource,
             weather=weather,
             mission=mission,
+            start_pos=start,
+            best_dist=init_dist,
+            fuel_rtb=jnp.zeros((B,), dtype=bool),
+            no_progress_s=jnp.zeros((B,), dtype=jnp.float32),
+            timed_out=jnp.zeros((B,), dtype=bool),
         )
         return state, self.observe(state)
 
@@ -373,6 +389,13 @@ class NaigosEnv:
             return 0.0, self.cfg.terrain.extent_x, 0.0, self.cfg.terrain.extent_y
         return bounds[0], bounds[1], bounds[2], bounds[3]
 
+    def _live_mask(self, state: EnvState) -> jax.Array:
+        """(B,) bool: aircraft actively flying (exact complement of frozen)."""
+        live = state.alive & ~state.reached & ~state.resource.diverted & ~state.timed_out
+        if self.cfg.mission.enabled:
+            live = live & ~state.mission.completed & ~state.mission.recovered & ~state.mission.failed
+        return live
+
     # -------------------------------------------------------------- observe --
     def _geometry(self, state: EnvState):
         cfg = self.cfg
@@ -390,8 +413,8 @@ class NaigosEnv:
         )
         if cfg.weather.enabled:
             det["pd"] = det["pd"] * state.weather.sensing_attenuation[None, :]
-        # a dead or arrived aircraft stops generating returns
-        live = (state.alive & ~state.reached & ~state.resource.diverted).astype(jnp.float32)
+        # a dead, arrived, diverted, or timed-out aircraft stops generating returns
+        live = self._live_mask(state).astype(jnp.float32)
         det["pd"] = det["pd"] * live[None, :]
         return tparams, det
 
@@ -427,7 +450,7 @@ class NaigosEnv:
         cfg = self.cfg
         pd = det["pd"]
         if apply_live_mask:
-            live = (state.alive & ~state.reached & ~state.resource.diverted).astype(jnp.float32)
+            live = self._live_mask(state).astype(jnp.float32)
             pd = pd * live[None, :]
         ob = obs_mod.build(
             cfg,
@@ -479,9 +502,8 @@ class NaigosEnv:
         dt = cfg.dt
         key, k_kill, k_red = jax.random.split(state.key, 3)
 
-        frozen = (~state.alive) | state.reached | state.resource.diverted
-        if cfg.mission.enabled:
-            frozen = frozen | state.mission.completed | state.mission.recovered | state.mission.failed
+        live_mask = self._live_mask(state)
+        frozen = ~live_mask
         fuel_before = state.air.fuel
 
         # sub-step the airframe: the decision rate (dt) is coarser than the rate
@@ -547,7 +569,6 @@ class NaigosEnv:
         )
 
         # --- red team moves, using the picture it had at the start of the step -
-        live_mask = state.alive & ~state.reached & ~state.resource.diverted
         psi_cmd, speed_cmd = self.red_policy(
             k_red, cfg, state.threats, state.air.pos, af_mod.velocity(state.air),
             live_mask,
@@ -606,7 +627,12 @@ class NaigosEnv:
             terrain_hit = terrain_hit & ~frozen
             building_hit = building_hit & ~frozen
         ceiling_hit = (air.pos[:, 2] >= cfg.airframe.ceiling - 1e-3) & ~frozen
-        stall = (air.speed <= cfg.airframe.v_stall + 1e-3) & ~frozen
+        if cfg.weather.enabled:
+            rho_eff = jnp.clip(weather.density_ratio, 0.35, 1.25)
+            stall_floor = cfg.airframe.v_stall / jnp.maximum(jnp.sqrt(rho_eff), 0.5)
+        else:
+            stall_floor = cfg.airframe.v_stall
+        stall = (air.speed <= stall_floor + 1e-3) & ~frozen
         # out of bounds means out of THIS world's play area, not off the DEM grid
         x0, x1, y0, y1 = self._box(state.bounds)
         oob = (
@@ -617,8 +643,15 @@ class NaigosEnv:
         ) & ~frozen
         if cfg.resource.enabled:
             dry = (fuel_before > 0.0) & (air.fuel <= 0.0) & ~frozen
+            fuel_rtb_trigger = jnp.zeros((cfg.n_blue,), dtype=bool)
+            fuel_rtb_next = state.fuel_rtb
         else:
-            dry = (air.fuel <= 0.0) & ~frozen
+            # Non-L1 mode: latch RTB flag on fuel exhaustion (rerouting to start
+            # with a temporary reward freeze via terms.fuel_rtb) instead of firing
+            # repeated out_of_fuel penalties while the aircraft stays alive.
+            fuel_rtb_trigger = (~state.fuel_rtb) & (air.fuel <= 0.0) & ~frozen
+            fuel_rtb_next = state.fuel_rtb | fuel_rtb_trigger
+            dry = jnp.zeros((cfg.n_blue,), dtype=bool)
 
         # Soft boundary ramp. The terminal bounds penalty is a cliff with no
         # gradient: by the time it fires the aircraft is already gone, so the
@@ -633,17 +666,18 @@ class NaigosEnv:
         edge = jnp.clip(1.0 - jnp.minimum(dx_edge, dy_edge) / margin, 0.0, 1.0)
 
         dist = jnp.linalg.norm((state.objective - air.pos)[:, :2], axis=-1)
+        # Simultaneous physical loss (or RTB return to spawn) is never a valid
+        # primary objective arrival in either baseline-v0 or L1.
         arrive = (
             (dist <= cfg.objective_radius)
-            & state.alive
-            & ~state.reached
-            & ~state.resource.diverted
+            & live_mask
+            & ~fuel_rtb_next
+            & ~shot
+            & ~terrain_hit
+            & ~building_hit
+            & ~oob
+            & ~dry
         )
-        if cfg.resource.enabled:
-            # A simultaneous physical loss is not a successful recovery. Keep
-            # the legacy ordering untouched, but make L1's exclusive outcome
-            # labels agree with the reached/diverted state flags.
-            arrive = arrive & ~shot & ~terrain_hit & ~building_hit & ~oob & ~dry
 
         if cfg.resource.enabled:
             gate_dist = jnp.linalg.norm(
@@ -654,10 +688,10 @@ class NaigosEnv:
                 axis=-1,
             )
             diverted_now = (at_gate & ~arrive & ~shot & ~terrain_hit & ~building_hit & ~oob & ~dry
-                             & state.alive & ~state.reached & ~state.resource.diverted)
+                             & live_mask)
             if cfg.mission.enabled and cfg.mission.family == "recovery":
                 diverted_now = (at_gate & ~shot & ~terrain_hit & ~building_hit & ~oob & ~dry
-                                 & state.alive & ~state.resource.diverted)
+                                 & live_mask)
         else:
             diverted_now = jnp.zeros((cfg.n_blue,), dtype=bool)
 
@@ -676,6 +710,33 @@ class NaigosEnv:
             alive = alive & ~dry
         reached = state.reached | arrive
 
+        # High-water-mark progress: only closing strictly inside `best_dist`
+        # earns positive progress, structurally preventing yo-yo farming.
+        hwm_gain = jnp.maximum(state.best_dist - dist, 0.0)
+        best_dist_after = jnp.minimum(state.best_dist, dist)
+
+        # Optional no-progress / stall timeout (opt-in via cfg.stall_timeout_s > 0).
+        min_step_gain = cfg.stall_min_progress_mps * dt
+        made_progress = hwm_gain >= min_step_gain
+        if cfg.mission.enabled and cfg.mission.family == "time_on_station":
+            made_progress = made_progress | (mission.dwell_s > state.mission.dwell_s)
+        no_progress_next = jnp.where(
+            frozen | fuel_rtb_next | made_progress | arrive | diverted_now,
+            0.0,
+            state.no_progress_s + dt,
+        )
+        if cfg.stall_timeout_s > 0.0:
+            stall_timeout = (
+                (no_progress_next >= cfg.stall_timeout_s)
+                & live_mask
+                & ~fuel_rtb_next
+                & alive
+                & ~reached
+                & ~(state.resource.diverted | diverted_now)
+            )
+        else:
+            stall_timeout = jnp.zeros((cfg.n_blue,), dtype=bool)
+
         vz = air.speed * jnp.sin(air.gamma)
         dive_rate = jnp.maximum(-vz, 0.0)
         clearance = jnp.maximum(alt_agl - cfg.airframe.floor_agl, 1.0)
@@ -691,9 +752,9 @@ class NaigosEnv:
         )
 
         terms = RewardTerms(
-            # Metres gained toward the objective this step (negative if moving away). A
-            # detour scores badly now even if it pays off later.
-            progress=jnp.where(frozen, 0.0, state.prev_dist - dist),
+            # Metres of new closest approach gained toward the active target
+            # (high-water-mark; retreating and re-approaching earns 0).
+            progress=jnp.where(frozen | fuel_rtb_next, 0.0, hwm_gain),
             exposure=jnp.max(pd, axis=0),
             lock_level=jnp.max(lock, axis=0) * live,
             # summed over threats (overlapping envelopes cost more), clipped
@@ -712,19 +773,39 @@ class NaigosEnv:
             building_collision=building_hit.astype(jnp.float32),
             low_agl_dive=low_agl_dive,
             step=jnp.full((cfg.n_blue,), state.t, dtype=jnp.float32),
+            fuel_rtb=jnp.where(frozen, 0.0, fuel_rtb_next.astype(jnp.float32)),
         )
 
         t = state.t + 1
         diverted = state.resource.diverted | diverted_now
-        timeout = ((jnp.full((cfg.n_blue,), t >= cfg.max_steps) | mission_timeout)
-                   & alive & ~reached & ~diverted)
+        timeout = (
+            (jnp.full((cfg.n_blue,), t >= cfg.max_steps) | mission_timeout | stall_timeout)
+            & alive
+            & ~reached
+            & ~diverted
+            & ~state.timed_out
+        )
+        timed_out = state.timed_out | timeout
         outcome = resource_mod.outcome_update(
             state.resource.outcome, arrive, diverted_now, shot, terrain_hit, building_hit, oob,
             dry if cfg.resource.enabled else jnp.zeros_like(dry), timeout,
         )
         rstate = state.resource._replace(diverted=diverted, outcome=outcome)
         objective = mission_mod.current_target(mission) if cfg.mission.enabled else state.objective
+        if not cfg.resource.enabled:
+            objective = jnp.where(fuel_rtb_next[:, None], state.start_pos, objective)
         next_dist = jnp.linalg.norm((objective - air.pos)[:, :2], axis=-1)
+        stage_changed = (
+            (mission.current_stage != state.mission.current_stage)
+            if cfg.mission.enabled
+            else jnp.zeros((cfg.n_blue,), dtype=bool)
+        )
+        reset_hwm = stage_changed | fuel_rtb_trigger
+        best_dist_next = jnp.where(
+            frozen,
+            state.best_dist,
+            jnp.where(reset_hwm, next_dist, best_dist_after),
+        )
         new_state = EnvState(
             air=air,
             threats=tstate,
@@ -743,9 +824,14 @@ class NaigosEnv:
             resource=rstate,
             weather=weather,
             mission=mission,
+            start_pos=state.start_pos,
+            best_dist=best_dist_next,
+            fuel_rtb=fuel_rtb_next,
+            no_progress_s=no_progress_next,
+            timed_out=timed_out,
         )
 
-        agent_done = (~alive) | reached | diverted
+        agent_done = (~alive) | reached | diverted | timed_out
         if cfg.mission.enabled:
             agent_done = agent_done | mission.failed | mission.completed | mission.recovered
         episode_done = jnp.all(agent_done) | (t >= cfg.max_steps)
@@ -785,6 +871,9 @@ class NaigosEnv:
             "step_index_before": state.t,
             "mission_stage_before": state.mission.current_stage,
             "mission_dwell_before": state.mission.dwell_s,
+            "fuel_rtb": fuel_rtb_next,
+            "stall_timeout": stall_timeout,
+            "no_progress_s": no_progress_next,
         }
         return new_state, terms, episode_done, info, tparams, det, air_vel
 
@@ -900,7 +989,14 @@ class NaigosEnv:
         fresh_mission = mission_mod.initial_state(
             cfg.mission, key, start, objective, fresh_resource.diversion_pos,
             fresh_resource.diversion_active, cfg.dt,
+            hmap=state.hmap, terrain_cfg=cfg.terrain, bounds=state.bounds,
         )
+        if cfg.mission.enabled:
+            # Shift deadline relative to the current episode step so respawned
+            # aircraft receive a full mission window rather than instantly timing out.
+            fresh_mission = fresh_mission._replace(
+                deadline_step=fresh_mission.deadline_step + state.t
+            )
         m = mask[:, None]
         air = jax.tree.map(
             lambda fresh, old: jnp.where(_bcast(mask, fresh), fresh, old),
@@ -940,13 +1036,19 @@ class NaigosEnv:
             objective = mission_mod.current_target(mission)
             to_obj = objective - start
         clear = ~mask[None, :]
+        fresh_dist = jnp.linalg.norm(to_obj[:, :2], axis=-1)
         return state._replace(
             air=air,
             resource=resource,
             weather=weather,
             mission=mission,
             objective=jnp.where(m, objective, state.objective),
-            prev_dist=jnp.where(mask, jnp.linalg.norm(to_obj[:, :2], axis=-1), state.prev_dist),
+            prev_dist=jnp.where(mask, fresh_dist, state.prev_dist),
+            start_pos=jnp.where(m, start, state.start_pos),
+            best_dist=jnp.where(mask, fresh_dist, state.best_dist),
+            fuel_rtb=state.fuel_rtb & ~mask,
+            no_progress_s=jnp.where(mask, 0.0, state.no_progress_s),
+            timed_out=state.timed_out & ~mask,
             alive=state.alive | mask,
             reached=state.reached & ~mask,
             lock=state.lock * clear,
@@ -1128,7 +1230,16 @@ class NaigosEnv:
             "mission_dwell_before_transition": info["mission_dwell_before"],
         }
 
-    def rollout(self, key, policy, n_steps: int | None = None, action_filter=None, route=None, record: bool = False):
+    def rollout(
+        self,
+        key,
+        policy,
+        n_steps: int | None = None,
+        action_filter=None,
+        route=None,
+        record: bool = False,
+        red_scales: RedScales | None = None,
+    ):
         """Scan a whole episode. `policy(obs, key) -> (n_blue, 3)`.
 
         `route`, if given, is a (2,) [bearing rad, family id] and the episode
@@ -1184,7 +1295,11 @@ class NaigosEnv:
                 return (state2, obs2, memory_next, k), out
 
             k0, k1 = jax.random.split(key)
-            state, obs = self.reset(k0) if route is None else self.reset_route(k0, route)
+            state, obs = (
+                self.reset(k0, red_scales=red_scales)
+                if route is None
+                else self.reset_route(k0, route, red_scales=red_scales)
+            )
             (final, _, _, _), traj = jax.lax.scan(
                 recurrent_body, (state, obs, initial_memory, k1), None,
                 length=n_steps,
@@ -1215,7 +1330,11 @@ class NaigosEnv:
             return (state2, obs2, k), out
 
         k0, k1 = jax.random.split(key)
-        state, obs = self.reset(k0) if route is None else self.reset_route(k0, route)
+        state, obs = (
+            self.reset(k0, red_scales=red_scales)
+            if route is None
+            else self.reset_route(k0, route, red_scales=red_scales)
+        )
         (final, _, _), traj = jax.lax.scan(body, (state, obs, k1), None, length=n_steps)
         return final, traj
 

@@ -106,13 +106,13 @@ def parse_utc(text: object) -> datetime | None:
 
 
 def validate_snapshot_id(value: object) -> str:
-    if not isinstance(value, str) or not SNAPSHOT_ID_RE.match(value):
+    if not isinstance(value, str) or not SNAPSHOT_ID_RE.fullmatch(value):
         raise LayoutError(f"invalid snapshot id {value!r}; expected s-<YYYYMMDD>-<12 hex>")
     return value
 
 
 def validate_candidate_id(value: object) -> str:
-    if not isinstance(value, str) or not CANDIDATE_ID_RE.match(value):
+    if not isinstance(value, str) or not CANDIDATE_ID_RE.fullmatch(value):
         raise LayoutError(
             f"invalid candidate id {value!r}; expected c-<YYYYMMDD>-<kind>-<12 hex> "
             f"with kind in {CANDIDATE_KINDS}"
@@ -121,7 +121,9 @@ def validate_candidate_id(value: object) -> str:
 
 
 def validate_key(value: object) -> str:
-    if not isinstance(value, str) or not KEY_RE.match(value) or ".." in value:
+    # Filenames encode the stage separator ":" as "__". Keep it out of stages.
+    if (not isinstance(value, str) or not KEY_RE.fullmatch(value)
+            or ".." in value or "__" in value.partition(":")[0]):
         raise LayoutError(f"invalid lease/job key {value!r}")
     return value
 
@@ -161,6 +163,11 @@ def sha256_file(path: str | os.PathLike, chunk: int = 1 << 20) -> str:
     return retry_nt_permission(_read)
 
 
+def _reject_link(path: Path) -> None:
+    if path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction()):
+        raise LayoutError(f"linked artifact {path}")
+
+
 def sha256_path(path: str | os.PathLike) -> str:
     """`sha256_file` for a file, `tree_digest`'s content hash for a directory.
 
@@ -169,6 +176,7 @@ def sha256_path(path: str | os.PathLike) -> str:
     fact, not something every caller should have to branch on.
     """
     path = Path(path)
+    _reject_link(path)
     return tree_digest(path)["sha256"] if path.is_dir() else sha256_file(path)
 
 
@@ -179,8 +187,10 @@ def tree_files(root: str | os.PathLike) -> list[str]:
     part of anything.
     """
     root = Path(root)
+    _reject_link(root)
     out = []
     for p in root.rglob("*"):
+        _reject_link(p)
         if p.is_file() and not p.name.endswith(".tmp") and ".tmp-" not in p.name:
             out.append(p.relative_to(root).as_posix())
     return sorted(out)
@@ -319,6 +329,7 @@ def write_once_json(path: str | os.PathLike, payload) -> None:
 def read_json(path: str | os.PathLike) -> dict | None:
     """A JSON object, or None if absent. A file that exists but does not parse raises."""
     path = Path(path)
+    _reject_link(path)
     if not path.exists():
         return None
     doc = json.loads(read_text_utf8(path))
@@ -341,37 +352,38 @@ class Layout:
         return Path(self.volume_root) / PIPELINE_DIRNAME
 
     def _inside(self, path: Path) -> Path:
-        # Resolve lexically (no symlink following needed for validated IDs) and
-        # refuse anything that would land outside the namespace.
-        root = os.path.normpath(self.root)
-        full = os.path.normpath(path)
-        if full != root and not full.startswith(root + os.sep):
+        root = self.root
+        if not path.is_relative_to(root) or ".." in path.relative_to(root).parts:
             raise LayoutError(f"{path} escapes the pipeline root {self.root}")
-        return Path(full)
+        # The mount is trusted. A link under it could redirect even a valid ID.
+        expected = Path(self.volume_root).resolve() / PIPELINE_DIRNAME / path.relative_to(root)
+        if path.resolve() != expected:
+            raise LayoutError(f"{path} resolves through a link")
+        return path
 
     # config
     @property
     def config_current(self) -> Path:
-        return self.root / "config" / "current.json"
+        return self._inside(self.root / "config" / "current.json")
 
     def config_version(self, version: int) -> Path:
         if not isinstance(version, int) or isinstance(version, bool) or version < 1:
             raise LayoutError(f"invalid config version {version!r}")
-        return self.root / "config" / "history" / f"v{version:06d}.json"
+        return self._inside(self.root / "config" / "history" / f"v{version:06d}.json")
 
     # snapshots
     @property
     def snapshots(self) -> Path:
-        return self.root / "snapshots"
+        return self._inside(self.root / "snapshots")
 
     def snapshot_dir(self, sid: str) -> Path:
         return self._inside(self.snapshots / validate_snapshot_id(sid))
 
     def snapshot_record(self, sid: str) -> Path:
-        return self.snapshot_dir(sid) / SNAPSHOT_RECORD
+        return self._inside(self.snapshot_dir(sid) / SNAPSHOT_RECORD)
 
     def staging_dir(self, sid: str, attempt: int) -> Path:
-        if not isinstance(attempt, int) or attempt < 1:
+        if not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 1:
             raise LayoutError(f"invalid staging attempt {attempt!r}")
         return self._inside(self.snapshots / ".staging" / f"{validate_snapshot_id(sid)}.{attempt}")
 
@@ -379,12 +391,12 @@ class Layout:
         if not self.snapshots.is_dir():
             return []
         return sorted(p.name for p in self.snapshots.iterdir()
-                      if p.is_dir() and SNAPSHOT_ID_RE.match(p.name))
+                      if p.is_dir() and SNAPSHOT_ID_RE.fullmatch(p.name))
 
     # candidates
     @property
     def candidates(self) -> Path:
-        return self.root / "candidates"
+        return self._inside(self.root / "candidates")
 
     def candidate_dir(self, cid: str) -> Path:
         return self._inside(self.candidates / validate_candidate_id(cid))
@@ -393,17 +405,17 @@ class Layout:
         if not self.candidates.is_dir():
             return []
         return sorted(p.name for p in self.candidates.iterdir()
-                      if p.is_dir() and CANDIDATE_ID_RE.match(p.name))
+                      if p.is_dir() and CANDIDATE_ID_RE.fullmatch(p.name))
 
     # champions
     @property
     def champion_pointer(self) -> Path:
-        return self.root / "champions" / "current.json"
+        return self._inside(self.root / "champions" / "current.json")
 
     def champion_generation(self, generation: int) -> Path:
         if not isinstance(generation, int) or isinstance(generation, bool) or generation < 1:
             raise LayoutError(f"invalid champion generation {generation!r}")
-        return self.root / "champions" / "history" / f"g{generation:06d}.json"
+        return self._inside(self.root / "champions" / "history" / f"g{generation:06d}.json")
 
     # locks and status
     def lock_path(self, key: str) -> Path:
@@ -414,8 +426,8 @@ class Layout:
 
     @property
     def jobs_dir(self) -> Path:
-        return self.root / "status" / "jobs"
+        return self._inside(self.root / "status" / "jobs")
 
     @property
     def coordinator_record(self) -> Path:
-        return self.root / "status" / "coordinator.json"
+        return self._inside(self.root / "status" / "coordinator.json")

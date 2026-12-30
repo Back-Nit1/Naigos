@@ -287,6 +287,28 @@ def run_evaluation(env, plan: dict, candidate_params, champion_params=None, *,
             reports[-1].update({"resource_ok": rres.ok, "fuel_losses": rres.fuel_losses,
                                 "diversions": rres.diversions, "total_cost": rres.total_cost})
             mismatches.extend(f"episode {i}: resource: {m}" for m in rres.mismatches[:20])
+        if env.cfg.weather.enabled or env.cfg.urban.enabled or env.cfg.mission.enabled:
+            from ..rl import physics_verifier
+
+            prep = physics_verifier.verify_physics_trace(
+                env.cfg,
+                np.asarray(final.hmap),
+                trace,
+                urban_grid=env.urban_obstacles if env.cfg.urban.enabled else None,
+                env_origin_utm_m=env.env_origin_utm_m if env.cfg.urban.enabled else None,
+                expected_urban_digest=(
+                    env.urban_obstacles.hashes.content_sha256
+                    if env.cfg.urban.enabled and env.urban_obstacles is not None
+                    else None
+                ),
+            )
+            reports[-1].update({
+                "physics_ok": prep.ok,
+                "max_gust_error": prep.max_gust_error,
+                "max_velocity_error": prep.max_velocity_error,
+                "building_collisions": prep.building_collisions,
+            })
+            mismatches.extend(f"episode {i}: physics: {m}" for m in prep.mismatches[:20])
     if l1:
         bank = result["resource_bank"]
         mismatches.extend(f"resource bank candidate: {p}" for p in bank["candidate"]["problems"])

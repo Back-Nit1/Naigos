@@ -58,17 +58,14 @@ def sample_states(
     key = f"opensky/states/{n_snapshots}x{int(interval_s)}s"
 
     def build() -> bytes:
-        import requests
+        from ..allowlist import checked_request
 
-        from ..allowlist import check_url
-
-        check_url(STATES_URL, "opensky")
         snaps: list[dict[str, Any]] = []
         for i in range(n_snapshots):
             if i:
                 time.sleep(interval_s)
-            resp = requests.get(
-                STATES_URL, params=box, timeout=45,
+            resp = checked_request(
+                "GET", STATES_URL, "opensky", params=box, timeout=45,
                 headers={"User-Agent": cache.USER_AGENT},
             )
             if resp.status_code == 429:  # rate limited; keep what we have rather than fail

@@ -54,3 +54,10 @@ Key facts and invariants:
   tests/test_vision_csar.py \
   tests/test_visual_fidelity.py -q
 ```
+
+## Daytona (CPU only)
+
+Modal is designated for GPU work; Daytona takes CPU fan-out. Read
+`docs/DAYTONA.md` before touching `scripts/daytona_sweep.py` or launching
+sandboxes. Runs spend the user's Daytona credits: keep the `--max-usd` cap, run
+`cleanup` after an interrupted run, and never print `DAYTONA_API_KEY`.

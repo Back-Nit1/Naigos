@@ -175,6 +175,21 @@ def test_chunked_round_trip_preserves_arrays_metadata_and_content_hash(tmp_path)
         TrajectoryWriter.resume(root)
 
 
+def test_resume_rejects_linked_chunk_directory(tmp_path, monkeypatch):
+    root = tmp_path / "dataset"
+    TrajectoryWriter(root, _metadata())
+    external = tmp_path / "external"
+    chunks = root / "chunks"
+    chunks.rename(external)
+    try:
+        chunks.symlink_to(external, target_is_directory=True)
+    except OSError:
+        # Windows can restrict symlink creation to administrators.
+        monkeypatch.setattr(type(chunks), "is_symlink", lambda path: path == chunks)
+    with pytest.raises(IntegrityError, match="linked dataset artifact"):
+        TrajectoryWriter.resume(root)
+
+
 def test_corrupt_chunk_is_rejected_before_deserialization(tmp_path):
     root = tmp_path / "trajectory"
     metadata = _metadata()

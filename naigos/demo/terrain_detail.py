@@ -18,8 +18,15 @@ def source_for(theatre: str | None) -> Path | None:
         component = load_component("data.terrain_dem", theatre)
     except (OSError, ValueError):
         return None
+    cache_root = cache.cache_dir()
+    cache_resolved = cache_root.resolve()
     for artifact in component.get("cached_artifacts", ()):
-        path = cache.cache_dir() / artifact["path"]
+        rel = artifact.get("path")
+        if not isinstance(rel, str) or not rel or Path(rel).is_absolute() or Path(rel).drive:
+            continue
+        path = cache_root / rel
+        if not path.resolve().is_relative_to(cache_resolved):
+            continue
         if path.suffix in (".tif", ".tiff") and path.is_file():
             return path
     return None

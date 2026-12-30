@@ -83,13 +83,17 @@ def detection_probability(hmap, cfg: EnvConfig, blue_pos, blue_psi, threat_pos, 
     pd_snr = _sigmoid(kp["snr_logistic_k"][:, None] * (snr - kp["snr_threshold_db"][:, None]))
 
     emitter = np.asarray(threat_pos, dtype=np.float64).copy()
-    emitter[:, 2] += 10.0
-    vis = _sigmoid(
-        los_clearance(
-            hmap, cfg.terrain, dcfg, emitter[:, None, :], np.broadcast_to(bp, d.shape)
-        )
-        / dcfg.los_clearance_scale
+    emitter_h = kp.get("emitter_height")
+    if emitter_h is None:
+        emitter[:, 2] += float(getattr(dcfg, "emitter_height_m", 10.0))
+    else:
+        emitter[:, 2] += np.asarray(emitter_h, dtype=np.float64)
+    c = los_clearance(
+        hmap, cfg.terrain, dcfg, emitter[:, None, :], np.broadcast_to(bp, d.shape)
     )
+    pos_scale = min(dcfg.los_clearance_scale, 5.0)
+    vis_scale = np.where(c >= 0.0, pos_scale, dcfg.los_clearance_scale)
+    vis = _sigmoid(c / vis_scale)
 
     ground = sample_height(hmap, cfg.terrain, np.asarray(blue_pos)[:, 0], np.asarray(blue_pos)[:, 1])
     alt_agl = np.asarray(blue_pos)[:, 2] - ground
@@ -100,14 +104,45 @@ def detection_probability(hmap, cfg: EnvConfig, blue_pos, blue_psi, threat_pos, 
     return pd, slant, vis, alt_agl
 
 
-def kind_params_numpy(cfg: EnvConfig, kind: np.ndarray) -> dict[str, np.ndarray]:
+def kind_params_numpy(
+    cfg: EnvConfig, kind: np.ndarray, red_scales: Any = None,
+) -> dict[str, np.ndarray]:
     # numeric fields only: `label` is a string and would poison the float table.
     fields = [f.name for f in dataclasses.fields(ThreatKindConfig) if f.type in ("float", "bool")]
     table = {f: np.array([float(getattr(k, f)) for k in cfg.threat_kinds], dtype=np.float64) for f in fields}
-    table["detect_range"] *= cfg.red_detect_scale
-    table["lethal_range"] *= cfg.red_lethal_scale
-    table["reaction_latency"] *= cfg.red_latency_scale
-    table["speed"] *= cfg.red_speed_scale
+    if red_scales is not None:
+        def _get(primary: str, alt: str, default: float) -> float:
+            if isinstance(red_scales, dict):
+                if primary in red_scales:
+                    return float(red_scales[primary])
+                if alt in red_scales:
+                    return float(red_scales[alt])
+                return float(default)
+            if hasattr(red_scales, primary):
+                return float(getattr(red_scales, primary))
+            if hasattr(red_scales, alt):
+                return float(getattr(red_scales, alt))
+            return float(default)
+        detect_scale = _get("detect", "detect_scale", cfg.red_detect_scale)
+        lethal_scale = _get("lethal", "lethal_scale", cfg.red_lethal_scale)
+        latency_scale = _get("latency", "latency_scale", cfg.red_latency_scale)
+        speed_scale = _get("speed", "speed_scale", cfg.red_speed_scale)
+    else:
+        detect_scale = cfg.red_detect_scale
+        lethal_scale = cfg.red_lethal_scale
+        latency_scale = cfg.red_latency_scale
+        speed_scale = cfg.red_speed_scale
+    table["detect_range"] *= detect_scale
+    table["lethal_range"] *= lethal_scale
+    table["reaction_latency"] *= latency_scale
+    table["speed"] *= speed_scale
+    hard = float(np.clip((detect_scale - 0.55) / 0.60, 0.0, 1.0))
+    ground_mask = 1.0 - table["airborne"]
+    ground_alt_boost = float(getattr(cfg, "red_ground_alt_boost", 0.0))
+    table["alt_max"] = table["alt_max"] * (1.0 + ground_alt_boost * hard * ground_mask)
+    emitter_base = float(getattr(cfg.detection, "emitter_height_m", 10.0))
+    emitter_boost = float(getattr(cfg.detection, "ground_emitter_boost_m", 0.0))
+    table["emitter_height"] = emitter_base + ground_mask * emitter_boost * hard
     return {f: table[f][np.asarray(kind)] for f in table}
 
 
@@ -153,6 +188,8 @@ def verify_trace(
     threat_kind: np.ndarray,
     threat_active: np.ndarray,
     tol: float = 2e-3,
+    *,
+    red_scales: Any = None,
 ) -> VerificationReport:
     """Recheck one logged episode.
 
@@ -173,10 +210,14 @@ def verify_trace(
     terms = traj["terms"]
     exposure_log = np.asarray(terms.exposure, dtype=np.float64)
     shotdown_log = np.asarray(terms.shotdown, dtype=bool)
+    building_log = np.asarray(
+        getattr(terms, "building_collision", np.zeros_like(terms.shotdown)), dtype=bool
+    )
     out_of_fuel_log = np.asarray(terms.out_of_fuel, dtype=bool) if cfg.resource.enabled else None
 
     S, B, _ = pos.shape
-    kp = kind_params_numpy(cfg, threat_kind)
+    scales = red_scales if red_scales is not None else traj.get("red_scales")
+    kp = kind_params_numpy(cfg, threat_kind, red_scales=scales)
     af = cfg.airframe
     threat_active = np.asarray(threat_active, dtype=np.float64)
     lock_gain = kp["lock_gain"][:, None]
@@ -188,7 +229,7 @@ def verify_trace(
     zero_b = np.zeros(B, dtype=bool)
 
     mismatches: list[str] = []
-    shoot = terr = bounds = fuel_losses = diversions = ceil = dwell_steps = 0
+    shoot = terr = bldg = bounds = fuel_losses = diversions = ceil = dwell_steps = 0
     pd_sum = 0.0
     pd_n = 0
     max_pd_err = 0.0
@@ -206,17 +247,28 @@ def verify_trace(
         )
         pd = pd * live[None, :]
 
-        lock = np.clip(
-            lock + cfg.dt * (lock_gain * pd - lock_decay * (1.0 - pd) * lock),
-            0.0,
-            1.0,
+        a_lk = lock_gain * pd
+        b_lk = lock_decay * (1.0 - pd)
+        e_lk = np.exp(-b_lk * cfg.dt)
+        phi1 = np.where(
+            b_lk * cfg.dt > 1e-5,
+            (1.0 - e_lk) / np.maximum(b_lk, 1e-12),
+            cfg.dt * (1.0 - 0.5 * b_lk * cfg.dt),
         )
+        lock = np.clip(lock * e_lk + a_lk * phi1, 0.0, 1.0)
         locked = lock >= cfg.detection.lock_threshold
         dwell = np.where(locked, dwell + cfg.dt, 0.0)
 
-        in_env = (slant <= lethal_range) & (
-            (alt_agl[None, :] >= alt_min) & (pos[s][None, :, 2] <= alt_max)
+        lo_soft = _sigmoid(
+            (alt_agl[None, :] - alt_min) / np.maximum(0.25 * alt_min, 25.0)
         )
+        above_floor = np.where(alt_agl[None, :] >= alt_min, 1.0, lo_soft)
+        in_env_val = (
+            (slant <= lethal_range).astype(np.float64)
+            * above_floor
+            * (pos[s][None, :, 2] <= alt_max).astype(np.float64)
+        )
+        in_env = in_env_val > 0.0
         firing = in_env & locked & (dwell >= reaction_latency)
 
         # --- independent recomputation of the hard constraints -----------------
@@ -236,22 +288,30 @@ def verify_trace(
 
         now_alive = alive[s]
         died = prev_alive & ~now_alive
+        bldg_v = building_log[s] & live
         dry_v = out_of_fuel_log[s] if out_of_fuel_log is not None else zero_b
         divert_v = diverted_log[s] & ~diverted
         if cfg.resource.enabled:
             # Exclusive first outcome, same precedence as env.resource.OUTCOME_PRECEDENCE
-            # (shot > terrain > bounds > fuel); raw simultaneous flags are kept as evidence.
+            # (shot > building > terrain > bounds > fuel); raw simultaneous flags are kept as evidence.
             killed_by_fire = shotdown_log[s] & live
-            terr_x = terr_v & ~killed_by_fire
-            oob_x = oob_v & ~killed_by_fire & ~terr_x
-            dry_x = dry_v & ~killed_by_fire & ~terr_x & ~oob_x
-            raw_losses += int(killed_by_fire.sum() + terr_v.sum() + oob_v.sum() + dry_v.sum())
-            if not np.array_equal(died, killed_by_fire | terr_x | oob_x | dry_x):
+            bldg_x = bldg_v & ~killed_by_fire
+            terr_x = terr_v & ~killed_by_fire & ~bldg_x
+            oob_x = oob_v & ~killed_by_fire & ~bldg_x & ~terr_x
+            dry_x = dry_v & ~killed_by_fire & ~bldg_x & ~terr_x & ~oob_x
+            raw_losses += int(
+                killed_by_fire.sum() + bldg_v.sum() + terr_v.sum() + oob_v.sum() + dry_v.sum()
+            )
+            if not np.array_equal(died, killed_by_fire | bldg_x | terr_x | oob_x | dry_x):
                 mismatches.append(f"t={s}: alive transition does not match the exclusive loss outcome")
             cost_units += int(died.sum())
         else:
-            terr_x, oob_x, dry_x = terr_v, oob_v, dry_v
-            killed_by_fire = died & ~terr_v & ~oob_v & ~dry_v
+            bldg_x = bldg_v
+            terr_x = terr_v & ~bldg_x
+            oob_x = oob_v & ~bldg_x & ~terr_x
+            dry_x = dry_v
+            killed_by_fire = died & ~bldg_v & ~terr_v & ~oob_v & ~dry_v
+        bldg += int(bldg_x.sum())
         terr += int(terr_x.sum())
         bounds += int(oob_x.sum())
         shoot += int(killed_by_fire.sum())
@@ -290,7 +350,7 @@ def verify_trace(
     # naigos.rl.reward.constraint_cost exactly, or the verifier is checking a
     # different constraint from the one being optimised. Lethal-envelope dwell
     # is reported separately as a diagnostic, not summed in.
-    total_cost = float(shoot + terr + bounds)
+    total_cost = float(shoot + bldg + terr + bounds)
     if cfg.resource.enabled:
         # one unit per lost aircraft, however many loss flags fired together
         total_cost = float(cost_units)
@@ -394,31 +454,44 @@ def _reward_cost_problems(terms, outcomes, weights: dict, reward, cost, tol: flo
     gate = np.clip(np.maximum(gate, w.get("locked_progress_fraction", 0.0)), 0.0, 1.0)
     prog = np.where(f("progress") > 0.0, f("progress") * gate, f("progress"))
     step = f("step") if hasattr(terms, "step") else np.zeros_like(lk)
+    low_agl_dive = f("low_agl_dive") if hasattr(terms, "low_agl_dive") else np.zeros_like(lk)
+    fuel_rtb = (f("fuel_rtb") > 0.5) if hasattr(terms, "fuel_rtb") else np.zeros_like(lk, dtype=bool)
     loss_scale = np.minimum(np.exp(-np.log(w["gamma"]) * step), w["loss_discount_cap"])
+    divert_horizon = float(w.get("divert_horizon_steps", 0.0))
+    divert_scale = (
+        np.power(w["gamma"], np.maximum(divert_horizon - step, 0.0))
+        if divert_horizon > 0.0
+        else 1.0
+    )
     # A timeout is a persistent outcome label. Only its first occurrence pays.
     first = np.concatenate([np.zeros_like(outcomes[:1]), outcomes[:-1]], axis=0) == 0
     first &= outcomes != 0
     expected = (
         w["progress"] * prog / 1_000.0
-        + w["arrived"] * f("arrived") * (1.0 - w["arrival_lock_discount"] * lk) + w["diverted"] * f("diverted")
+        + w["arrived"] * f("arrived") * (1.0 - w["arrival_lock_discount"] * lk)
+        + w["diverted"] * divert_scale * f("diverted")
         - w["exposure"] * f("exposure") - w["lock"] * (lk + w["lock_escalation"] * lk**2)
         - w["envelope"] * f("envelope_dwell")
         - w["aircraft_loss"] * loss_scale * lost - w["fuel"] * f("fuel_used") - w["g_excess"] * np.maximum(f("g_excess"), 0.0)
         - w.get("timeout_penalty", 0.0) * loss_scale * (first & (outcomes == 7))
+        + w.get("low_agl_dive", 0.0) * low_agl_dive
         - w["step_cost"] - w["ceiling"] * f("ceiling_violation") - w["stall"] * f("stall_violation")
         - w["edge"] * f("edge_proximity")
     )
+    # TEMPORARY FUEL-RTB REWARD FREEZE: mirror reward.compute() / constraint_cost().
+    expected = np.where(fuel_rtb, 0.0, expected)
+    cost_expected = np.where(fuel_rtb, 0.0, lost)
     problems = []
     if reward is not None and np.abs(expected - np.asarray(reward, dtype=np.float64)).max() > tol:
         problems.append("reward does not match the NumPy recomputation from RewardTerms")
-    if cost is not None and np.abs(lost - np.asarray(cost, dtype=np.float64)).max() > tol:
+    if cost is not None and np.abs(cost_expected - np.asarray(cost, dtype=np.float64)).max() > tol:
         problems.append("CMDP cost does not match terminal-loss indicator")
     # exactly-once: payments/charges happen on the step the exclusive outcome is set
     for name, codes in (("arrived", (1,)), ("diverted", (2,)), ("loss", (3, 4, 5, 6, 8))):
-        flag = lost > 0 if name == "loss" else f(name) > 0
+        flag = cost_expected > 0 if name == "loss" else f(name) > 0
         if not np.array_equal(flag, first & np.isin(outcomes, codes)):
             problems.append(f"{name} term is not paid exactly once on the first matching terminal outcome")
-    if lost.sum(axis=0).max(initial=0.0) > 1.0:
+    if cost_expected.sum(axis=0).max(initial=0.0) > 1.0:
         problems.append("an aircraft is charged CMDP cost more than once")
     return problems
 
@@ -522,18 +595,24 @@ def verify_resource_trace(
         was_fuel = fuel.copy()
         was_terminal = terminal.copy()
         for _ in range(cfg.substeps):
-            act = np.clip(actions[t], -1.0, 1.0)
+            h = cfg.dt / cfg.substeps
+            act = np.clip(np.nan_to_num(actions[t], nan=0.0, posinf=1.0, neginf=-1.0), -1.0, 1.0)
+            dry_start = fuel <= 0.0
             phi_cmd = act[:, 0] * np.arccos(1.0 / af.n_max)
-            phi = phi + (phi_cmd - phi) * min((cfg.dt / cfg.substeps) / af.tau_bank, 1.0)
+            phi = phi + (phi_cmd - phi) * min(h / af.tau_bank, 1.0)
             speed_cmd = af.v_stall + 0.5 * (act[:, 2] + 1.0) * (af.v_max - af.v_stall)
-            speed = speed + (speed_cmd - speed) * min((cfg.dt / cfg.substeps) / af.tau_speed, 1.0)
-            speed = np.clip(speed, af.v_stall, af.v_max)
+            speed_wet = np.clip(
+                speed + (speed_cmd - speed) * min(h / af.tau_speed, 1.0),
+                af.v_stall,
+                af.v_max,
+            )
+            speed = np.where(dry_start, np.maximum(speed - 5.0 * h, af.v_stall), speed_wet)
             throttle = (speed - af.v_stall) / (af.v_max - af.v_stall)
             load = 1.0 / np.maximum(np.cos(phi), 1e-3)
             burn = af.burn_base + af.burn_throttle * throttle + af.burn_maneuver * np.abs(load - 1.0)
-            fuel = np.maximum(fuel - (cfg.dt / cfg.substeps) * burn * multiplier[t], 0.0)
-            dry_substep = fuel <= 0.0
-            speed = np.where(dry_substep, np.maximum(speed - 5.0 * (cfg.dt / cfg.substeps), af.v_stall), speed)
+            fuel = np.maximum(fuel - h * burn * multiplier[t], 0.0)
+            dry_now = (~dry_start) & (fuel <= 0.0)
+            speed = np.where(dry_now, np.maximum(speed - 5.0 * h, af.v_stall), speed)
         fuel = np.where(was_terminal, was_fuel, fuel)
         speed = np.where(was_terminal, speed_log[t], speed)
         phi = np.where(was_terminal, phi_log[t], phi)

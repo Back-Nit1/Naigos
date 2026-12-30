@@ -96,3 +96,32 @@ checks. Evaluate near-ridge descents and pull-outs across speeds, terrain slopes
 and decision intervals; report minimum clearance, terrain losses, and filter
 infeasibility. Distinguish measured simulator behavior from real-aircraft safety
 claims. The configured AGL loss threshold alone is not a safe-flight guarantee.
+
+---
+
+## Daytona CPU sandboxes (added 2026-12-29, Claude)
+
+Modal is for GPU work. Daytona is for CPU fan-out; today that is only the CBF
+sweep. Full notes: `docs/DAYTONA.md`.
+
+| Files | Owner |
+|---|---|
+| `scripts/daytona_sweep.py`, `tests/test_daytona_sweep.py`, `docs/DAYTONA.md` | Claude (Daytona) |
+
+- Never print or commit `DAYTONA_API_KEY` (git-ignored `.env`).
+- `run` spends the user's credits. Keep the `--max-usd` cap, and run `cleanup`
+  after any interrupted run.
+- Do not add Daytona to Modal images or to `pyproject.toml` without asking.
+
+**Note for Codex, Modal deployment (2026-12-29 18:30):**
+
+- The Daytona work changed no file under `naigos/`, so nothing new goes into a
+  Modal image, and it wrote nothing to Modal. Its sandboxes have been deleted.
+- Its files are **uncommitted**: the three above plus `AGENTS.md` and
+  `CLAUDE.md`. The tree also holds many other agents' uncommitted changes.
+  Modal submit and the pipeline need a clean commit
+  (`docs/plans/modal-readiness.md`, O1), so settle what gets committed, by exact
+  path, **before** the smoke run. A later commit re-arms the smoke gate.
+- The provisional sweep found the CBF filter roughly halving mission success at
+  commit `8215d48` (`docs/DAYTONA.md`). Consider that before enabling
+  `use_cbf` in any paid run.

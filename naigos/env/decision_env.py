@@ -183,10 +183,17 @@ class DecisionEnv:
         masked = e0._replace(objective=away, resource=e0.resource._replace(
             diversion_active=e0.resource.diversion_active & s.leaving[:, None]))
         e, terms, done, info, tparams, raw_det, air_vel = self.inner._step_core(masked, action)
-        # The step ran with a stand-in objective. Put the real one back and recompute
-        # prev_dist, or the next step would report a huge false jump in progress.
-        e = e._replace(objective=e0.objective, prev_dist=jnp.linalg.norm((e0.objective - e.air.pos)[:, :2], axis=-1),
-                       resource=e.resource._replace(diversion_active=e0.resource.diversion_active))
+        # The step ran with a stand-in objective for leaving aircraft. Zero out
+        # their stand-in progress (which otherwise measures against 1e9) and
+        # restore the real objective / distance trackers.
+        terms = terms._replace(progress=jnp.where(s.leaving, 0.0, terms.progress))
+        real_dist = jnp.linalg.norm((e0.objective - e.air.pos)[:, :2], axis=-1)
+        e = e._replace(
+            objective=e0.objective,
+            prev_dist=real_dist,
+            best_dist=jnp.where(s.leaving, e0.best_dist, jnp.minimum(e0.best_dist, real_dist)),
+            resource=e.resource._replace(diversion_active=e0.resource.diversion_active),
+        )
         ob = self.inner._observe_from_geometry(
             e, tparams, raw_det, blue_vel=air_vel, apply_live_mask=True,
         )

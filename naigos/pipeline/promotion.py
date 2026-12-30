@@ -58,6 +58,20 @@ PASS, FAIL, UNKNOWN = "pass", "fail", "unknown"
 LOWER_IS_BETTER = ("exposure_early", "shootdown_rate", "terrain_rate", "bounds_rate")
 HIGHER_IS_BETTER = ("survival_rate", "objective_rate")
 RATE_METRICS = LOWER_IS_BETTER + HIGHER_IS_BETTER
+#: Additional safety/anti-gaming lower-is-better metrics gated whenever emitted by evaluation.
+OPTIONAL_LOWER_IS_BETTER = (
+    "stalled_timeout_rate",
+    "timeout_rate",
+    "cbf_infeasible_rate",
+    "fuel_loss_rate",
+    "building_collision_rate",
+)
+DEFAULT_MAX_CAPS = {
+    "stalled_timeout_rate": 0.10,
+    "timeout_rate": 0.25,
+    "cbf_infeasible_rate": 0.15,
+}
+DEFAULT_OPTIONAL_TOLERANCE = 0.02
 
 
 class PromotionRefused(RuntimeError):
@@ -130,6 +144,31 @@ def decide(evaluation: dict, gates: dict, *, provenance_problems: list[str]) -> 
             ok = v >= gates[key]
             _check(checks, gate, PASS if ok else FAIL, f"{metric} {v:.4f} vs minimum {gates[key]:.4f}")
 
+    # Anti-stalling, timeout, and CBF-feasibility caps whenever the evaluator emits them.
+    for gate, metric in (
+        ("max_stalled_timeout", "stalled_timeout_rate"),
+        ("max_timeout", "timeout_rate"),
+    ):
+        if metric in cand:
+            cap = float(gates.get(f"max_{metric}", DEFAULT_MAX_CAPS[metric]))
+            v = _metric(cand, metric)
+            if v is None:
+                _check(checks, gate, UNKNOWN, f"{metric} not a valid rate")
+            else:
+                ok = v <= cap
+                _check(checks, gate, PASS if ok else FAIL, f"{metric} {v:.4f} vs maximum {cap:.4f}")
+    if "cbf_infeasible_rate" in cand and bool(held.get("use_cbf")):
+        cap = float(gates.get("max_cbf_infeasible_rate", DEFAULT_MAX_CAPS["cbf_infeasible_rate"]))
+        v = _metric(cand, "cbf_infeasible_rate")
+        if v is None:
+            _check(checks, "max_cbf_infeasible", UNKNOWN, "cbf_infeasible_rate not a valid rate")
+        else:
+            ok = v <= cap
+            _check(
+                checks, "max_cbf_infeasible", PASS if ok else FAIL,
+                f"cbf_infeasible_rate {v:.4f} vs maximum {cap:.4f}",
+            )
+
     base = ((evaluation.get("baselines") or {}).get("avoid_nap"))
     tol = gates["baseline_tolerance"]
     for metric in HIGHER_IS_BETTER:
@@ -160,6 +199,19 @@ def decide(evaluation: dict, gates: dict, *, provenance_problems: list[str]) -> 
             _check(checks, gate, PASS if ok else FAIL,
                    f"{metric} {c:.4f} vs champion {champ.get('candidate_id')} {h:.4f} "
                    f"(tolerance {tol[metric]})")
+        for metric in OPTIONAL_LOWER_IS_BETTER:
+            if metric not in cand or metric not in champ["metrics"]:
+                continue
+            c, h = _metric(cand, metric), _metric(champ["metrics"], metric)
+            gate = f"vs_champion.{metric}"
+            if c is None or h is None:
+                _check(checks, gate, UNKNOWN, f"{metric} not a valid rate for candidate or champion")
+                continue
+            mtol = float(tol.get(metric, DEFAULT_OPTIONAL_TOLERANCE))
+            ok = c <= h + mtol
+            _check(checks, gate, PASS if ok else FAIL,
+                   f"{metric} {c:.4f} vs champion {champ.get('candidate_id')} {h:.4f} "
+                   f"(tolerance {mtol})")
 
     statuses = {c["status"] for c in checks}
     outcome = REJECTED if FAIL in statuses else INCONCLUSIVE if UNKNOWN in statuses else ELIGIBLE

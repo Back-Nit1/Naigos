@@ -141,7 +141,7 @@ Before `short`:
 6. Smoke `first_iteration_s` over 600 s, or smoke wall time over 10 minutes: something is compiling or loading that should not be. Investigate before scaling about 2,100x in env-steps (200 x 128 x 128 vs 3 x 16 x 32).
 7. `status` is `unknown` for any job: find it in the dashboard first; do not resubmit the same name.
 
-Before `full` (98.3 M env-steps, 6 h ceiling, needs a redeploy with `NAIGOS_MODAL_TIMEOUT_S` raised):
+Before `full` (98.3 M env-steps, 1 h ceiling):
 8. The `short` $/M (section 5) multiplied by 98.3 is above the amount you have approved. State the projection to yourself first.
 9. `recompiles` > 2 or `recompile_s_total` > 10% of `wall_s`: throughput is being lost to compilation; fix before paying for 30x more steps.
 10. The `short` GPU `env_steps_per_s` is not clearly above a CPU run **of the same shape**. The recorded CPU baseline (3.8 k steps/s) is 32 x 64; it is not comparable to 128 x 128. Re-measure the CPU shape or make no speedup claim.

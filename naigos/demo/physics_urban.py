@@ -84,9 +84,14 @@ class PhysicsUrban:
         }
 
 
+_POSIX_PATH_RE = re.compile(r"(?:/[\w.\-@+~ ]+){2,}")
+_WIN_PATH_RE = re.compile(r"(?:[A-Za-z]:[\\/]|\\\\)[\w.\-@+~ ]+(?:[\\/][\w.\-@+~ ]+)*")
+
+
 def _no_paths(exc: Exception) -> str:
     """An error message with every filesystem path removed: a scene never discloses where files live."""
-    return re.sub(r"(?:/[\w.\-@+~ ]+){2,}", "<path>", str(exc))
+    text = _WIN_PATH_RE.sub("<path>", str(exc))
+    return _POSIX_PATH_RE.sub("<path>", text)
 
 
 def load(aoi_name: str | None, notes: dict | None = None) -> PhysicsUrban:

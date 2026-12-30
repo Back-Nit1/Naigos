@@ -87,10 +87,12 @@ class SnapshotError(RuntimeError):
 
 
 def _safe_rel(rel: object) -> str | None:
-    if not isinstance(rel, str) or not rel:
+    # The ledger travels between Linux and Windows. Only accept POSIX paths
+    # that remain relative on both, including when used for refresh deletion.
+    if not isinstance(rel, str) or not rel or any(c in rel for c in ("\\", ":", "\x00")):
         return None
     p = PurePosixPath(rel)
-    if p.is_absolute() or ".." in p.parts:
+    if p.is_absolute() or not p.parts or ".." in p.parts:
         return None
     return p.as_posix()
 
@@ -105,6 +107,11 @@ def validate_tree(
     root = Path(root)
     problems: list[str] = []
     cache_dir, comp_dir = root / CACHE_DIRNAME, root / COMPONENTS_DIRNAME
+    try:
+        # Reject linked files and directories before reading the ledger or components.
+        files = layout.tree_files(root) if _file_hashes is None else _file_hashes
+    except layout.LayoutError as e:
+        return [str(e)]
 
     def _hash_of(rel_from_root: str, full_path: Path) -> str:
         if _file_hashes is not None and rel_from_root in _file_hashes:
@@ -157,8 +164,9 @@ def validate_tree(
         actual = _hash_of(f"{CACHE_DIRNAME}/{rel}", f)
         if actual != entry.get("sha256"):
             problems.append(f"manifest entry {key!r}: sha256 mismatch at cache/{rel}")
-    if cache_dir.is_dir():
-        for rel in layout.tree_files(cache_dir):
+    for path in files:
+        if path.startswith(f"{CACHE_DIRNAME}/"):
+            rel = path[len(CACHE_DIRNAME) + 1:]
             if rel != "manifest.json" and rel not in cited_paths:
                 problems.append(f"cache/{rel} is not in the manifest: uncited bytes")
 
@@ -245,14 +253,14 @@ def verify_completed(lay: layout.Layout, sid: str, *, aoi_name: str | None = Non
     """Problems with a published snapshot. Re-hashes every file against its record."""
     try:
         d = lay.snapshot_dir(sid)
+        rec = layout.read_json(lay.snapshot_record(sid))
+        if rec is None:
+            return [f"{sid}: no snapshot.json -- not a completed snapshot"]
+        now = content_digest(d)
     except layout.LayoutError as e:
         return [str(e)]
-    try:
-        rec = layout.read_json(d / layout.SNAPSHOT_RECORD)
     except (ValueError, OSError) as e:
         return [f"snapshot.json does not parse: {e}"]
-    if rec is None:
-        return [f"{sid}: no snapshot.json -- not a completed snapshot"]
     problems = []
     if rec.get("snapshot_id") != sid:
         problems.append(f"snapshot.json names {rec.get('snapshot_id')!r}, directory is {sid!r}")
@@ -261,7 +269,6 @@ def verify_completed(lay: layout.Layout, sid: str, *, aoi_name: str | None = Non
     aoi = aoi_name or ((rec.get("aoi") or {}).get("name"))
     if aoi_name and (rec.get("aoi") or {}).get("name") != aoi_name:
         problems.append(f"snapshot is for AOI {(rec.get('aoi') or {}).get('name')!r}, expected {aoi_name!r}")
-    now = content_digest(d)
     recorded = (rec.get("content") or {})
     if now["sha256"] != recorded.get("sha256"):
         changed = sorted(set(now["files"].items()) ^ set((recorded.get("files") or {}).items()))
@@ -312,6 +319,9 @@ def seed_staging(staging: Path, parent: Path | None, refresh_sources: list[str])
     link would make the parent's bytes writable through the child.
     """
     cache_dir, comp_dir = staging / CACHE_DIRNAME, staging / COMPONENTS_DIRNAME
+    layout.tree_files(staging)
+    if parent is not None:
+        layout.tree_files(parent)
     cache_dir.mkdir(parents=True, exist_ok=True)
     comp_dir.mkdir(parents=True, exist_ok=True)
     if parent is None:
@@ -365,6 +375,7 @@ def build_record(*, sid: str, staging: Path, aoi_name: str, window: str, idempot
                  dropped: list[str], refresh_sources: list[str], started_utc: str,
                  research: dict, origin: str = "scheduled") -> dict:
     aoi = get_aoi(aoi_name)
+    content = content_digest(staging)
     manifest = json.loads(layout.read_text_utf8(staging / CACHE_DIRNAME / "manifest.json"))
     comp_dir = staging / COMPONENTS_DIRNAME
     return {
@@ -388,7 +399,7 @@ def build_record(*, sid: str, staging: Path, aoi_name: str, window: str, idempot
         "guardrail_sha256": layout.digest(GUARDRAIL.strip()),
         "allowlist_hosts": sorted({h for s in ALLOWLIST.values() for h in s.hosts}),
         "research": {k: v for k, v in research.items() if k in ("components", "artifacts", "egress_guard")},
-        "content": content_digest(staging),
+        "content": content,
     }
 
 
@@ -454,6 +465,14 @@ def prepare_seed(local_cache: Path, local_components: Path, aoi_name: str, dest:
     Returns the validation problems (empty means uploadable).
     """
     local_cache, local_components, dest = Path(local_cache), Path(local_components), Path(dest)
+    if not isinstance(aoi_name, str) or not aoi_name:
+        return [f"invalid AOI {aoi_name!r}"]
+    try:
+        get_aoi(aoi_name)
+        for root in (local_cache, local_components, dest):
+            layout.tree_files(root)
+    except (KeyError, layout.LayoutError) as e:
+        return [str(e)]
     scoped = local_components / "aoi" / aoi_name
     if not scoped.is_dir():
         return [f"{scoped} does not exist: run `naigos-research --aoi {aoi_name}` first"]

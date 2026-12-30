@@ -348,6 +348,25 @@ def test_the_osm_source_is_allowlisted_visual_only_with_its_licence():
         allowlist.check_url("http://overpass-api.de/api/interpreter", urban.SOURCE_KEY)
 
 
+def test_visual_download_checks_redirects_before_following_them(monkeypatch):
+    import requests
+
+    response = requests.Response()
+    response.status_code = 302
+    response.headers["Location"] = "https://example.invalid/other"
+    response._content = b""
+    response._content_consumed = True
+
+    def post(url, **kwargs):
+        assert url == urban.OVERPASS_URL
+        assert kwargs["allow_redirects"] is False
+        return response
+
+    monkeypatch.setattr(requests, "post", post)
+    with pytest.raises(allowlist.SourceNotAllowed):
+        urban.fetch_raw("test")
+
+
 def test_the_urban_box_is_inside_the_aoi_and_the_query_is_bounded_to_it():
     aoi = AOIS["tehran_basin"]
     assert aoi.west <= TEHRAN.west < TEHRAN.east <= aoi.east
@@ -522,6 +541,18 @@ def test_a_tampered_raw_file_is_refused(cache_dir):
     raw.write_bytes(raw.read_bytes() + b" ")
     with pytest.raises(urban.UrbanDataError, match="sha256"):
         urban.build("tehran_basin", fetcher=_fake_fetcher([]), log=lambda *a: None)
+
+
+def test_visual_cache_rejects_linked_files_and_payload_changes(cache_dir, monkeypatch):
+    aoi = "tehran_basin"
+    urban.build(aoi, fetcher=_fake_fetcher([]), log=lambda *a: None)
+    path = urban.payload_path(aoi)
+    path.write_bytes(path.read_bytes() + b" ")
+    assert "sha256" in urban.load(aoi).reason
+    monkeypatch.setattr(Path, "is_symlink", lambda candidate: candidate == path)
+    assert urban.load(aoi).state == "invalid"
+    with pytest.raises(urban.UrbanDataError, match="regular urban cache file"):
+        urban.build(aoi, force=True, fetcher=_fake_fetcher([]))
 
 
 def test_load_reports_missing_invalid_and_available(cache_dir):

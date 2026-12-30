@@ -26,11 +26,13 @@ allowlist names hosts, so a bare address is by definition not on it.
 
 from __future__ import annotations
 
+import ipaddress
 import socket
 
 from ..research.allowlist import ALLOWLIST
 
 _ORIGINAL_GETADDRINFO = socket.getaddrinfo
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 
 
 class EgressBlocked(OSError):
@@ -49,6 +51,33 @@ def _host_text(host) -> str:
     return (host or "").strip().rstrip(".").lower()
 
 
+def _check_resolved_ip(host: str, raw_addr: str) -> None:
+    """Reject resolved non-global / private / loopback / link-local / metadata IPs."""
+    # Strip optional IPv6 scope zone (e.g. "fe80::1%eth0") before parsing.
+    addr_text = raw_addr.split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(addr_text)
+    except ValueError as exc:
+        raise EgressBlocked(
+            f"egress to {host!r} refused: unparseable resolved address {raw_addr!r}"
+        ) from exc
+    eff = getattr(ip, "ipv4_mapped", None) or ip
+    in_cgnat = isinstance(eff, ipaddress.IPv4Address) and eff in _CGNAT_NET
+    if (
+        not eff.is_global
+        or eff.is_private
+        or eff.is_loopback
+        or eff.is_link_local
+        or eff.is_multicast
+        or eff.is_reserved
+        or eff.is_unspecified
+        or in_cgnat
+    ):
+        raise EgressBlocked(
+            f"egress to {host!r} refused: resolved to disallowed non-global IP {raw_addr!r}"
+        )
+
+
 def install(allowed: frozenset[str] | None = None) -> frozenset[str]:
     """Replace ``socket.getaddrinfo`` for the rest of this process."""
     allowed = frozenset(allowed if allowed is not None else allowlisted_hosts())
@@ -60,7 +89,12 @@ def install(allowed: frozenset[str] | None = None) -> frozenset[str]:
                 f"egress to {name or '<empty>'!r} refused: not an allowlisted host "
                 f"(naigos.research.allowlist). The snapshot build may reach only {sorted(allowed)}."
             )
-        return _ORIGINAL_GETADDRINFO(host, *args, **kwargs)
+        results = _ORIGINAL_GETADDRINFO(host, *args, **kwargs)
+        for entry in results:
+            sockaddr = entry[4]
+            if sockaddr:
+                _check_resolved_ip(name, str(sockaddr[0]))
+        return results
 
     guarded.__naigos_egress_guard__ = allowed  # type: ignore[attr-defined]
     socket.getaddrinfo = guarded

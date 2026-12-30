@@ -78,6 +78,22 @@ def _artifact_block(artifacts: Iterable[Artifact]) -> list[dict[str, Any]]:
     ]
 
 
+def _safe_name(value: str, label: str) -> str:
+    """Ensure a single-segment identifier cannot traverse outside its root directory."""
+    if not isinstance(value, str) or not value or "/" in value or "\\" in value or value in (".", ".."):
+        raise ValueError(f"unsafe {label}: {value!r}")
+    if Path(value).name != value or Path(value).is_absolute():
+        raise ValueError(f"unsafe {label}: {value!r}")
+    return value
+
+
+def _contained_path(root: Path, child: Path, label: str) -> Path:
+    root_resolved = root.resolve()
+    if not child.resolve().is_relative_to(root_resolved):
+        raise ValueError(f"unsafe {label}: {child} escapes {root}")
+    return child
+
+
 def write_component(
     component_id: str,
     *,
@@ -94,6 +110,7 @@ def write_component(
     caveats: list[str] | None = None,
 ) -> Path:
     """Write one cited component spec and return its path."""
+    _safe_name(component_id, "component_id")
     if not source_keys:
         raise UncitedComponent(
             f"component {component_id!r} has no sources; nothing enters the env without a citation"
@@ -123,7 +140,7 @@ def write_component(
         raise UncitedComponent(f"component {component_id!r} missing required fields: {missing}")
 
     COMPONENTS_DIR.mkdir(parents=True, exist_ok=True)
-    path = COMPONENTS_DIR / f"{component_id}.json"
+    path = _contained_path(COMPONENTS_DIR, COMPONENTS_DIR / f"{component_id}.json", "component_id")
     path.write_text(json.dumps(doc, indent=2) + "\n")
     return path
 
@@ -139,7 +156,9 @@ def component_dir(aoi: str | None = None) -> Path:
     while every file still looks valid.
     """
     if aoi:
-        scoped = COMPONENTS_DIR / "aoi" / aoi
+        _safe_name(aoi, "aoi")
+        aoi_root = COMPONENTS_DIR / "aoi"
+        scoped = _contained_path(aoi_root, aoi_root / aoi, "aoi")
         if scoped.is_dir():
             return scoped
         raise FileNotFoundError(
@@ -152,7 +171,9 @@ def component_dir(aoi: str | None = None) -> Path:
 
 def load_component(component_id: str, aoi: str | None = None) -> dict[str, Any]:
     """Read a component spec. This is how ``naigos/data`` and the env consume research output."""
-    path = component_dir(aoi) / f"{component_id}.json"
+    _safe_name(component_id, "component_id")
+    base = component_dir(aoi)
+    path = _contained_path(base, base / f"{component_id}.json", "component_id")
     if not path.exists():
         raise FileNotFoundError(
             f"{path} not found. Run `naigos-research` to build the data layer first."
@@ -164,7 +185,9 @@ def snapshot_aoi(aoi: str) -> Path:
     """Copy the current component set into ``components/aoi/<aoi>/``."""
     import shutil
 
-    dest = COMPONENTS_DIR / "aoi" / aoi
+    _safe_name(aoi, "aoi")
+    aoi_root = COMPONENTS_DIR / "aoi"
+    dest = _contained_path(aoi_root, aoi_root / aoi, "aoi")
     dest.mkdir(parents=True, exist_ok=True)
     for src in COMPONENTS_DIR.glob("*.json"):
         shutil.copy2(src, dest / src.name)

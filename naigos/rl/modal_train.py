@@ -155,11 +155,20 @@ def image_resource_reservation(environ=None) -> dict:
     return value
 
 
-# Timeout: two of them, because one timeout for both sizes is a budget hazard in
-# whichever direction it is set. A smoke run that hangs must not be allowed to
-# bill six hours of GPU to prove the image works.
-TIMEOUT_S = int(os.environ.get("NAIGOS_MODAL_TIMEOUT_S", 6 * 60 * 60))
-SMOKE_TIMEOUT_S = int(os.environ.get("NAIGOS_MODAL_SMOKE_TIMEOUT_S", 30 * 60))
+# Modal fixes these limits when the app is deployed. A local override may
+# shorten a run, but even an old six-hour setting cannot extend the GPU limit.
+MAX_GPU_TIMEOUT_S = 3600
+
+
+def _gpu_timeout(variable: str, default: int) -> int:
+    seconds = int(os.environ.get(variable, default))
+    if seconds <= 0:
+        raise ValueError(f'{variable} must be positive')
+    return min(seconds, MAX_GPU_TIMEOUT_S)
+
+
+TIMEOUT_S = _gpu_timeout('NAIGOS_MODAL_TIMEOUT_S', MAX_GPU_TIMEOUT_S)
+SMOKE_TIMEOUT_S = _gpu_timeout('NAIGOS_MODAL_SMOKE_TIMEOUT_S', 30 * 60)
 # Retries: ZERO, deliberately. Modal's retry restarts the container from
 # scratch, so an automatic retry of a long run silently pays for the same
 # iterations twice and writes a second run into a directory that already has a
@@ -550,7 +559,7 @@ if modal is not None:
     # it may run, no automatic retries, and which disk to attach.
     # This one is for real training runs.
     def train_remote(spec: dict, meta: dict) -> dict:
-        """The long-run entry point. Six-hour default ceiling."""
+        """The long-run entry point. One-hour maximum per attempt."""
         return _train_impl(spec, meta)
 
     @app.function(gpu=GPU_KIND, cpu=CPU_CORES, memory=MEMORY_MIB,
@@ -559,11 +568,11 @@ if modal is not None:
     # The same job with a short time limit, for the tiny "does it work at all?"
     # run. A stuck test cannot keep billing for hours.
     def smoke_remote(spec: dict, meta: dict) -> dict:
-        """Same code, same GPU, a thirty-minute ceiling.
+        """Same code, same GPU, a thirty-minute default.
 
         A separate function only because Modal fixes the timeout at decoration
         time. A smoke run exists to fail fast; letting it inherit the long
-        timeout would let a hung plumbing check bill six hours.
+        timeout would let a hung smoke test run for a full hour.
         """
         return _train_impl(spec, meta)
 

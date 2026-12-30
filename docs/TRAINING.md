@@ -181,7 +181,7 @@ but it holds the job open only for as long as the local entrypoint lives.
 #### The smoke run, and what it actually proves
 
 The smoke profile exists because the failures that only appear remotely should
-surface in minutes, not six hours in. It answers six questions by name and
+surface early. It answers six questions by name and
 records each answer in the run's manifest, so a smoke run that "completed"
 without proving one of them does not arm the gate:
 
@@ -276,8 +276,8 @@ one is a test, not a claim (`tests/test_resume.py`).
 | knob               | default     | why                                                                                                                                                                                                                                               |
 | ------------------ | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | GPU                | `A100`      | the card being rented for training;         the bottleneck is expected to be the batched rollout, which `perf.json` will confirm or refute                                                                                                         |
-| timeout (long)     | 6 h         | `NAIGOS_MODAL_TIMEOUT_S`                                                                                                                                                                                                                          |
-| timeout (smoke)    | 30 min      | `NAIGOS_MODAL_SMOKE_TIMEOUT_S` — a hung plumbing check must not bill six hours                                                                                                                                                                    |
+| timeout (long) | 1 h | NAIGOS_MODAL_TIMEOUT_S can lower the limit. Values above 3,600 seconds are capped at one hour. |
+| timeout (smoke) | 30 min | NAIGOS_MODAL_SMOKE_TIMEOUT_S can adjust the default up to one hour. |
 | retries            | **0**       | `NAIGOS_MODAL_RETRIES`. Modal's retry restarts from scratch, so an automatic retry of a long run pays for the same iterations twice and puts a second writer in one run directory. Resume is an operator decision made against a named checkpoint |
 | checkpoint cadence | per profile | the ceiling on how much GPU time a crash can destroy                                                                                                                                                                                              |
 

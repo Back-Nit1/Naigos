@@ -66,6 +66,7 @@ _REWARD_TERMS = (
     "g_excess", "terrain_violation", "ceiling_violation", "stall_violation", "bounds_violation",
     "out_of_fuel", "edge_proximity",
 )
+_EXTRA_REWARD_TERMS = ("low_agl_dive", "step", "fuel_rtb")
 
 
 class RecordingError(RuntimeError):
@@ -269,6 +270,12 @@ def _extra_fields(cfg: EnvConfig, recurrent: bool, dims: Mapping[str, int]):
     fields = [
         f("reward/diverted", "float32", ("agent",), "1",
           "One on the transition an L1 recovery gate is reached (RewardTerms.diverted); zero in baseline-v0.", ident),
+        f("reward/low_agl_dive", "float32", ("agent",), "1",
+          "Low-altitude steep-dive CFIT risk shaping term (RewardTerms.low_agl_dive).", ident),
+        f("reward/step", "float32", ("agent",), "1",
+          "Episode step index used for gamma-compensated terminal penalties (RewardTerms.step).", ident),
+        f("reward/fuel_rtb", "float32", ("agent",), "1",
+          "Temporary fuel-exhaustion RTB flag freezing reward/cost updates in baseline-v0 (RewardTerms.fuel_rtb).", ident),
         f("resource/outcome", "uint8", ("agent",), "1",
           "The environment's exclusive first terminal outcome so far (0 ongoing, 1 primary, 2 diverted, 3 shot down, "
           "4 terrain, 5 bounds, 6 fuel, 7 timeout, 8 building; env precedence "
@@ -453,6 +460,16 @@ def to_chunk(
     req = ev_np["action_requested"].astype(np.float32, copy=False)
     exe = ev_np["action_executed"].astype(np.float32, copy=False)
     ego = ev_np["obs_ego"].astype(np.float32, copy=False)
+    zeros_agent = np.zeros_like(terms["arrived"], dtype=np.float32)
+    fuel_rtb = np.broadcast_to(
+        terms.get("fuel_rtb", zeros_agent), zeros_agent.shape
+    ).astype(np.float32, copy=False)
+    raw_cost = np.clip(
+        terms["shotdown"] + terms["terrain_violation"]
+        + (terms["building_collision"] if cfg.urban.enabled else 0.0)
+        + terms["bounds_violation"] + terms["out_of_fuel"], 0, 1
+    ).astype(np.float32, copy=False)
+    aircraft_loss_cost = np.where(fuel_rtb > 0.5, np.float32(0.0), raw_cost).astype(np.float32, copy=False)
     out: dict[str, np.ndarray] = {
         "episode/id": episode.astype(np.uint64, copy=False),
         "step/index": step.astype(np.uint32, copy=False),
@@ -465,11 +482,7 @@ def to_chunk(
         "action/executed": exe,
         "cbf/feasible": ev_np["cbf_feasible"].astype(bool, copy=False),
         "cbf/intervention_l2": np.linalg.norm(exe.astype(np.float64) - req.astype(np.float64), axis=-1).astype(np.float32),
-        "constraint_cost/aircraft_loss": np.clip(
-            terms["shotdown"] + terms["terrain_violation"]
-            + (terms["building_collision"] if cfg.urban.enabled else 0.0)
-            + terms["bounds_violation"] + terms["out_of_fuel"], 0, 1
-        ).astype(np.float32, copy=False),
+        "constraint_cost/aircraft_loss": aircraft_loss_cost,
         "status/alive": ev_np["alive"].astype(bool, copy=False),
         "status/reached": ev_np["reached"].astype(bool, copy=False),
         "status/reset": np.asarray(reset, dtype=bool),
@@ -484,6 +497,9 @@ def to_chunk(
     }
     for name in _REWARD_TERMS:
         out[f"reward/{name}"] = terms[name]
+    for name in _EXTRA_REWARD_TERMS:
+        val = terms.get(name, zeros_agent)
+        out[f"reward/{name}"] = np.broadcast_to(val, zeros_agent.shape).astype(np.float32, copy=False)
     if cfg.urban.enabled:
         out["reward/building_collision"] = terms["building_collision"]
     if cfg.resource.enabled:

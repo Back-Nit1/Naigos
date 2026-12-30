@@ -426,6 +426,18 @@ def _spawn(prof, name: str, meta: dict, spec: dict, *, gpu: str) -> str:
     return job_id
 
 
+def _is_full_scale_run(profile_name: str, iterations: int | None, total_env_steps: int | None) -> bool:
+    """True for `full` runs OR smaller profiles overridden past `short`'s scale."""
+    short = runmeta.PROFILES["short"]
+    if profile_name == "full":
+        return True
+    if iterations is not None and int(iterations) > short.iterations:
+        return True
+    if total_env_steps is not None and int(total_env_steps) > short.total_env_steps:
+        return True
+    return False
+
+
 def _review_slots(marker):
     """Use shared atomic slots, including runs started before this gate existed."""
     store = _require_modal().Dict.from_name(SUBMISSION_CLAIMS_DICT, create_if_missing=True)
@@ -442,7 +454,15 @@ def _review_slots(marker):
                 manifest = json.loads(b"".join(volume.read_file(f"{entry.path}/manifest.json")))
             except FileNotFoundError:
                 continue
-            if manifest["profile"] == "full" and manifest["code"] == marker["runtime"]["image_source"]:
+            mcfg = manifest.get("config") or {}
+            if (
+                _is_full_scale_run(
+                    str(manifest.get("profile") or ""),
+                    mcfg.get("iterations"),
+                    mcfg.get("total_env_steps"),
+                )
+                and manifest["code"] == marker["runtime"]["image_source"]
+            ):
                 previous.append((manifest["submitted_utc"], entry.path))
         for index, (_, name) in enumerate(sorted(previous)[:REVIEW_COUNT]):
             store.put(prefix + str(index), name, skip_if_exists=True)
@@ -556,10 +576,10 @@ def submit_prepared(
         print("[gate] working tree is dirty; this run will not be reproducible from its commit")
 
     _check_not_live(name)
-    if prof.name == "full":
+    if _is_full_scale_run(prof.name, prof.iterations, prof.total_env_steps):
         refusal = runmeta.verified_smoke_gate("full", marker, code["commit"])
         if refusal or code != marker["runtime"]["image_source"]:
-            raise SystemExit(refusal or "Full runs require the exact smoke-tested source.")
+            raise SystemExit(refusal or "Full-scale runs require the exact smoke-tested source.")
         _reserve_review_slot(marker, name)
     _claim_submission(name, meta)
     return _spawn(prof, name, meta, spec, gpu=gpu)

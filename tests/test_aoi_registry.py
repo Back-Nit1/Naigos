@@ -114,6 +114,12 @@ def test_every_shipped_definition_file_is_registered():
         assert a.scenario and a.bounds_policy
 
 
+def test_nonfinite_airfield_measurements_are_missing():
+    assert airports._f("1.25") == 1.25
+    for value in ("NaN", "inf", "-inf"):
+        assert airports._f(value) is None
+
+
 def test_opted_in_theatres_drop_military_names_and_airfield_zones(tmp_path):
     a = aoi_mod.aoi_from_file(_write(tmp_path, _doc()))
     for name in ("Example Air Base", "Example Airbase", "Example Air Force Station",

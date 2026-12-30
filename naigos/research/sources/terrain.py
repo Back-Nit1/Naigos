@@ -70,6 +70,7 @@ def _build_copernicus_geotiff(aoi: AOI, resolution: int) -> bytes:
         AWS_NO_SIGN_REQUEST="YES",
         GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR",
         CPL_VSIL_CURL_ALLOWED_EXTENSIONS=".tif",
+        GDAL_HTTP_TIMEOUT="120",
     )
     with env:
         srcs = []
@@ -130,6 +131,9 @@ def _build_dem_geotiff(aoi: AOI, resolution: int) -> bytes:
     import rioxarray  # noqa: F401  (registers the .rio accessor)
     from pyproj import Transformer
 
+    from ..allowlist import check_url
+
+    check_url(BUILDERS["usgs_3dep"][1], aoi.dem_source)
     epsg = utm_epsg(*aoi.center)
     dem = py3dep.get_dem(aoi.bbox, resolution)
     dem = dem.rio.reproject(f"EPSG:{epsg}", resolution=resolution)

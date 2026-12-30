@@ -81,6 +81,11 @@ class PPOConfig:
     # responds to the current violation instead of its history.
     lambda_kp: float = 0.5
     lambda_max: float = 25.0  # hard cap, so a mis-set budget cannot run away
+    # Effective episode window for the CMDP cost rate (`cost_accum / episode_accum`).
+    # Exact below this count (preserving n_steps invariance); above it, old history
+    # decays per completed episode so early curriculum stages cannot shield later
+    # losses or permanently pin lambda at lambda_max. Set <= 0 to disable decay.
+    cost_window_episodes: float = 2000.0
 
 
 class Learner(NamedTuple):
@@ -137,13 +142,54 @@ def masked_mean(x, mask):
 def active_agent_mask(state) -> jax.Array:
     """Agents eligible to contribute one transition to an on-policy update.
 
-    Arrival, safe diversion, and physical loss are all per-agent terminal
-    states even when another aircraft keeps the shared world running. Keeping
-    this definition outside the feedforward collector gives recurrent
-    collectors one terminal convention to reuse without coupling their hidden
-    state implementation to this code path.
+    Arrival, safe diversion, physical loss, and procedural-mission completion /
+    recovery / failure (including per-agent mission deadline timeout) are all
+    per-agent terminal states even when another aircraft keeps the shared world
+    running. Keeping this definition outside the feedforward collector gives
+    recurrent collectors one terminal convention to reuse without coupling
+    their hidden state implementation to this code path.
     """
-    return state.alive & ~state.reached & ~state.resource.diverted
+    return (
+        state.alive
+        & ~state.reached
+        & ~state.resource.diverted
+        & ~state.mission.completed
+        & ~state.mission.recovered
+        & ~state.mission.failed
+        & ~getattr(state, "timed_out", False)
+    )
+
+
+def _update_cost_accum(
+    learner: Learner,
+    cost_delta: jax.Array,
+    ep_delta: jax.Array,
+    window_episodes: float,
+) -> tuple[jax.Array, jax.Array]:
+    """Accumulate CMDP losses and completed episodes with a bounded effective window.
+
+    Below `window_episodes`, totals are exact (invariant to PPO n_steps). Above it,
+    both accumulators scale proportionally to keep effective sample count at
+    `window_episodes`, giving a step-size-invariant per-episode EMA so early
+    curriculum stages neither shield later losses nor lock lambda permanently.
+    """
+    cost_accum = learner.cost_accum + cost_delta
+    episode_accum = learner.episode_accum + ep_delta
+    if window_episodes > 0.0:
+        cap = jnp.asarray(window_episodes, dtype=jnp.float32)
+        scale = jnp.where(episode_accum > cap, cap / jnp.maximum(episode_accum, 1.0), 1.0)
+        cost_accum = cost_accum * scale
+        episode_accum = episode_accum * scale
+    return cost_accum, episode_accum
+
+
+def reset_cost_accum(learner: Learner, decay: float = 0.0) -> Learner:
+    """Reset or decay CMDP accumulators when curriculum difficulty changes."""
+    factor = jnp.asarray(max(float(decay), 0.0), dtype=jnp.float32)
+    return learner._replace(
+        cost_accum=learner.cost_accum * factor,
+        episode_accum=learner.episode_accum * factor,
+    )
 
 
 def completed_agent_mask(live: jax.Array, agent_done: jax.Array) -> jax.Array:
@@ -373,10 +419,14 @@ def _make_feedforward_train(env: NaigosEnv, ppo: PPOConfig, weights: RewardWeigh
         # agent-episode (`live`) -- a step replayed after the agent is
         # already dead/arrived is not a new episode ending.
         live = traj["live"]
-        cost_accum = learner.cost_accum + jnp.sum(traj["c"] * live)
-        episode_accum = learner.episode_accum + jnp.sum(traj["completed"])
-        # j_cost is the average cost per finished episode over the whole run (0 until one
-        # finishes), so it reacts slowly to recent changes.
+        cost_accum, episode_accum = _update_cost_accum(
+            learner,
+            jnp.sum(traj["c"] * live),
+            jnp.sum(traj["completed"]),
+            ppo.cost_window_episodes,
+        )
+        # j_cost is the windowed average cost per finished episode (0 until one
+        # finishes), invariant to PPO n_steps while forgetting stale stages.
         j_cost = jnp.where(episode_accum > 0, cost_accum / jnp.maximum(episode_accum, 1.0), 0.0)
         violation = j_cost - ppo.cost_budget
 
@@ -664,9 +714,13 @@ def _make_recurrent_train(env: NaigosEnv, ppo: PPOConfig, weights: RewardWeights
         )
 
         live = traj["live"]
-        cost_accum = learner.cost_accum + jnp.sum(traj["c"] * live)
-        episode_accum = learner.episode_accum + jnp.sum(traj["completed"])
-        # Same as the feedforward version: divide by finished aircraft episodes. The
+        cost_accum, episode_accum = _update_cost_accum(
+            learner,
+            jnp.sum(traj["c"] * live),
+            jnp.sum(traj["completed"]),
+            ppo.cost_window_episodes,
+        )
+        # Same as the feedforward version: windowed per-episode cost rate. The
         # episodes_completed metric below counts world resets instead.
         j_cost = jnp.where(
             episode_accum > 0,

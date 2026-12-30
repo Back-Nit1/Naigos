@@ -51,6 +51,18 @@ ASSETS = Path(__file__).parent / "assets"
 STATIC_VISUAL_MODES = ("physics", imagery_mod.URBAN_MODE)
 
 
+def _safe_script_json(payload) -> str:
+    """Serialize JSON safely for inline ``<script>`` embedding (prevents ``</script>`` breakout)."""
+    return (
+        json.dumps(payload, separators=(",", ":"))
+        .replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
 def build(data_path: Path, out_path: Path | None = None, aoi: str | None = None,
           visual_mode: str = "physics", camera: str | None = None,
           atmosphere: str | None = None, ambience: str | None = None,
@@ -109,9 +121,9 @@ def build(data_path: Path, out_path: Path | None = None, aoi: str | None = None,
     marker = "/*__EMBED__*/null"
     if marker not in html:
         raise SystemExit(f"{ASSETS / 'cesium.html'} has no {marker} substitution point")
-    html = html.replace(marker, json.dumps(payload, separators=(",", ":")))
+    html = html.replace(marker, _safe_script_json(payload))
 
-    out_path.write_text(html)
+    out_path.write_text(html, encoding="utf-8")
     return out_path
 
 
@@ -183,22 +195,52 @@ def main(argv=None) -> int:
     return 0
 
 
+def make_static_handler(page: Path):
+    """Build a loopback HTTP handler that serves ONLY ``page`` (no directory listing or siblings)."""
+    from http.server import BaseHTTPRequestHandler
+    from urllib.parse import unquote
+
+    target = page.resolve()
+    allowed_paths = {"/", f"/{target.name}"}
+
+    class SinglePageHandler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            req_path = unquote(self.path.partition("?")[0])
+            if req_path not in allowed_paths:
+                self.send_error(404)
+                return
+            try:
+                body = target.read_bytes()
+            except OSError:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(body)
+
+    return SinglePageHandler
+
+
 def serve(page: Path, port: int) -> None:
-    """Serve the artifact's directory on loopback and open it.
+    """Serve ONLY the exported HTML file on loopback and open it.
 
     Not `file://`: CesiumJS builds the terrain mesh and every static geometry in
     web workers, and a page opened from the filesystem has an opaque origin the
     browser will not start them for. The globe then never appears -- the
     envelopes and aircraft float over black space -- which is what opening the
-    artifact directly did before this existed. Loopback only; nothing is
-    exposed beyond this machine.
+    artifact directly did before this existed. Loopback only; only the target
+    HTML file is served (no directory listing and no sibling file exposure).
     """
-    import functools
-    from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+    from http.server import ThreadingHTTPServer
 
-    handler = functools.partial(SimpleHTTPRequestHandler, directory=str(page.parent.resolve()))
-    handler.log_message = lambda *a: None
-    server = ThreadingHTTPServer(("127.0.0.1", port), handler)
+    server = ThreadingHTTPServer(("127.0.0.1", port), make_static_handler(page))
     url = f"http://127.0.0.1:{port}/{page.name}"
     print(f"\n{url}   (static replay, served locally; ctrl-c to stop)")
     webbrowser.open(url)

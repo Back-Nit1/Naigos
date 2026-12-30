@@ -229,9 +229,19 @@ def train_lora(
     return manifest
 
 
+SAFE_ADAPTER_EXTENSIONS = frozenset(
+    {".safetensors", ".json", ".txt", ".model", ".tiktoken", ".md", ".jinja"}
+)
+SAFE_ADAPTER_FILENAMES = frozenset({"LICENSE"})
+_MANIFEST_FILENAME = "naigos_training_manifest.json"
+
+
 def verify_adapter_dir(adapter_dir: str | os.PathLike) -> dict:
     root = Path(adapter_dir)
-    path = root / "naigos_training_manifest.json"
+    if not root.is_dir():
+        raise QwenPlannerError(f"adapter directory does not exist: {root}")
+    root_resolved = root.resolve()
+    path = root_resolved / _MANIFEST_FILENAME
     try:
         manifest = json.loads(path.read_text())
     except (OSError, json.JSONDecodeError) as exc:
@@ -241,13 +251,37 @@ def verify_adapter_dir(adapter_dir: str | os.PathLike) -> dict:
             or manifest.get("base") != {"repo_id": spec["repo_id"], "revision": spec["revision"]}):
         raise QwenPlannerError(f"{path}: adapter is not for the pinned Naigos Qwen base")
     files = manifest.get("files") or []
+    if not isinstance(files, list) or not files:
+        raise QwenPlannerError(f"{path}: adapter manifest lists no files")
+    expected_names: set[str] = {_MANIFEST_FILENAME}
     for row in files:
-        artifact = root / row["name"]
+        if not isinstance(row, dict) or not isinstance(row.get("name"), str):
+            raise QwenPlannerError(f"{path}: malformed file entry {row!r}")
+        name = row["name"]
+        rel = Path(name)
+        if not name or "/" in name or "\\" in name or name in (".", "..") or rel.is_absolute() or rel.name != name:
+            raise QwenPlannerError(f"unsafe adapter artifact filename {name!r}")
+        if name in expected_names:
+            raise QwenPlannerError(f"duplicate or reserved adapter artifact filename {name!r}")
+        suffix = rel.suffix.lower()
+        if suffix not in SAFE_ADAPTER_EXTENSIONS and name not in SAFE_ADAPTER_FILENAMES:
+            raise QwenPlannerError(
+                f"disallowed adapter artifact extension for {name!r}; allowed: "
+                f"{sorted(SAFE_ADAPTER_EXTENSIONS)}"
+            )
+        artifact = root_resolved / name
+        if not artifact.resolve().is_relative_to(root_resolved):
+            raise QwenPlannerError(f"adapter artifact escapes root directory: {name!r}")
         if (not artifact.is_file() or artifact.stat().st_size != row["bytes"]
                 or sha256_file(artifact) != row["sha256"]):
             raise QwenPlannerError(f"adapter artifact failed verification: {artifact}")
+        expected_names.add(name)
+    actual_entries = list(root_resolved.iterdir())
+    unexpected = sorted(p.name for p in actual_entries if p.name not in expected_names or p.is_dir())
+    if unexpected:
+        raise QwenPlannerError(f"unexpected extra files in adapter directory {root}: {unexpected}")
     expected = hashlib.sha256(json.dumps(files, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    if not files or manifest.get("content_sha256") != expected:
+    if manifest.get("content_sha256") != expected:
         raise QwenPlannerError(f"{path}: invalid adapter content identity")
     return manifest
 

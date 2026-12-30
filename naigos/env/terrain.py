@@ -120,7 +120,12 @@ def visibility(
     signal about *how close* it is to breaking the ray.
     """
     c = los_clearance(hmap, tcfg, dcfg, p_from, p_to)
-    return jax.nn.sigmoid(c / dcfg.los_clearance_scale)
+    # Positive clearance means no terrain obstructs the ray; use a tight Fresnel
+    # clear-air scale so flat-terrain ground emitters (~15 m AGL) achieve vis ~ 1
+    # while keeping occluded diffraction (c < 0) governed by los_clearance_scale.
+    pos_scale = jnp.minimum(dcfg.los_clearance_scale, 5.0)
+    scale = jnp.where(c >= 0.0, pos_scale, dcfg.los_clearance_scale)
+    return jax.nn.sigmoid(c / scale)
 
 
 def terrain_gradient(hmap: jax.Array, cfg: TerrainConfig, x: jax.Array, y: jax.Array):

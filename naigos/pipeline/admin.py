@@ -119,8 +119,11 @@ def handle(svc: Services, command: str, args: dict, *, deployed_schedule: dict |
         return coordinator.retry(svc, str(args.get("id")))
     if command == "unlock":
         key = layout.validate_key(str(args.get("key")))
+        force_live = args.get("force_live", False)
+        if not isinstance(force_live, bool):
+            raise AdminError("force_live must be true or false")
         verdict, why, rec = svc.leases.inspect(key)
-        if verdict == "held" and not args.get("force_live"):
+        if verdict == "held" and not force_live:
             raise AdminError(f"{key} is held by a live writer ({why}); refusing to clear it")
         removed = svc.leases.force_clear(key)
         return {"cleared": key, "was": removed, "verdict": verdict, "why": why}
@@ -128,6 +131,9 @@ def handle(svc: Services, command: str, args: dict, *, deployed_schedule: dict |
         from . import snapshot as psnap
 
         sid = layout.validate_snapshot_id(str(args.get("snapshot_id")))
+        allow_existing = args.get("allow_existing", False)
+        if not isinstance(allow_existing, bool):
+            raise AdminError("allow_existing must be true or false")
         cfg, _ = pcfg.load_effective(lay)
         aoi = str(args.get("aoi") or cfg["aoi"])
         if aoi != cfg["aoi"]:
@@ -137,7 +143,7 @@ def handle(svc: Services, command: str, args: dict, *, deployed_schedule: dict |
             rec = psnap.publish_seed(lay, sid, aoi_name=aoi, code=svc.code,
                                      config_digest=pcfg.config_digest(cfg),
                                      stage_digest=pcfg.stage_digest(cfg, "snapshot"),
-                                     allow_existing=bool(args.get("allow_existing")))
+                                     allow_existing=allow_existing)
         finally:
             svc.leases.release(lease)
             svc.commit()

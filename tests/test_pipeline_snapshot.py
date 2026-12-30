@@ -109,6 +109,31 @@ def test_tree_validation_rejects_every_kind_of_defect(tmp_path):
             assert any(n in p for p in problems for n in needles), (label, needles, problems)
 
 
+@pytest.mark.parametrize("path", [r"data\file.json", "C:archive.json", ".", "a\x00b"])
+def test_manifest_paths_must_be_portable_relative_files(path):
+    assert snapshot._safe_rel(path) is None
+    assert snapshot._safe_rel("data/file.json") == "data/file.json"
+
+
+def test_linked_snapshot_artifacts_are_refused(tmp_path, monkeypatch):
+    root = tmp_path / "snapshot"
+    root.mkdir()
+    target = tmp_path / "outside.json"
+    target.write_text("{}")
+    link = root / "linked.json"
+    try:
+        link.symlink_to(target)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        # Windows CI may lack permission to create real symbolic links.
+        link.touch()
+        monkeypatch.setattr(Path, "is_symlink", lambda path: path == link)
+    assert any("linked artifact" in p for p in snapshot.validate_tree(root, "owens_valley"))
+    with pytest.raises(layout.LayoutError, match="linked artifact"):
+        snapshot.content_digest(root)
+
+
 # --- build, publish, immutability ------------------------------------------------
 
 

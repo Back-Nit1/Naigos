@@ -85,7 +85,7 @@ class CBFConfig:
     bounds_margin: float = 3_000.0  # m kept inside the map edge
 
 
-def _envelope_constraints(cbf: CBFConfig, pos, vel, centers, radii, active):
+def _envelope_constraints(cbf: CBFConfig, pos, vel, centers, radii, active, threat_vel=None, psi=None):
     """Build the QP constraints A u >= b that keep the aircraft out of threat circles.
 
     h is the distance to the circle's edge: h = |d| - r. We do not use the
@@ -93,8 +93,11 @@ def _envelope_constraints(cbf: CBFConfig, pos, vel, centers, radii, active):
     gains tuned at 1 km are badly wrong at 100 km. In plain metres, alpha1 and
     alpha2 mean the same thing at any range.
 
-    u = (a_long, a_lat) are accelerations along and across the direction of
-    travel. Returns A with shape (T, 2) and b with shape (T,), one row per threat.
+    u = (a_long, a_lat) are accelerations along and across the aircraft's air
+    heading `psi` (or horizontal velocity direction when `psi` is omitted).
+    `threat_vel`, if given, is (T, 2) threat horizontal velocity so moving
+    interceptors' closing rate enters hdot.
+    Returns A with shape (T, 2) and b with shape (T,), one row per threat.
     """
     d = pos[:2] - centers[:, :2]  # (T, 2)
     rng = jnp.linalg.norm(d, axis=-1) + 1e-6
@@ -103,13 +106,17 @@ def _envelope_constraints(cbf: CBFConfig, pos, vel, centers, radii, active):
     h = rng - r
 
     v = vel[:2]
-    hdot = jnp.sum(dhat * v[None, :], axis=-1)
+    v_rel = v[None, :] - threat_vel if threat_vel is not None else jnp.broadcast_to(v[None, :], d.shape)
+    hdot = jnp.sum(dhat * v_rel, axis=-1)
+    speed2 = jnp.sum(v_rel**2, axis=-1)
 
-    speed2 = jnp.sum(v**2)
-    t_hat = v / (jnp.linalg.norm(v) + 1e-6)
+    if psi is not None:
+        t_hat = jnp.stack([jnp.cos(psi), jnp.sin(psi)])
+    else:
+        t_hat = v / (jnp.linalg.norm(v) + 1e-6)
     n_hat = jnp.stack([-t_hat[1], t_hat[0]])
 
-    # second derivative: hddot = (|v|^2 - hdot^2) / range + dhat . a
+    # second derivative: hddot = (|v_rel|^2 - hdot^2) / range + dhat . a
     A = jnp.stack([jnp.sum(dhat * t_hat[None, :], axis=-1), jnp.sum(dhat * n_hat[None, :], axis=-1)], axis=-1)
     psi1 = hdot + cbf.alpha1 * h
     const = (speed2 - hdot**2) / rng + cbf.alpha1 * hdot + cbf.alpha2 * psi1
@@ -122,36 +129,87 @@ def _envelope_constraints(cbf: CBFConfig, pos, vel, centers, radii, active):
     return A, b
 
 
-def _terrain_constraint(cbf: CBFConfig, cfg: EnvConfig, hmap, pos, psi, speed, gamma):
-    """Return the lowest climb angle (radians) that keeps clear of the ground.
+def _terrain_pullout_bounds(
+    cbf: CBFConfig,
+    cfg: EnvConfig,
+    hmap,
+    pos,
+    psi,
+    speed,
+    gamma,
+    ground_vel=None,
+    authority=1.0,
+):
+    """Unclipped climb-angle demands for (soft margin, hard floor) with lookahead.
 
-    h    = altitude - ground height - floor - margin
-    hdot = V sin(gamma) - V cos(gamma) * slope
+    Combines:
+      1. Continuous HOCBF using the worst of local slope and forward lookahead slope.
+      2. Analytical first-order-lag pull-out stopping distance over [dt, dt + 2*tau]
+         against forward terrain samples so steep dives and approaching ridges
+         immediately command full climb instead of continuing into CFIT.
 
-    gamma is the climb angle (flight-path angle). It follows its command with a
-    delay (tau_gamma), so we solve for the command that changes gamma fast enough.
+    Returns `(gamma_cmd_soft, gamma_cmd_hard)` (both unclipped in radians).
+    `gamma_cmd_hard > gamma_lim` indicates vertical saturation / unrecoverable CFIT.
     """
-    ground = terrain_mod.sample_height(hmap, cfg.terrain, pos[0], pos[1])
+    auth = jnp.maximum(jnp.asarray(authority, dtype=jnp.float32), 1e-3)
+    tau = jnp.maximum(cfg.airframe.tau_gamma / auth, 1e-3)
+    if ground_vel is None:
+        cg = jnp.cos(gamma)
+        ground_vel = jnp.array([speed * cg * jnp.cos(psi), speed * cg * jnp.sin(psi), speed * jnp.sin(gamma)])
+    wind_z = ground_vel[2] - speed * jnp.sin(gamma)
+    horiz_vel = ground_vel[:2]
+    horiz_speed = jnp.linalg.norm(horiz_vel)
+
+    ground0 = terrain_mod.sample_height(hmap, cfg.terrain, pos[0], pos[1])
     gx, gy = terrain_mod.terrain_gradient(hmap, cfg.terrain, pos[0], pos[1])
-    slope = gx * jnp.cos(psi) + gy * jnp.sin(psi)  # ground rise per metre flown
+    dir_xy = horiz_vel / jnp.maximum(horiz_speed, 1e-3)
+    local_slope = gx * dir_xy[0] + gy * dir_xy[1]
 
-    h = pos[2] - ground - cfg.airframe.floor_agl - cbf.terrain_margin
-    # Clearance shrinks when we descend or when the ground rises under us. The
-    # slope is measured only at the current position, so a steeper face further
-    # ahead is missed. Urban mode uses _urban_surface_constraint, which looks ahead.
-    hdot = speed * (jnp.sin(gamma) - jnp.cos(gamma) * slope)
+    # Forward lookahead over one decision step plus two pull-out time constants.
+    horizon = cfg.dt + 2.0 * tau
+    ts = jnp.linspace(cfg.dt, horizon, 8, dtype=jnp.float32)
+    sx = pos[0] + ts * horiz_vel[0]
+    sy = pos[1] + ts * horiz_vel[1]
+    grounds = terrain_mod.sample_height(hmap, cfg.terrain, sx, sy)
+    runs = jnp.maximum(ts * horiz_speed, cfg.terrain.cell)
+    lookahead_slope = jnp.max((grounds - ground0) / runs)
+    slope = jnp.maximum(local_slope, lookahead_slope)
+
+    # 1. Soft-margin HOCBF with wind and worst-case forward slope.
+    h = pos[2] - ground0 - cfg.airframe.floor_agl - cbf.terrain_margin
+    hdot = ground_vel[2] - horiz_speed * slope
     psi1 = hdot + cbf.alpha1_terrain * h
-
-    # The barrier needs hddot >= -alpha1*hdot - alpha2*psi1. Using
-    # gamma_dot = (command - gamma) / tau and hddot ~= V cos(gamma) * gamma_dot,
-    # solve for the command.
     need = -cbf.alpha1_terrain * hdot - cbf.alpha2_terrain * psi1
-    denom = speed * jnp.cos(gamma) / jnp.maximum(cfg.airframe.tau_gamma, 1e-3)
-    gamma_min = gamma + need / jnp.maximum(denom, 1e-3)
-    return jnp.clip(gamma_min, -cfg.airframe.gamma_max, cfg.airframe.gamma_max)
+    denom = jnp.maximum(speed * jnp.cos(gamma) / tau, 1e-3)
+    gamma_hocbf = gamma + need / denom
+
+    # 2. Discrete pull-out clearance along [dt, dt + 2*tau] under first-order lag:
+    #    z(t) ~= z0 + wind_z*t + V*(sin(gamma)*t + cos(gamma)*(gamma_cmd - gamma)*alpha(t))
+    #    where alpha(t) = t - tau*(1 - exp(-t/tau)).
+    beta = tau * (1.0 - jnp.exp(-ts / tau))
+    alpha = jnp.maximum(ts - beta, 1e-3)
+    v_cos = jnp.maximum(speed * jnp.cos(gamma), 1e-3)
+    drift = (wind_z + speed * jnp.sin(gamma)) * ts
+    # Hard floor must NEVER be crossed at any lookahead sample.
+    z_hard = grounds + cfg.airframe.floor_agl
+    gamma_hard_each = gamma + (z_hard - pos[2] - drift) / (v_cos * alpha)
+    gamma_hard = jnp.max(gamma_hard_each)
+    # Soft pull-out adds a speed-scaled buffer so dives arrest smoothly before the hard floor.
+    z_soft = grounds + cfg.airframe.floor_agl + cbf.terrain_margin * jnp.minimum(ts / horizon, 1.0)
+    gamma_soft_each = gamma + (z_soft - pos[2] - drift) / (v_cos * alpha)
+    gamma_soft = jnp.maximum(gamma_hocbf, jnp.max(gamma_soft_each))
+    return gamma_soft, gamma_hard
 
 
-def _bounds_constraints(cbf: CBFConfig, cfg: EnvConfig, pos, vel, bounds=None):
+def _terrain_constraint(cbf: CBFConfig, cfg: EnvConfig, hmap, pos, psi, speed, gamma, ground_vel=None, authority=1.0):
+    """Return the lowest climb angle (radians) that keeps clear of the ground."""
+    gamma_soft, _ = _terrain_pullout_bounds(
+        cbf, cfg, hmap, pos, psi, speed, gamma, ground_vel=ground_vel, authority=authority
+    )
+    return jnp.clip(gamma_soft, -cfg.airframe.gamma_max, cfg.airframe.gamma_max)
+
+
+def _bounds_constraints(cbf: CBFConfig, cfg: EnvConfig, pos, vel, bounds=None, psi=None):
     """Build one QP constraint per map edge, measured as distance to the edge."""
     if bounds is None:
         bounds = jnp.array([0.0, cfg.terrain.extent_x, 0.0, cfg.terrain.extent_y])
@@ -164,7 +222,10 @@ def _bounds_constraints(cbf: CBFConfig, cfg: EnvConfig, pos, vel, bounds=None):
 
     v = vel[:2]
     hdot = normals @ v
-    t_hat = v / (jnp.linalg.norm(v) + 1e-6)
+    if psi is not None:
+        t_hat = jnp.stack([jnp.cos(psi), jnp.sin(psi)])
+    else:
+        t_hat = v / (jnp.linalg.norm(v) + 1e-6)
     n_hat = jnp.stack([-t_hat[1], t_hat[0]])
 
     # An edge is straight, so hddot = normal . acceleration with no extra term.
@@ -180,11 +241,13 @@ def _urban_surface_constraint(cbf, cfg, surface, hmap, pos, psi, speed, gamma, g
     Roof heights jump at walls, so a slope measured at one point is no help.
     Instead this samples the surface from here to where the aircraft will be
     after one decision step plus the climb-angle delay, takes the highest point,
-    and uses the slope up to it. Outside the building data, only terrain is used.
+    and uses the slope up to it plus discrete pull-out clearance.
 
-    Returns (lowest safe climb angle, whether a building is involved).
+    Returns `(gamma_min_clipped, building_involved, gamma_hard_unclipped)`.
     """
-    horizon = cfg.dt + cfg.airframe.tau_gamma / jnp.maximum(authority, 1e-3)
+    auth = jnp.maximum(jnp.asarray(authority, dtype=jnp.float32), 1e-3)
+    tau = jnp.maximum(cfg.airframe.tau_gamma / auth, 1e-3)
+    horizon = cfg.dt + tau
     ahead = pos + horizon * ground_vel
     top0, building0, _ = urban_mod.sample(surface, hmap, cfg.terrain, pos[0], pos[1])
     # Sample along the whole path. Checking only the far end could step over a
@@ -203,9 +266,21 @@ def _urban_surface_constraint(cbf, cfg, surface, hmap, pos, psi, speed, gamma, g
     hdot = ground_vel[2] - jnp.linalg.norm(ground_vel[:2]) * slope
     psi1 = hdot + cbf.alpha1_terrain * h
     need = -cbf.alpha1_terrain * hdot - cbf.alpha2_terrain * psi1
-    denom = speed * jnp.cos(gamma) * authority / jnp.maximum(cfg.airframe.tau_gamma, 1e-3)
-    gamma_min = gamma + need / jnp.maximum(denom, 1e-3)
-    return jnp.clip(gamma_min, -cfg.airframe.gamma_max, cfg.airframe.gamma_max), building0 | building1
+    denom = speed * jnp.cos(gamma) / tau
+    gamma_hocbf = gamma + need / jnp.maximum(denom, 1e-3)
+
+    # Discrete pull-out clearance for samples at t >= dt.
+    ts = jnp.maximum(fractions[1:] * horizon, cfg.dt)
+    beta = tau * (1.0 - jnp.exp(-ts / tau))
+    alpha = jnp.maximum(ts - beta, 1e-3)
+    v_cos = jnp.maximum(speed * jnp.cos(gamma), 1e-3)
+    wind_z = ground_vel[2] - speed * jnp.sin(gamma)
+    drift = (wind_z + speed * jnp.sin(gamma)) * ts
+    # Building impact threshold is top + capsule_radius; terrain floor is top + floor_agl.
+    hard_margin = jnp.where(buildings[1:], cfg.urban.capsule_radius_m, cfg.airframe.floor_agl)
+    gamma_hard = jnp.max(gamma + (tops[1:] + hard_margin - pos[2] - drift) / (v_cos * alpha))
+    gamma_min = jnp.maximum(gamma_hocbf, gamma_hard)
+    return jnp.clip(gamma_min, -cfg.airframe.gamma_max, cfg.airframe.gamma_max), building0 | building1, gamma_hard
 
 
 def _project_qp(u0, A, b, lo, hi, n_iters: int, w=None):
@@ -285,6 +360,8 @@ def filter_action(
     known_centers: jnp.ndarray,  # (T, 3)
     known_radii: jnp.ndarray,  # (T,)
     known_active: jnp.ndarray,  # (T,) bool -- only envelopes the aircraft KNOWS
+    bounds: jnp.ndarray | None = None,
+    known_vel: jnp.ndarray | None = None,  # (T, 2) sensed threat horizontal velocity
 ):
     """Filter one aircraft's action. Returns (safe_action, feasible).
 
@@ -292,49 +369,63 @@ def filter_action(
     """
     af = cfg.airframe
     phi_lim = jnp.arccos(1.0 / af.n_max)
-    a_lat_max = G0 * jnp.tan(phi_lim)
 
-    # Turn the policy's action into the accelerations it is asking for.
+    # Account for bank actuator lag (`tau_bank`) and real speed limits (`v_stall..v_max`).
+    bank_fraction = jnp.minimum(cfg.dt / jnp.maximum(af.tau_bank, 1e-3), 1.0)
     phi_cmd = action[0] * phi_lim
-    a_lat_pol = G0 * jnp.tan(phi_cmd)
+    phi_next = phi + (phi_cmd - phi) * bank_fraction
+    a_lat_pol = G0 * jnp.tan(phi_next)
+    phi_lo = phi + (-phi_lim - phi) * bank_fraction
+    phi_hi = phi + (phi_lim - phi) * bank_fraction
+    a_lat_lo, a_lat_hi = G0 * jnp.tan(phi_lo), G0 * jnp.tan(phi_hi)
+
+    tau_speed = jnp.maximum(af.tau_speed, 1e-3)
     speed_cmd = af.v_stall + 0.5 * (action[2] + 1.0) * (af.v_max - af.v_stall)
-    a_long_pol = (speed_cmd - speed) / af.tau_speed
+    a_long_pol = (speed_cmd - speed) / tau_speed
+    a_long_lo = jnp.maximum(-cbf.a_long_max, (af.v_stall - speed) / tau_speed)
+    a_long_hi = jnp.minimum(cbf.a_long_max, (af.v_max - speed) / tau_speed)
 
     vel = jnp.array([speed * jnp.cos(gamma) * jnp.cos(psi), speed * jnp.cos(gamma) * jnp.sin(psi), speed * jnp.sin(gamma)])
 
     if cbf.enable_envelope:
-        A, b = _envelope_constraints(cbf, pos, vel, known_centers, known_radii, known_active)
+        A, b = _envelope_constraints(
+            cbf, pos, vel, known_centers, known_radii, known_active,
+            threat_vel=known_vel, psi=psi,
+        )
     else:
         A = jnp.zeros((known_centers.shape[0], 2))
         b = jnp.full((known_centers.shape[0],), -1e9)
 
     if cbf.enable_bounds:
-        Ab, bb = _bounds_constraints(cbf, cfg, pos, vel)
+        Ab, bb = _bounds_constraints(cbf, cfg, pos, vel, bounds=bounds, psi=psi)
         A = jnp.concatenate([A, Ab], axis=0)
         b = jnp.concatenate([b, bb], axis=0)
 
-    lo = jnp.array([-cbf.a_long_max, -a_lat_max])
-    hi = jnp.array([cbf.a_long_max, a_lat_max])
+    lo = jnp.array([a_long_lo, a_lat_lo])
+    hi = jnp.array([a_long_hi, a_lat_hi])
     w = jnp.array([cbf.w_long, 1.0])
-    u, feasible = _project_qp(jnp.array([a_long_pol, a_lat_pol]), A, b, lo, hi, cbf.n_iters, w)
+    u, horiz_feasible = _project_qp(jnp.array([a_long_pol, a_lat_pol]), A, b, lo, hi, cbf.n_iters, w)
 
     # Turn the corrected accelerations back into an action.
     a_long, a_lat = u[0], u[1]
-    phi_safe = jnp.arctan(a_lat / G0)
+    next_phi = jnp.arctan(a_lat / G0)
+    phi_safe = phi + (next_phi - phi) / jnp.maximum(bank_fraction, 1e-3)
     a0 = jnp.clip(phi_safe / phi_lim, -1.0, 1.0)
-    speed_safe = jnp.clip(speed + a_long * af.tau_speed, af.v_stall, af.v_max)
+    speed_safe = jnp.clip(speed + a_long * tau_speed, af.v_stall, af.v_max)
     a2 = jnp.clip(2.0 * (speed_safe - af.v_stall) / (af.v_max - af.v_stall) - 1.0, -1.0, 1.0)
 
     a1 = action[1]
+    vert_feasible = jnp.bool_(True)
     if cbf.enable_terrain:
         gamma_from_roc = jnp.arcsin(jnp.clip(af.roc_max / jnp.maximum(speed, af.v_stall), -1.0, 1.0))
         gamma_lim = jnp.minimum(af.gamma_max, gamma_from_roc)
-        gamma_min = _terrain_constraint(cbf, cfg, hmap, pos, psi, speed, gamma)
-        # Only raises the climb command, never lowers it. It is not part of
-        # `feasible`, and it caps at 1.0 even if a steeper climb is needed.
-        a1 = jnp.maximum(a1, jnp.clip(gamma_min / gamma_lim, -1.0, 1.0))
+        gamma_soft, gamma_hard = _terrain_pullout_bounds(
+            cbf, cfg, hmap, pos, psi, speed, gamma, ground_vel=vel, authority=1.0
+        )
+        vert_feasible = gamma_hard <= gamma_lim + 1e-3
+        a1 = jnp.maximum(a1, jnp.clip(gamma_soft / jnp.maximum(gamma_lim, 1e-3), -1.0, 1.0))
 
-    return jnp.stack([a0, a1, a2]), feasible
+    return jnp.stack([a0, jnp.clip(a1, -1.0, 1.0), a2]), horiz_feasible & vert_feasible
 
 
 def filter_action_diagnostics(
@@ -354,6 +445,7 @@ def filter_action_diagnostics(
     estimated_density_ratio,
     bounds,
     urban_surface=None,
+    known_vel=None,
 ):
     """Weather-aware and urban-aware version of `filter_action`.
 
@@ -383,8 +475,8 @@ def filter_action_diagnostics(
     speed_cmd = af.v_stall + 0.5 * (action[2] + 1.0) * (af.v_max - af.v_stall)
     speed_fraction = jnp.minimum(cfg.dt * authority / jnp.maximum(af.tau_speed, 1e-3), 1.0)
     a_long_pol = (speed_cmd - speed) * speed_fraction / jnp.maximum(cfg.dt, 1e-3)
-    a_long_lo = jnp.maximum(-cbf.a_long_max * authority, (af.v_stall - speed) / jnp.maximum(cfg.dt, 1e-3))
-    a_long_hi = jnp.minimum(cbf.a_long_max * authority, (af.v_max - speed) / jnp.maximum(cfg.dt, 1e-3))
+    a_long_lo = jnp.maximum(-cbf.a_long_max * authority, (af.v_stall - speed) * speed_fraction / jnp.maximum(cfg.dt, 1e-3))
+    a_long_hi = jnp.minimum(cbf.a_long_max * authority, (af.v_max - speed) * speed_fraction / jnp.maximum(cfg.dt, 1e-3))
 
     c, s = jnp.cos(gamma), jnp.sin(gamma)
     air_vel = jnp.array([speed * c * jnp.cos(psi), speed * c * jnp.sin(psi), speed * s])
@@ -392,14 +484,17 @@ def filter_action_diagnostics(
     u0 = jnp.array([a_long_pol, a_lat_pol])
 
     if cbf.enable_envelope:
-        At, bt = _envelope_constraints(cbf, pos, ground_vel, known_centers, known_radii, known_active)
+        At, bt = _envelope_constraints(
+            cbf, pos, ground_vel, known_centers, known_radii, known_active,
+            threat_vel=known_vel, psi=psi,
+        )
     else:
         At = jnp.zeros((known_centers.shape[0], 2))
         bt = jnp.full((known_centers.shape[0],), -1e9)
     threat_active = jnp.any(known_active & ((At @ u0) < bt - 1e-3))
 
     if cbf.enable_bounds:
-        Ab, bb = _bounds_constraints(cbf, cfg, pos, ground_vel, bounds)
+        Ab, bb = _bounds_constraints(cbf, cfg, pos, ground_vel, bounds, psi=psi)
         bounds_active = jnp.any((Ab @ u0) < bb - 1e-3)
         A, b = jnp.concatenate([At, Ab], 0), jnp.concatenate([bt, bb], 0)
     else:
@@ -408,7 +503,7 @@ def filter_action_diagnostics(
 
     lo = jnp.array([a_long_lo, a_lat_lo])
     hi = jnp.array([a_long_hi, a_lat_hi])
-    u, feasible = _project_qp(u0, A, b, lo, hi, cbf.n_iters, jnp.array([cbf.w_long, 1.0]))
+    u, horiz_feasible = _project_qp(u0, A, b, lo, hi, cbf.n_iters, jnp.array([cbf.w_long, 1.0]))
 
     # Convert the accelerations back into commands that produce them.
     next_phi = jnp.arctan(u[1] / G0)
@@ -420,27 +515,30 @@ def filter_action_diagnostics(
     a1 = action[1]
     terrain_active = jnp.bool_(False)
     urban_active = jnp.bool_(False)
+    vert_feasible = jnp.bool_(True)
     if cbf.enable_terrain:
+        gamma_from_roc = jnp.arcsin(jnp.clip(af.roc_max / jnp.maximum(speed, af.v_stall), -1.0, 1.0))
+        gamma_lim = jnp.minimum(af.gamma_max, gamma_from_roc) * authority
         if cfg.urban.enabled:
             if urban_surface is None:
                 raise ValueError("urban CBF requires the validated urban obstacle surface")
-            gamma_min, building_ahead = _urban_surface_constraint(
+            gamma_min, building_ahead, gamma_hard = _urban_surface_constraint(
                 cbf, cfg, urban_surface, hmap, pos, psi, speed, gamma, ground_vel, authority
             )
         else:
-            gamma_min = _terrain_constraint(cbf, cfg, hmap, pos, psi, speed, gamma)
+            gamma_soft, gamma_hard = _terrain_pullout_bounds(
+                cbf, cfg, hmap, pos, psi, speed, gamma, ground_vel=ground_vel, authority=authority
+            )
+            gamma_min = jnp.clip(gamma_soft, -af.gamma_max, af.gamma_max)
             building_ahead = jnp.bool_(False)
-        gamma_from_roc = jnp.arcsin(jnp.clip(af.roc_max / jnp.maximum(speed, af.v_stall), -1.0, 1.0))
-        gamma_lim = jnp.minimum(af.gamma_max, gamma_from_roc) * authority
-        # `feasible` covers only the horizontal QP. If the climb needed is more than
-        # the aircraft can do, the command caps at 1.0 and `feasible` is unchanged.
-        # The reason bit means the filter raised the climb, not that it was enough.
+        vert_feasible = gamma_hard <= gamma_lim + 1e-3
         required = jnp.clip(gamma_min / jnp.maximum(gamma_lim, 1e-3), -1.0, 1.0)
         raised = required > action[1] + 1e-6
         a1 = jnp.maximum(a1, required)
         urban_active = raised & building_ahead
         terrain_active = raised & ~building_ahead
 
+    feasible = horiz_feasible & vert_feasible
     bits = jnp.uint16(0)
     bits |= jnp.where(terrain_active, jnp.uint16(CBF_REASON_TERRAIN), jnp.uint16(0))
     bits |= jnp.where(urban_active, jnp.uint16(CBF_REASON_URBAN), jnp.uint16(0))
@@ -474,41 +572,68 @@ def make_policy_filter(cbf: CBFConfig, cfg: EnvConfig, *, urban_surface=None):
 
     Returns (action, feasible), plus reason bits when weather or urban is enabled.
     """
-    from ..env.obs import known_envelopes
+    from ..env.obs import VEL_SCALE, known_envelopes
 
-    vfilt = jax.vmap(filter_action, in_axes=(None, None, None, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+    vfilt = jax.vmap(
+        filter_action,
+        in_axes=(None, None, None, 0, 0, 0, 0, 0, 0, 0, 0, 0, None, 0),
+    )
     physics_diagnostics = cfg.weather.enabled or cfg.urban.enabled
     if cfg.urban.enabled and urban_surface is None:
         raise ValueError("urban CBF requires the validated urban obstacle surface")
+    kind_alt_max = jnp.array([k.alt_max for k in cfg.threat_kinds], dtype=jnp.float32)
+
+    def _sensed_kinematics(obs, blue_pos, blue_psi):
+        centers, radii, active = known_envelopes(cfg, obs, blue_pos, blue_psi)
+        # Reconstruct world-frame threat velocity and engagement ceiling solely from obs + cfg.
+        tv_e = obs.threats[..., 3:5] * VEL_SCALE
+        c, s = jnp.cos(blue_psi)[:, None], jnp.sin(blue_psi)[:, None]
+        vx = tv_e[..., 0] * c - tv_e[..., 1] * s
+        vy = tv_e[..., 0] * s + tv_e[..., 1] * c
+        known_vel = jnp.stack([vx, vy], axis=-1)
+        onehot = obs.threats[..., 9:9 + cfg.n_threat_kinds]
+        alt_max = jnp.sum(onehot * kind_alt_max[None, None, :], axis=-1)
+        has_kind = jnp.sum(onehot, axis=-1) > 0.5
+        within_ceiling = (~has_kind) | (blue_pos[:, None, 2] <= alt_max + 500.0)
+        return centers, radii, active & within_ceiling, known_vel
 
     # The height map differs per world but is shared by the aircraft in it. The
     # urban surface is captured once here, so nothing is read from disk inside jit.
-    def diagnostics(state, action, centers, radii, active):
-        def one(a, p, ps, ga, ph, sp, ce, ra, ac, wi, de):
+    def diagnostics(state, action, centers, radii, active, known_vel):
+        def one(a, p, ps, ga, ph, sp, ce, ra, ac, kv, wi, de):
             return filter_action_diagnostics(
                 cbf, cfg, state.hmap, a, p, ps, ga, ph, sp,
                 ce, ra, ac, wi, de, state.bounds, urban_surface,
+                known_vel=kv,
             )
 
         return jax.vmap(one)(
             action, state.air.pos, state.air.psi, state.air.gamma, state.air.phi, state.air.speed,
-            centers, radii, active,
+            centers, radii, active, known_vel,
             state.weather.estimated_wind_enu, state.weather.estimated_density_ratio,
         )
 
     def action_filter(state, obs, action):
-        centers, radii, active = known_envelopes(cfg, obs, state.air.pos, state.air.psi)
+        centers, radii, active, known_vel = _sensed_kinematics(obs, state.air.pos, state.air.psi)
         if physics_diagnostics:
-            safe, feasible, reasons = diagnostics(state, action, centers, radii, active)
+            safe, feasible, reasons = diagnostics(state, action, centers, radii, active, known_vel)
         else:
             safe, feasible = vfilt(
                 cbf, cfg, state.hmap, action,
                 state.air.pos, state.air.psi, state.air.gamma, state.air.phi, state.air.speed,
-                centers, radii, active,
+                centers, radii, active, state.bounds, known_vel,
             )
         # Aircraft that are down or finished keep their action unchanged. Their
         # `feasible` is forced to False, so count only flying aircraft in statistics.
-        flying = state.alive & ~state.reached & ~state.resource.diverted
+        flying = (
+            state.alive
+            & ~state.reached
+            & ~state.resource.diverted
+            & ~state.mission.completed
+            & ~state.mission.recovered
+            & ~state.mission.failed
+            & ~getattr(state, "timed_out", False)
+        )
         safe = jnp.where(flying[:, None], safe, action)
         feasible = feasible & flying
         if physics_diagnostics:

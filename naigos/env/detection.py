@@ -105,8 +105,13 @@ def detection_probability(
     )
     pd_snr = jax.nn.sigmoid(kind_params["snr_logistic_k"][:, None] * (s - kind_params["snr_threshold_db"][:, None]))
 
-    # radar horizon / terrain masking: the emitter sits ~10 m above its ground
-    emitter = threat_pos + jnp.array([0.0, 0.0, 10.0])
+    # radar horizon / terrain masking: emitter mast sits above threat_pos.z
+    # (elevated higher for ground SAM/missile units in harder runs via emitter_offset).
+    emitter_offset = kind_params.get(
+        "emitter_offset",
+        jnp.full((threat_pos.shape[0],), dcfg.emitter_height_m, dtype=threat_pos.dtype),
+    )
+    emitter = threat_pos.at[:, 2].add(emitter_offset)
     if visibility_fn is None:
         vis = terrain_mod.visibility(hmap, tcfg, dcfg, emitter[:, None, :], jnp.broadcast_to(bp, d.shape))
     else:
@@ -142,8 +147,18 @@ def update_track(
     """
     gain = kind_params["lock_gain"][:, None]
     decay = kind_params["lock_decay"][:, None]
-    d_lock = gain * pd - decay * (1.0 - pd) * lock
-    return jnp.clip(lock + dt * d_lock, 0.0, 1.0)
+    # Exact exponential integration of dL/dt = gain*pd - decay*(1-pd)*L over dt.
+    # Avoids forward-Euler overshoot (where dt*decay >= 1.0 wiped lock to 0 in
+    # one masked step) and keeps track dynamics dt-consistent.
+    a = gain * pd
+    b = decay * (1.0 - pd)
+    e = jnp.exp(-b * dt)
+    phi1 = jnp.where(
+        b * dt > 1e-5,
+        (1.0 - e) / jnp.maximum(b, 1e-12),
+        dt * (1.0 - 0.5 * b * dt),
+    )
+    return jnp.clip(lock * e + a * phi1, 0.0, 1.0)
 
 
 def engagement(
@@ -162,11 +177,18 @@ def engagement(
     per-step kill hazard `hazard` (B,).
     """
     in_range = (slant <= kind_params["lethal_range"][:, None]).astype(jnp.float32)
-    band = (
-        (blue_alt_agl[None, :] >= kind_params["alt_min"][:, None])
-        & (blue_alt_amsl[None, :] <= kind_params["alt_max"][:, None])
-    ).astype(jnp.float32)
-    in_envelope = in_range * band
+    # Above alt_min: full engagement (1.0). Below alt_min (e.g. 30-60 m AGL for
+    # real-theatre medium SAMs): smooth clutter roll-off via sigmoid instead of a
+    # hard 0.0 invulnerability cliff between floor_agl and alt_min.
+    lo_soft = jax.nn.sigmoid(
+        (blue_alt_agl[None, :] - kind_params["alt_min"][:, None])
+        / jnp.maximum(0.25 * kind_params["alt_min"][:, None], 25.0)
+    )
+    above_floor = jnp.where(
+        blue_alt_agl[None, :] >= kind_params["alt_min"][:, None], 1.0, lo_soft
+    )
+    below_ceil = (blue_alt_amsl[None, :] <= kind_params["alt_max"][:, None]).astype(jnp.float32)
+    in_envelope = in_range * above_floor * below_ceil
 
     locked = (lock >= dcfg.lock_threshold).astype(jnp.float32)
     ready = (dwell >= kind_params["reaction_latency"][:, None]).astype(jnp.float32)

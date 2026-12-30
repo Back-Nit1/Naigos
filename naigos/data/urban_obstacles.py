@@ -43,6 +43,7 @@ PAYLOAD_FILE = "payload.bin"
 METADATA_FILE = "metadata.json"
 DESCRIPTOR_FILE = "descriptor.json"
 COMPLETE_FILE = "COMPLETE"
+_ARTIFACT_FILES = {PAYLOAD_FILE, METADATA_FILE, DESCRIPTOR_FILE, COMPLETE_FILE}
 
 #: Fixed payload order. ``uncertainty_m`` is last and present only when the metadata says so.
 _ARRAYS = (
@@ -363,7 +364,7 @@ def _inside(inner: Sequence[float], outer: Sequence[float]) -> bool:
 
 
 def _validate_meta(m: UrbanObstacleMeta) -> None:
-    if not m.aoi_name or not re.match(r"^[a-z0-9_]+$", m.aoi_name):
+    if not re.fullmatch(r"[a-z0-9_]+", m.aoi_name):
         raise UrbanObstacleError(f"bad aoi_name {m.aoi_name!r}")
     if not re.match(r"^[0-9a-f]{10}$", m.aoi_fingerprint):
         raise UrbanObstacleError(f"bad aoi_fingerprint {m.aoi_fingerprint!r}")
@@ -510,7 +511,23 @@ def build_urban_obstacle_grid(meta: UrbanObstacleMeta, *, ground_amsl_m: np.ndar
 
 def artifact_dir(cache_root: str | os.PathLike, aoi_name: str, content_sha256: str) -> Path:
     """``<cache_root>/urban_physics/<aoi>/<content-id>/``; never under ``visual/``."""
-    return Path(cache_root) / CACHE_NAMESPACE / aoi_name / content_sha256[:16]
+    if not re.fullmatch(r"[a-z0-9_]+", aoi_name) or not _SHA.fullmatch(content_sha256):
+        raise UrbanObstacleError("invalid artifact path components")
+    root = Path(cache_root)
+    suffix = Path(CACHE_NAMESPACE) / aoi_name / content_sha256[:16]
+    dest = root / suffix
+    if dest.resolve() != root.resolve() / suffix:
+        raise UrbanObstacleError(f"{dest}: linked artifact directory")
+    return dest
+
+
+def _artifact_files(directory: Path) -> set[str]:
+    names = set()
+    for entry in directory.iterdir():
+        if entry.name not in _ARTIFACT_FILES or entry.is_symlink() or not entry.is_file():
+            raise UrbanObstacleError(f"{directory}: unexpected files or links: {entry.name}")
+        names.add(entry.name)
+    return names
 
 
 def write_urban_obstacles(grid: UrbanObstacleGrid, cache_root: str | os.PathLike) -> Path:
@@ -528,8 +545,9 @@ def write_urban_obstacles(grid: UrbanObstacleGrid, cache_root: str | os.PathLike
             raise UrbanObstacleError(f"{dest} is complete but holds different content")
         return dest
     dest.mkdir(parents=True, exist_ok=True)
-    for stale in dest.iterdir():
-        stale.unlink()  # only ever an unfinished write: COMPLETE is absent
+    # Check every entry before removing any known files from an unfinished write.
+    for stale in _artifact_files(dest):
+        (dest / stale).unlink()
     arrays = {n: getattr(grid, n) for n, _ in _ARRAYS}
     _write_payload(dest / PAYLOAD_FILE, arrays, m.uncertainty_present)
     (dest / METADATA_FILE).write_bytes(canonical_json(m.as_dict()))
@@ -601,9 +619,7 @@ def load_urban_obstacles(path: str | os.PathLike,
     if not marker.is_file() or missing:
         raise UrbanObstacleUnavailable(
             f"{d}: incomplete artifact (missing {missing or []}{'' if marker.is_file() else ' COMPLETE'})")
-    names = {p.name for p in d.iterdir()}
-    if names != {PAYLOAD_FILE, METADATA_FILE, DESCRIPTOR_FILE, COMPLETE_FILE}:
-        raise UrbanObstacleError(f"{d}: unexpected files {sorted(names)}")
+    _artifact_files(d)
 
     meta_bytes = (d / METADATA_FILE).read_bytes()
     try:
@@ -621,6 +637,10 @@ def load_urban_obstacles(path: str | os.PathLike,
     meta_sha = _sha(meta_bytes)
     if meta_sha != desc.get("metadata_sha256"):
         raise UrbanObstacleError(f"{d}: metadata hash mismatch")
+    meta = _meta_from_dict(meta_doc)
+    _validate_meta(meta)
+    if (d / PAYLOAD_FILE).stat().st_size != _layout_bytes(meta):
+        raise UrbanObstacleError(f"{d}: payload size disagrees with grid dimensions")
     payload = (d / PAYLOAD_FILE).read_bytes()
     payload_sha = _sha(payload)
     if payload_sha != desc.get("payload_sha256"):
@@ -631,7 +651,6 @@ def load_urban_obstacles(path: str | os.PathLike,
     if d.name != content[:16]:
         raise UrbanObstacleError(f"{d}: directory name is not the content id {content[:16]}")
 
-    meta = _meta_from_dict(meta_doc)
     if d.parent.name != meta.aoi_name:
         raise UrbanObstacleError(f"{d}: stored under {d.parent.name!r} but built for {meta.aoi_name!r}")
     if len(payload) != _layout_bytes(meta):
@@ -641,7 +660,6 @@ def load_urban_obstacles(path: str | os.PathLike,
     for item in _payload_layout(meta.nx, meta.ny, meta.uncertainty_present):
         raw = mv[item["offset"]: item["offset"] + item["nbytes"]]
         arrays[item["name"]] = np.frombuffer(raw, dtype=item["dtype"]).reshape(item["shape"])
-    _validate_meta(meta)
     _validate_arrays(meta, arrays)
     if expected is not None:
         _check_expected(meta, content, expected)

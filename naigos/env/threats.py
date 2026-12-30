@@ -85,16 +85,22 @@ def _base_kind_table_np(threat_kinds: tuple[ThreatKindConfig, ...]) -> dict[str,
     return out
 
 
+def ground_radar_difficulty(scales: RedScales) -> jax.Array:
+    """Normalized [0, 1] red difficulty derived from `scales.detect` (0.55 -> 1.15)."""
+    return jnp.clip((scales.detect - 0.55) / 0.60, 0.0, 1.0)
+
+
 def kind_param_table(cfg: EnvConfig, scales: RedScales | None = None) -> dict[str, jax.Array]:
     """(N_THREAT_KINDS,) arrays, one per ThreatKindConfig field, with the red
     curriculum scales already applied.
 
     The curriculum (prompt.md s4 v2) turns red difficulty up by scaling these:
     longer detection reach, tighter lethal envelope, faster reaction, faster
-    interceptors. `scales` defaults to `cfg`'s own fields -- every one-off
-    caller (the demo, `scripts/`, tests) still just passes `cfg`. The hot
-    training path (`naigos.env.flight_env`) passes the traced value carried in
-    `EnvState` instead, so annealing it retraces this table rather than
+    interceptors, and higher ground-missile radar elevation / vertical tracking
+    ceiling in harder runs. `scales` defaults to `cfg`'s own fields -- every
+    one-off caller (the demo, `scripts/`, tests) still just passes `cfg`. The
+    hot training path (`naigos.env.flight_env`) passes the traced value carried
+    in `EnvState` instead, so annealing it retraces this table rather than
     recompiling it (next-steps.md G-4).
     """
     if scales is None:
@@ -105,6 +111,15 @@ def kind_param_table(cfg: EnvConfig, scales: RedScales | None = None) -> dict[st
     table["lethal_range"] = table["lethal_range"] * scales.lethal
     table["reaction_latency"] = table["reaction_latency"] * scales.latency
     table["speed"] = table["speed"] * scales.speed
+    # Harder runs elevate ground SAM/missile radar emitters and raise their
+    # vertical tracking ceiling so high-altitude camping stays contested.
+    hard = ground_radar_difficulty(scales)
+    ground_mask = 1.0 - table["airborne"]
+    table["alt_max"] = table["alt_max"] * (1.0 + cfg.red_ground_alt_boost * hard * ground_mask)
+    table["emitter_offset"] = (
+        cfg.detection.emitter_height_m
+        + ground_mask * cfg.detection.ground_emitter_boost_m * hard
+    )
     return table
 
 

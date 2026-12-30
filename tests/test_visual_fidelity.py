@@ -67,6 +67,15 @@ def payload(recording):
 # --- models are the normal path ---------------------------------------------------------
 
 
+def test_linked_model_is_unavailable_to_live_and_static_viewers(tmp_path, monkeypatch):
+    monkeypatch.setattr(models, "MODELS_DIR", tmp_path)
+    spec = next(iter(models.REGISTRY.values()))
+    spec.path.write_bytes(b"unrelated data")
+    monkeypatch.setattr(Path, "is_symlink", lambda path: path == spec.path)
+    assert models.served_file(models.MODEL_ROUTE + spec.file) is None
+    assert models.page_registry(inline=True)["models"][spec.key]["uri"] is None
+
+
 def test_aircraft_and_threats_are_models_with_markers_only_as_fallback():
     """Point markers survive only for a model whose probe failed, or under the
     x-ray / photorealistic / see-through-city override. No model is exempt from

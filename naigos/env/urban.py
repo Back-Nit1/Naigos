@@ -140,7 +140,9 @@ def los_clearance(
 
 def visibility(surface, hmap, tcfg, dcfg, p_from, p_to):
     c = los_clearance(surface, hmap, tcfg, dcfg, p_from, p_to)
-    return jax.nn.sigmoid(c / dcfg.los_clearance_scale)
+    pos_scale = jnp.minimum(dcfg.los_clearance_scale, 5.0)
+    scale = jnp.where(c >= 0.0, pos_scale, dcfg.los_clearance_scale)
+    return jax.nn.sigmoid(c / scale)
 
 
 def mechanical_wake_intensity(surface: UrbanSurface, hmap, tcfg: TerrainConfig, pos, mean_wind_enu):

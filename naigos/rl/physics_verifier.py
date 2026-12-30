@@ -123,8 +123,9 @@ def verify_physics_trace(
         elif expected_urban_digest and urban_grid.hashes.content_sha256 != expected_urban_digest:
             mismatches.append("urban artifact digest mismatch")
 
+    agents = np.asarray(traj["pos"]).shape[1]
+    prev_frozen = np.zeros(agents, dtype=bool)
     if cfg.mission.enabled:
-        agents = np.asarray(traj["pos"]).shape[1]
         mission_stage = np.zeros(agents, dtype=np.int32)
         mission_dwell = np.zeros(agents, dtype=np.float64)
         mission_completed = np.zeros(agents, dtype=bool)
@@ -187,11 +188,15 @@ def verify_physics_trace(
             path = np.asarray(traj["gamma_before"][t], dtype=np.float64).copy()
             bank = np.asarray(traj["phi_before"][t], dtype=np.float64).copy()
             fuel = np.asarray(traj["fuel_before_transition"][t], dtype=np.float64).copy()
-            action = np.clip(np.asarray(traj["action_executed"][t], dtype=np.float64), -1.0, 1.0)
+            action = np.clip(
+                np.nan_to_num(np.asarray(traj["action_executed"][t], dtype=np.float64), nan=0.0, posinf=1.0, neginf=-1.0),
+                -1.0, 1.0,
+            )
             multiplier = np.asarray(traj["burn_multiplier"][t], dtype=np.float64)
             authority = np.clip(np.sqrt(np.clip(rho, 0.35, 1.25)), 0.55, 1.10)
             h = cfg.dt / cfg.substeps
             for _ in range(cfg.substeps):
+                was_dry = fuel <= 0.0
                 phi_cmd = action[:, 0] * np.arccos(1.0 / af.n_max)
                 gamma_lim = np.minimum(
                     af.gamma_max,
@@ -201,24 +206,25 @@ def verify_physics_trace(
                 speed_cmd = af.v_stall + 0.5 * (action[:, 2] + 1.0) * (af.v_max - af.v_stall)
                 bank += (phi_cmd - bank) * np.minimum(h * authority / af.tau_bank, 1.0)
                 path += (gamma_cmd - path) * np.minimum(h * authority / af.tau_gamma, 1.0)
-                v += (speed_cmd - v) * np.minimum(h * authority / af.tau_speed, 1.0)
+                v_next = v + (speed_cmd - v) * np.minimum(h * authority / af.tau_speed, 1.0)
                 true_stall = af.v_stall / np.maximum(np.sqrt(np.clip(rho, 0.35, 1.25)), 0.5)
-                v = np.clip(v, true_stall, af.v_max)
+                v = np.where(was_dry, np.maximum(v - 5.0 * h, true_stall), np.clip(v_next, true_stall, af.v_max))
                 path = np.clip(path, -af.gamma_max, af.gamma_max)
+                path = np.where(was_dry, np.minimum(path, 0.0), path)
                 heading += h * (9.80665 * np.tan(bank) / np.maximum(v, true_stall))
                 heading = np.arctan2(np.sin(heading), np.cos(heading))
                 cg2 = np.cos(path)
                 av = np.stack([v * cg2 * np.cos(heading), v * cg2 * np.sin(heading), v * np.sin(path)], -1)
                 p += h * (av + wind + want_gust)
                 p[:, 2] = np.minimum(p[:, 2], af.ceiling)
-                throttle = np.clip((v - true_stall) / np.maximum(af.v_max - true_stall, 1.0), 0.0, 1.0)
+                throttle = np.clip((v - af.v_stall) / np.maximum(af.v_max - af.v_stall, 1.0), 0.0, 1.0)
                 load = 1.0 / np.maximum(np.cos(bank), 1e-3)
                 demand = np.clip(1.0 / np.clip(rho, 0.35, 1.25), 0.8, 2.0)
                 burn = (af.burn_base + af.burn_throttle * throttle * demand
                         + af.burn_maneuver * np.abs(load - 1.0) / authority)
                 fuel = np.maximum(fuel - h * burn * multiplier, 0.0)
-                v = np.where(fuel <= 0.0, np.maximum(v - 5.0 * h, true_stall), v)
-            frozen = np.all(np.abs(pos - p0) < 1e-8, axis=-1)
+                v = np.where((fuel <= 0.0) & ~was_dry, np.maximum(v - 5.0 * h, true_stall), v)
+            frozen = prev_frozen
             errs = np.stack([
                 np.max(np.abs(p - pos), axis=-1), np.abs(v - speed),
                 np.abs(path - gamma), np.abs(bank - np.asarray(traj["phi"][t])),
@@ -264,23 +270,22 @@ def verify_physics_trace(
                 | np.asarray(terms.bounds_violation[t], dtype=bool)
                 | (np.asarray(terms.out_of_fuel[t], dtype=bool) if cfg.resource.enabled else False)
             )
+            recovery_event = np.asarray(terms.diverted[t], dtype=bool)
             if cfg.mission.family == "recovery":
                 primary_now = np.zeros(agents, dtype=bool)
-                recovered_now = np.asarray(terms.diverted[t], dtype=bool) & active & ~loss
                 expected_stage = mission_stage
                 expected_dwell = mission_dwell
             elif cfg.mission.family == "time_on_station":
                 expected_dwell = np.where(inside & active, mission_dwell + cfg.dt, 0.0)
                 primary_now = (expected_dwell >= cfg.mission.dwell_required_s) & active & ~loss
-                recovered_now = np.zeros(agents, dtype=bool)
                 expected_stage = mission_stage
             else:
                 reached = inside & active & ~loss
                 last = mission_stage >= count - 1
                 primary_now = reached & last
-                recovered_now = np.zeros(agents, dtype=bool)
                 expected_stage = np.where(reached & ~last, mission_stage + 1, mission_stage)
                 expected_dwell = np.zeros(agents, dtype=np.float64)
+            recovered_now = recovery_event & active & ~loss & ~primary_now
             completed_next = mission_completed | primary_now
             recovered_next = mission_recovered | recovered_now
             deadline = np.asarray(traj["mission_deadline_step"][t])
@@ -322,6 +327,16 @@ def verify_physics_trace(
             mission_recovered = recovered_next
             mission_failed = failed_next
             mission_outcome = outcome_next
+
+        # Update pre-step frozen mask for t+1 from actual terminal flags,
+        # never from |pos - p0| < 1e-8 (which silently skips stationary live steps).
+        alive_t = np.asarray(traj["alive"][t], dtype=bool) if "alive" in traj else np.ones(agents, dtype=bool)
+        reached_t = np.asarray(traj["reached"][t], dtype=bool) if "reached" in traj else np.zeros(agents, dtype=bool)
+        diverted_t = np.asarray(traj["diverted"][t], dtype=bool) if "diverted" in traj else np.zeros(agents, dtype=bool)
+        next_frozen = (~alive_t) | reached_t | diverted_t
+        if cfg.mission.enabled:
+            next_frozen = next_frozen | mission_completed | mission_recovered | mission_failed
+        prev_frozen = prev_frozen | next_frozen
 
     return PhysicsVerificationReport(
         steps=steps,

@@ -43,6 +43,9 @@ def intent_for_label(label: str) -> PlannerIntent:
     return _BY_LABEL[label]
 
 
+MIN_WAYPOINT_CLEARANCE_M = 200.0
+
+
 def route_waypoint(
     position_xyz,
     primary_objective_xyz,
@@ -51,6 +54,7 @@ def route_waypoint(
     *,
     target_ground_m: float,
     lookahead_m: float = 30_000.0,
+    min_clearance_m: float = MIN_WAYPOINT_CLEARANCE_M,
 ) -> np.ndarray:
     """Map an intent to a clipped intermediate routing objective.
 
@@ -67,6 +71,8 @@ def route_waypoint(
     bounds = np.asarray(bounds_xyxy, dtype=np.float64)
     if pos.shape != (3,) or objective.shape != (3,) or bounds.shape != (4,):
         raise ValueError("position/objective must be xyz triples and bounds must be [xmin,xmax,ymin,ymax]")
+    if not np.isfinite(target_ground_m) or not np.isfinite(min_clearance_m) or min_clearance_m < 0.0:
+        raise ValueError("target_ground_m must be finite and min_clearance_m must be finite non-negative")
     along = objective[:2] - pos[:2]
     distance = float(np.linalg.norm(along))
     if not np.isfinite(distance) or distance <= 1e-6:
@@ -76,5 +82,7 @@ def route_waypoint(
     xy = pos[:2] + along * min(lookahead_m, distance) + left * intent.cross_track_m
     xy[0] = np.clip(xy[0], bounds[0], bounds[1])
     xy[1] = np.clip(xy[1], bounds[2], bounds[3])
-    z = target_ground_m + intent.altitude_m if intent.altitude_reference == "agl" else intent.altitude_m
+    floor_z = float(target_ground_m) + float(min_clearance_m)
+    raw_z = float(target_ground_m) + intent.altitude_m if intent.altitude_reference == "agl" else intent.altitude_m
+    z = max(raw_z, floor_z)
     return np.array([xy[0], xy[1], z], dtype=np.float32)

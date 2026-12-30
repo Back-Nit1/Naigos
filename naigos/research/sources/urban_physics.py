@@ -31,7 +31,7 @@ from typing import Any
 import numpy as np
 
 from .. import cache
-from ..allowlist import check_url
+from ..allowlist import check_url, checked_request
 from ..aoi import AOI
 from ...data import urban_obstacles as uo
 
@@ -207,7 +207,6 @@ def ept_nodes(collection: str, root_bounds: list[float], bbox_3857: tuple[float,
 def _read_node(collection: str, key: str, gs: GridSpec, structure_classes: tuple[int, ...]):
     """One EPT node, reduced straight to the grid: per-cell structure max/count, ground sum/count."""
     import laspy
-    import requests
     from pyproj import Transformer
 
     url = f"{EPT_BASE}/{collection}/ept-data/{key}.laz"
@@ -215,7 +214,10 @@ def _read_node(collection: str, key: str, gs: GridSpec, structure_classes: tuple
     last = None
     for attempt in range(4):
         try:
-            r = requests.get(url, timeout=120, headers={"User-Agent": cache.USER_AGENT})
+            r = checked_request(
+                "GET", url, "usgs_3dep_lidar", timeout=120,
+                headers={"User-Agent": cache.USER_AGENT},
+            )
             r.raise_for_status()
             break
         except Exception as exc:  # network retry; the failure is re-raised below if persistent
@@ -250,11 +252,11 @@ def _gps_date(t: float) -> str | None:
 
 def ept_last_modified(collection: str) -> str:
     """HTTP Last-Modified of the collection's ept.json: when this EPT copy was built."""
-    import requests
-
     url = f"{EPT_BASE}/{collection}/ept.json"
-    check_url(url, "usgs_3dep_lidar")
-    r = requests.head(url, timeout=60, headers={"User-Agent": cache.USER_AGENT})
+    r = checked_request(
+        "HEAD", url, "usgs_3dep_lidar", timeout=60,
+        headers={"User-Agent": cache.USER_AGENT},
+    )
     r.raise_for_status()
     lm = r.headers.get("Last-Modified")
     return dt.datetime.strptime(lm, "%a, %d %b %Y %H:%M:%S GMT").date().isoformat() if lm else "unknown"

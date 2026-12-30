@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
 from naigos.research.sources.atmosphere import (
-    effective_earth_factor, moist_air_density, refractivity_n_units,
+    derive_profile, effective_earth_factor, moist_air_density, refractivity_n_units,
     saturation_vapour_pressure_pa,
 )
 
@@ -44,3 +47,14 @@ def test_refractivity_surface_range_and_lapse():
     n_low = float(refractivity_n_units(np.array(101325.0), np.array(288.15), np.array(50.0)))
     n_high = float(refractivity_n_units(np.array(50000.0), np.array(255.0), np.array(50.0)))
     assert n_high < n_low
+
+
+@pytest.mark.parametrize("temperatures", [[15], [[15], [16]], [15, float("inf")]])
+def test_rejects_invalid_hourly_series(tmp_path, temperatures):
+    path = tmp_path / "weather.json"
+    path.write_text(json.dumps({"hourly": {
+        "time": ["00:00", "01:00"],
+        "temperature_1000hPa": temperatures,
+    }}))
+    with pytest.raises(ValueError, match="invalid hourly series temperature_1000hPa"):
+        derive_profile(SimpleNamespace(abs_path=path))

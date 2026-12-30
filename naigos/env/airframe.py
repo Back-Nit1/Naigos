@@ -56,7 +56,7 @@ def decode_action(cfg: AirframeConfig, action: jax.Array, speed: jax.Array):
                  rate-of-climb limit (which bites at low speed)
     action[2] -> speed command between stall and v_max
     """
-    a = jnp.clip(action, -1.0, 1.0)
+    a = jnp.clip(jnp.nan_to_num(action, nan=0.0, posinf=1.0, neginf=-1.0), -1.0, 1.0)
     phi_lim = jnp.arccos(1.0 / cfg.n_max)
     phi_cmd = a[..., 0] * phi_lim
 
@@ -84,6 +84,7 @@ def step(
     transition without a second fuel calculation in the environment.
     """
     phi_cmd, gamma_cmd, speed_cmd = decode_action(cfg, action, st.speed)
+    was_dry = st.fuel <= 0.0
 
     # first-order actuator lags
     # Controls do not respond instantly (first-order lag). Each step, bank, climb
@@ -91,7 +92,12 @@ def step(
     # command the aircraft can keep descending for several steps.
     phi = st.phi + (phi_cmd - st.phi) * jnp.minimum(dt / cfg.tau_bank, 1.0)
     gamma = st.gamma + (gamma_cmd - st.gamma) * jnp.minimum(dt / cfg.tau_gamma, 1.0)
-    speed = st.speed + (speed_cmd - st.speed) * jnp.minimum(dt / cfg.tau_speed, 1.0)
+    speed_powered = st.speed + (speed_cmd - st.speed) * jnp.minimum(dt / cfg.tau_speed, 1.0)
+
+    # Out of fuel before this substep: no thrust acceleration and no climb power;
+    # the airframe glides down toward stall speed (capped at level/descent).
+    speed = jnp.where(was_dry, jnp.maximum(st.speed - 5.0 * dt, cfg.v_stall), speed_powered)
+    gamma = jnp.where(was_dry, jnp.minimum(gamma, 0.0), gamma)
 
     # envelope clamps (violations are recorded by the verifier, not silently ok)
     speed = jnp.clip(speed, cfg.v_stall, cfg.v_max)
@@ -114,9 +120,9 @@ def step(
     burn = cfg.burn_base + cfg.burn_throttle * throttle + cfg.burn_maneuver * jnp.abs(n - 1.0)
     fuel = jnp.maximum(st.fuel - dt * burn * burn_multiplier, 0.0)
 
-    # out of fuel: the airframe glides, it does not hover
-    dry = (fuel <= 0.0).astype(jnp.float32)
-    speed = speed * (1 - dry) + jnp.maximum(speed - 5.0 * dt, cfg.v_stall) * dry
+    # Fuel exhausted during this substep: begin decelerating toward stall speed.
+    crossed_dry = (~was_dry) & (fuel <= 0.0)
+    speed = jnp.where(crossed_dry, jnp.maximum(speed - 5.0 * dt, cfg.v_stall), speed)
 
     return AircraftState(pos=pos, speed=speed, psi=psi, gamma=gamma, phi=phi, fuel=fuel)
 
@@ -145,12 +151,16 @@ def step_atmosphere(
     authority = jnp.clip(jnp.sqrt(rho), 0.55, 1.10)
     phi_cmd, gamma_cmd, speed_cmd = decode_action(cfg, action, st.speed)
     gamma_cmd = gamma_cmd * authority
+    was_dry = st.fuel <= 0.0
 
     phi = st.phi + (phi_cmd - st.phi) * jnp.minimum(dt * authority / cfg.tau_bank, 1.0)
     gamma = st.gamma + (gamma_cmd - st.gamma) * jnp.minimum(dt * authority / cfg.tau_gamma, 1.0)
-    speed = st.speed + (speed_cmd - st.speed) * jnp.minimum(dt * authority / cfg.tau_speed, 1.0)
+    speed_powered = st.speed + (speed_cmd - st.speed) * jnp.minimum(dt * authority / cfg.tau_speed, 1.0)
 
     true_stall = cfg.v_stall / jnp.maximum(jnp.sqrt(rho), 0.5)
+    speed = jnp.where(was_dry, jnp.maximum(st.speed - 5.0 * dt, true_stall), speed_powered)
+    gamma = jnp.where(was_dry, jnp.minimum(gamma, 0.0), gamma)
+
     speed = jnp.clip(speed, true_stall, cfg.v_max)
     gamma = jnp.clip(gamma, -cfg.gamma_max, cfg.gamma_max)
     psi = st.psi + dt * (G0 * jnp.tan(phi) / jnp.maximum(speed, true_stall))
@@ -165,7 +175,9 @@ def step_atmosphere(
     pos = st.pos + dt * (air_vel + mean_wind_enu + gust_enu)
     pos = pos.at[..., 2].set(jnp.minimum(pos[..., 2], cfg.ceiling))
 
-    throttle = jnp.clip((speed - true_stall) / jnp.maximum(cfg.v_max - true_stall, 1.0), 0.0, 1.0)
+    # Reference sea-level v_stall so flying at a higher thin-air true_stall still
+    # incurs propulsive demand instead of collapsing throttle to 0.
+    throttle = jnp.clip((speed - cfg.v_stall) / jnp.maximum(cfg.v_max - cfg.v_stall, 1.0), 0.0, 1.0)
     n = load_factor(phi)
     propulsive_demand = jnp.clip(1.0 / rho, 0.8, 2.0)
     burn = (
@@ -174,8 +186,8 @@ def step_atmosphere(
         + cfg.burn_maneuver * jnp.abs(n - 1.0) / authority
     )
     fuel = jnp.maximum(st.fuel - dt * burn * burn_multiplier, 0.0)
-    dry = (fuel <= 0.0).astype(jnp.float32)
-    speed = speed * (1 - dry) + jnp.maximum(speed - 5.0 * dt, true_stall) * dry
+    crossed_dry = (~was_dry) & (fuel <= 0.0)
+    speed = jnp.where(crossed_dry, jnp.maximum(speed - 5.0 * dt, true_stall), speed)
     return AircraftState(pos=pos, speed=speed, psi=psi, gamma=gamma, phi=phi, fuel=fuel)
 
 

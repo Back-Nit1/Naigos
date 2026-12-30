@@ -678,10 +678,10 @@ def publish_dynamic_checkpoint(
         recorded_ckpt = str(target)
 
     payload = {
-        "checkpoint": recorded_ckpt,
         "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "agent_notes": [PANIC_DIVE_AGENT_NOTE],
         **(meta or {}),
+        "checkpoint": recorded_ckpt,
     }
     runmeta.write_json(dest / DYNAMIC_POINTER_META, payload)
 
@@ -693,7 +693,8 @@ def publish_dynamic_checkpoint(
             if entry.is_symlink():
                 continue
             try:
-                if entry.resolve() == target:
+                # A published checkpoint can be nested inside a checkpoint directory.
+                if target.is_relative_to(entry.resolve()):
                     continue
             except OSError:
                 continue

@@ -94,6 +94,19 @@ class Theatre:
         return [a for a in self.airfields if a.usable_as_departure]
 
 
+def _contained_cache_path(rel_path: str, label: str) -> Path:
+    if not isinstance(rel_path, str) or not rel_path or "\x00" in rel_path:
+        raise ValueError(f"unsafe {label} path {rel_path!r}")
+    rel = Path(rel_path)
+    if rel.is_absolute() or rel.drive:
+        raise ValueError(f"unsafe absolute {label} path {rel_path!r}")
+    root = _cache.cache_dir()
+    path = root / rel
+    if not path.resolve().is_relative_to(root.resolve()):
+        raise ValueError(f"unsafe {label} path {rel_path!r}: escapes {root}")
+    return path
+
+
 def _dem_artifact(
     aoi: str | None = None,
     comp: dict[str, Any] | None = None,
@@ -106,7 +119,7 @@ def _dem_artifact(
     art = npz[0]
     # Looked up at call time, not bound at import: the cache root can be
     # pointed at a snapshot (`naigos.research.roots`) after this module loads.
-    path = _cache.cache_dir() / art["path"]
+    path = _contained_cache_path(art["path"], "DEM artifact")
     if not path.exists():
         raise FileNotFoundError(f"{path} missing; run `naigos-research` to rebuild the cache")
     expected = art.get("sha256")
@@ -144,7 +157,10 @@ def load_urban_obstacles_for(aoi_name: str) -> UrbanObstacleGrid | None:
     p = comp["parameters"]
     if p["aoi_fingerprint"] != aoi.fingerprint:
         raise UrbanObstacleUnavailable(f"{aoi_name}: component was built for another AOI fingerprint")
-    path = _cache.cache_dir() / p["artifact_dir"]
+    try:
+        path = _contained_cache_path(p["artifact_dir"], "urban obstacle artifact_dir")
+    except ValueError as exc:
+        raise UrbanObstacleUnavailable(f"{aoi_name}: {exc}") from None
     return load_urban_obstacles(path, ExpectedFrame(
         aoi_name=aoi.name, aoi_fingerprint=aoi.fingerprint, utm_epsg=p["utm_epsg"],
         aoi_bounds_wgs84=aoi.bbox, content_sha256=p["content_sha256"]))

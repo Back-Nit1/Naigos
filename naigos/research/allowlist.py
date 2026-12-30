@@ -8,7 +8,8 @@ source that is not listed here cannot enter the cache, and therefore cannot ente
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from urllib.parse import urlparse
+from typing import Any
+from urllib.parse import urljoin, urlparse
 
 
 @dataclass(frozen=True)
@@ -288,20 +289,120 @@ class SourceNotAllowed(RuntimeError):
     """Raised when a fetch targets a host outside the allowlist."""
 
 
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+
 def check_url(url: str, source_key: str) -> Source:
-    """Validate that ``url`` belongs to the allowlisted ``source_key``. Returns the source."""
+    """Validate that ``url`` belongs to the allowlisted ``source_key``. Returns the source.
+
+    Rejects plaintext schemes, backslashes (which trigger ``urlparse`` vs ``urllib3``
+    host-parsing differentials), embedded userinfo, non-443 ports, whitespace/control
+    characters, and hosts outside ``ALLOWLIST[source_key].hosts``.
+    """
     if source_key not in ALLOWLIST:
         raise SourceNotAllowed(f"unknown source key {source_key!r}; allowlist={sorted(ALLOWLIST)}")
+    if not isinstance(url, str) or not url:
+        raise SourceNotAllowed("empty or non-string URL")
+    if "\\" in url or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url):
+        raise SourceNotAllowed(f"{url!r} contains disallowed backslash or control/whitespace characters")
+
     src = ALLOWLIST[source_key]
     parsed = urlparse(url)
     if parsed.scheme != "https":
         raise SourceNotAllowed(f"{url!r} is not https; refusing plaintext fetch")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise SourceNotAllowed(f"{url!r} contains disallowed userinfo")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise SourceNotAllowed(f"{url!r} has malformed port: {exc}") from exc
+    if port not in (None, 443):
+        raise SourceNotAllowed(f"{url!r} uses disallowed port {port}; only 443 is permitted")
+
     host = (parsed.hostname or "").lower()
+    if not host or parsed.netloc.lower() not in (host, f"{host}:443"):
+        raise SourceNotAllowed(f"{url!r} has non-canonical authority {parsed.netloc!r}")
+
+    # Cross-check with urllib3's canonical URL parser (used by `requests`) so no
+    # parser differential can route a fetch to a different host than `urlparse`.
+    try:
+        from urllib3.util import parse_url as _urllib3_parse_url
+    except ImportError:
+        _urllib3_parse_url = None
+    if _urllib3_parse_url is not None:
+        try:
+            u3 = _urllib3_parse_url(url)
+        except Exception as exc:
+            raise SourceNotAllowed(f"{url!r} failed canonical URL parsing: {exc}") from exc
+        if (
+            (u3.scheme or "").lower() != "https"
+            or u3.auth is not None
+            or u3.port not in (None, 443)
+            or (u3.host or "").lower() != host
+        ):
+            raise SourceNotAllowed(
+                f"{url!r} parsed inconsistently (urlparse host={host!r}, urllib3 host={u3.host!r})"
+            )
+
     if host not in src.hosts:
         raise SourceNotAllowed(
             f"host {host!r} is not allowlisted for source {source_key!r} (allowed: {src.hosts})"
         )
     return src
+
+
+def checked_request(
+    method: str,
+    url: str,
+    source_key: str,
+    *,
+    max_redirects: int = 5,
+    **kwargs: Any,
+):
+    """Execute an HTTP request via ``requests`` with ``check_url`` enforced on every hop.
+
+    Never lets ``requests`` follow redirects blindly: ``allow_redirects`` is forced to
+    ``False`` and each 3xx ``Location`` target is resolved and re-checked through
+    :func:`check_url` before following.
+    """
+    import requests  # imported lazily so `data`-only installs need no HTTP stack
+
+    req_kwargs = dict(kwargs)
+    req_kwargs.pop("allow_redirects", None)
+    current_url = url
+    current_method = method.upper()
+    for _hop in range(max_redirects + 1):
+        check_url(current_url, source_key)
+        fn = {
+            "GET": requests.get,
+            "HEAD": requests.head,
+            "POST": requests.post,
+        }.get(current_method)
+        if fn is not None:
+            resp = fn(current_url, allow_redirects=False, **req_kwargs)
+        else:
+            resp = requests.request(current_method, current_url, allow_redirects=False, **req_kwargs)
+        headers = getattr(resp, "headers", None) or {}
+        location = headers.get("location") or headers.get("Location")
+        if getattr(resp, "status_code", None) in _REDIRECT_STATUSES and location:
+            if hasattr(resp, "close"):
+                resp.close()
+            next_url = urljoin(current_url, location)
+            check_url(next_url, source_key)
+            current_url = next_url
+            # Query params belong to the initial request; redirect Location carries its own.
+            req_kwargs.pop("params", None)
+            if resp.status_code == 303 or (
+                resp.status_code in (301, 302) and current_method == "POST"
+            ):
+                current_method = "GET"
+                req_kwargs.pop("data", None)
+                req_kwargs.pop("json", None)
+            continue
+        return resp
+    raise SourceNotAllowed(
+        f"too many redirects (> {max_redirects}) for source {source_key!r} starting at {url!r}"
+    )
 
 
 # --- Data-scope guardrail (spec section 8) ------------------------------------------------

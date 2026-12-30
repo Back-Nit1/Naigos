@@ -655,7 +655,20 @@ def cache_root(aoi: str) -> Path:
     """``<research cache>/visual/urban/<aoi>``. Honours NAIGOS_CACHE_DIR like the rest."""
     from ..research import cache as research_cache
 
-    return research_cache.cache_dir() / "visual" / "urban" / aoi
+    if aoi not in URBAN_BOUNDS:
+        raise UrbanDataError(f'unknown urban cache area {aoi!r}')
+    base = research_cache.cache_dir()
+    relative = Path('visual') / 'urban' / aoi
+    root = base / relative
+    if root.resolve() != base.resolve() / relative:
+        raise UrbanDataError('linked urban cache directory')
+    return root
+
+
+def _check_cache_files(*paths: Path) -> None:
+    for path in paths:
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise UrbanDataError(f'expected a regular urban cache file: {path}')
 
 
 def payload_path(aoi: str) -> Path:
@@ -677,17 +690,15 @@ def _now() -> str:
 def fetch_raw(query: str, timeout_s: int = QUERY_TIMEOUT_S + 30,
               max_bytes: int = MAX_RESPONSE_BYTES) -> bytes:
     """POST the query to the allowlisted Overpass host, streaming under a byte cap."""
-    from ..research.allowlist import check_url
+    from ..research.allowlist import checked_request
 
-    check_url(OVERPASS_URL, SOURCE_KEY)
-    import requests
-
-    resp = requests.post(OVERPASS_URL, data={"data": query}, stream=True,
-                         timeout=(20, timeout_s), headers={"User-Agent": USER_AGENT})
+    resp = checked_request(
+        'POST', OVERPASS_URL, SOURCE_KEY, data={'data': query}, stream=True,
+        timeout=(20, timeout_s), headers={'User-Agent': USER_AGENT},
+    )
     try:
         if resp.status_code != 200:
-            raise UrbanDataError(f"Overpass answered HTTP {resp.status_code}: "
-                                 f"{resp.text[:200] if resp.text else ''}")
+            raise UrbanDataError(f'Overpass answered HTTP {resp.status_code}')
         buf = bytearray()
         for piece in resp.iter_content(chunk_size=1 << 16):
             buf += piece
@@ -715,6 +726,8 @@ def build(aoi: str, *, force: bool = False, offline: bool = False, fetcher=fetch
     root = cache_root(aoi)
     raw_path = root / f"overpass_{qsha[:12]}.json"
     prov_file = provenance_path(aoi)
+    out = payload_path(aoi)
+    _check_cache_files(raw_path, prov_file, out)
     prov = json.loads(prov_file.read_text()) if prov_file.exists() else {}
 
     raw_rec = prov.get("raw") if prov.get("raw", {}).get("query_sha256") == qsha else None
@@ -751,7 +764,6 @@ def build(aoi: str, *, force: bool = False, offline: bool = False, fetcher=fetch
     }
     payload = derive(raw, bounds, source)
     body = json.dumps(payload, separators=(",", ":")).encode()
-    out = payload_path(aoi)
     out.write_bytes(body)
     prov = {
         "schema": SCHEMA, "aoi": aoi, "bounds": bounds.as_dict, "rationale": bounds.rationale,
@@ -811,16 +823,29 @@ def load(aoi: str) -> UrbanStatus:
     if b is None:
         return UrbanStatus(aoi, "unavailable", reason=f"no documented urban sub-bound for {aoi!r}")
     centre = {"lon": round((b.west + b.east) / 2, 6), "lat": round((b.south + b.north) / 2, 6)}
-    path = payload_path(aoi)
+    try:
+        path = payload_path(aoi)
+        provenance = provenance_path(aoi)
+        _check_cache_files(path, provenance)
+    except (UrbanDataError, OSError, RuntimeError) as exc:
+        return UrbanStatus(aoi, 'invalid', bounds=b.as_dict, focus=centre, reason=str(exc))
     if not path.exists():
         return UrbanStatus(aoi, "unavailable", bounds=b.as_dict, focus=centre, reason=(
             f"urban data unavailable: no local cache at {path}. Build it once with "
             f"`uv run python -m naigos.demo.urban --aoi {aoi}`"))
     try:
-        payload = json.loads(path.read_text())
-    except ValueError as e:
+        body = path.read_bytes()
+        if provenance.exists():
+            record = json.loads(provenance.read_text())
+            derived = record.get('derived') if isinstance(record, dict) else None
+            if not isinstance(derived, dict) or derived.get('sha256') != _sha256(body):
+                raise ValueError('urban payload does not match its recorded sha256')
+        payload = json.loads(body)
+        if not isinstance(payload, dict) or not isinstance(payload.get('counts'), dict):
+            raise ValueError('expected a payload object with counts')
+    except (OSError, ValueError) as e:
         return UrbanStatus(aoi, "invalid", bounds=b.as_dict, focus=centre,
-                           reason=f"urban cache {path} is not JSON ({e})")
+                           reason=f"urban cache {path} is invalid ({e})")
     problems = validate_payload(payload, aoi)
     if problems:
         return UrbanStatus(aoi, "invalid", bounds=b.as_dict, focus=centre,

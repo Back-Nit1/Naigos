@@ -157,7 +157,7 @@ def test_publish_and_resolve_dynamic_checkpoint_and_prune(tmp_path):
     (dest / "theatre.json").write_text('{"aoi": "tehran"}\n')
 
     # Publish ckpt_000010 first
-    ptr = ckpt.publish_dynamic_checkpoint(stale_2, dest, meta={"iter": 10})
+    ptr = ckpt.publish_dynamic_checkpoint(stale_2, dest, meta={"iter": 10, "checkpoint": "theatre_old"})
     if symlinks:
         assert ptr == (dest / ckpt.DYNAMIC_POINTER_NAME).resolve().parent / ckpt.DYNAMIC_POINTER_NAME or ptr.name == "latest"
     else:
@@ -169,6 +169,7 @@ def test_publish_and_resolve_dynamic_checkpoint_and_prune(tmp_path):
 
     meta_doc = json.loads((dest / ckpt.DYNAMIC_POINTER_META).read_text(encoding="utf-8"))
     assert meta_doc["iter"] == 10
+    assert meta_doc["checkpoint"] == stale_2.name
     assert runmeta.PANIC_DIVE_AGENT_NOTE in meta_doc["agent_notes"]
 
     # Republish to ckpt_000050 with prune_stale=True

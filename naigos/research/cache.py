@@ -18,7 +18,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from .allowlist import ALLOWLIST, check_url
+from .allowlist import ALLOWLIST, check_url, checked_request
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 #: The local default, unchanged: ``data_cache/`` next to the package.
@@ -51,6 +51,19 @@ def set_cache_dir(path: str | os.PathLike) -> Path:
 USER_AGENT = "naigos-research/0.1 (open-data research agent; contact via repository)"
 
 
+def _safe_cache_path(rel_path: str) -> Path:
+    """Resolve ``rel_path`` under ``CACHE_DIR`` and reject traversal or absolute paths."""
+    if not isinstance(rel_path, str) or not rel_path or "\x00" in rel_path:
+        raise ValueError(f"unsafe cache path {rel_path!r}")
+    p = Path(rel_path)
+    if p.is_absolute() or p.drive:
+        raise ValueError(f"unsafe absolute cache path {rel_path!r}")
+    dest = CACHE_DIR / p
+    if not dest.resolve().is_relative_to(CACHE_DIR.resolve()):
+        raise ValueError(f"unsafe cache path {rel_path!r}: escapes {CACHE_DIR}")
+    return dest
+
+
 @dataclass
 class Artifact:
     """One cached raw file plus the provenance needed to cite it."""
@@ -68,7 +81,7 @@ class Artifact:
 
     @property
     def abs_path(self) -> Path:
-        return CACHE_DIR / self.path
+        return _safe_cache_path(self.path)
 
 
 def _now() -> str:
@@ -91,12 +104,21 @@ def sha256_bytes(payload: bytes) -> str:
 
 
 def get_artifact(key: str) -> Artifact | None:
-    """Return the cached artifact for ``key`` if it exists on disk, else ``None``."""
+    """Return the cached artifact for ``key`` if it exists on disk and passes SHA-256 verification."""
     entry = load_manifest().get(key)
     if entry is None:
         return None
     art = Artifact(**entry)
-    return art if art.abs_path.exists() else None
+    path = art.abs_path
+    if not path.exists():
+        return None
+    actual_sha = sha256_bytes(path.read_bytes())
+    if actual_sha != art.sha256:
+        raise ValueError(
+            f"cached artifact {key!r} at {path} failed sha256 verification: "
+            f"expected {art.sha256}, got {actual_sha}"
+        )
+    return art
 
 
 def record(
@@ -109,7 +131,7 @@ def record(
 ) -> Artifact:
     """Write ``payload`` to the cache and register it in the manifest."""
     src = ALLOWLIST[source_key]
-    dest = CACHE_DIR / rel_path
+    dest = _safe_cache_path(rel_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(payload)
     art = Artifact(
@@ -154,9 +176,10 @@ def fetch(
         if validate is None or validate(cached.abs_path.read_bytes()):
             return cached
     check_url(url, source_key)
-    import requests  # imported lazily so `data`-only installs need no HTTP stack
-
-    resp = requests.get(url, params=params, timeout=timeout, headers={"User-Agent": USER_AGENT})
+    resp = checked_request(
+        "GET", url, source_key, params=params, timeout=timeout,
+        headers={"User-Agent": USER_AGENT},
+    )
     resp.raise_for_status()
     if validate is not None and not validate(resp.content):
         raise RuntimeError(

@@ -29,6 +29,7 @@ import json
 import os
 import re
 import subprocess
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
@@ -367,9 +368,16 @@ def write_metadata(directory: str | os.PathLike, meta: dict) -> tuple[dict, bool
 def write_json(path: str | os.PathLike, payload) -> None:
     """Atomic-ish write: a killed process leaves the old file, not a half file."""
     path = Path(path)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, default=str))
-    os.replace(tmp, path)
+    serialized = json.dumps(payload, indent=2, default=str)
+    tmp = path.parent / f'.{path.name}.{uuid.uuid4().hex}.tmp'
+    # Exclusive creation prevents an existing file or link from being reused.
+    file = tmp.open('x', encoding='utf-8')
+    try:
+        with file:
+            file.write(serialized)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 # --- the smoke gate ----------------------------------------------------------

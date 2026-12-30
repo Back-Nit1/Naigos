@@ -175,13 +175,22 @@ def derive_profile(art: cache.Artifact) -> dict[str, Any]:
     """Reduce the hourly forecast to a mean vertical profile plus the derived k factor."""
     doc = json.loads(art.abs_path.read_text())
     h = doc["hourly"]
+    hours = h["time"]
+    if not isinstance(hours, list) or not hours:
+        raise ValueError("expected a nonempty hourly time series")
+
+    def series(name: str) -> np.ndarray:
+        values = np.asarray(h[name], dtype=float)
+        if values.shape != (len(hours),) or np.isinf(values).any():
+            raise ValueError(f"invalid hourly series {name}")
+        return values
 
     levels = []
     for lvl in PRESSURE_LEVELS_HPA:
-        t = np.asarray(h[f"temperature_{lvl}hPa"], dtype=float) + 273.15
-        rh = np.asarray(h[f"relative_humidity_{lvl}hPa"], dtype=float)
-        z = np.asarray(h[f"geopotential_height_{lvl}hPa"], dtype=float)
-        ws = np.asarray(h[f"wind_speed_{lvl}hPa"], dtype=float) / 3.6  # km/h -> m/s
+        t = series(f"temperature_{lvl}hPa") + 273.15
+        rh = series(f"relative_humidity_{lvl}hPa")
+        z = series(f"geopotential_height_{lvl}hPa")
+        ws = series(f"wind_speed_{lvl}hPa") / 3.6  # km/h -> m/s
         ok = np.isfinite(t) & np.isfinite(rh) & np.isfinite(z)
         if not ok.any():
             continue
@@ -200,6 +209,8 @@ def derive_profile(art: cache.Artifact) -> dict[str, Any]:
             "wind_speed_ms_p95": round(float(np.nanpercentile(ws, 95)), 2) if np.isfinite(ws).any() else None,
         })
 
+    if not levels:
+        raise ValueError("no usable atmospheric levels")
     levels.sort(key=lambda d: d["geopotential_height_m"])
 
     # Refractivity gradient over the lowest kilometre above the AOI floor, which is the layer
@@ -210,10 +221,12 @@ def derive_profile(art: cache.Artifact) -> dict[str, Any]:
     slope_per_km = float(np.polyfit(z[low] / 1000.0, n[low], 1)[0]) if low.sum() >= 2 else -39.0
     k = effective_earth_factor(slope_per_km)
 
-    sfc_t = np.asarray(h["temperature_2m"], dtype=float) + 273.15
-    sfc_p = np.asarray(h["surface_pressure"], dtype=float) * 100.0
-    sfc_rh = np.asarray(h["relative_humidity_2m"], dtype=float)
+    sfc_t = series("temperature_2m") + 273.15
+    sfc_p = series("surface_pressure") * 100.0
+    sfc_rh = series("relative_humidity_2m")
     sfc_rho = moist_air_density(sfc_p, sfc_t, sfc_rh)
+    if not np.isfinite(sfc_rho).any() or np.isinf(sfc_rho).any():
+        raise ValueError("invalid surface density")
 
     return {
         "site": {"lat": doc["latitude"], "lon": doc["longitude"], "model_elevation_m": doc["elevation"]},

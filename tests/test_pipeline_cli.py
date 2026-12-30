@@ -121,6 +121,9 @@ def test_unlock_refuses_a_live_holder_and_clears_a_dead_one(h):
     h.modal.calls["fc-live"] = {"state": "running"}
     with pytest.raises(admin.AdminError, match="live writer"):
         admin.handle(h.svc, "unlock", {"key": lease.key})
+    with pytest.raises(admin.AdminError, match="force_live"):
+        admin.handle(h.svc, "unlock", {"key": lease.key, "force_live": "false"})
+    assert h.store.get(lease.key) is not None
     h.modal.calls["fc-live"]["state"] = "failed"
     out = admin.handle(h.svc, "unlock", {"key": lease.key})
     assert out["cleared"] == lease.key and out["verdict"] == "dead"

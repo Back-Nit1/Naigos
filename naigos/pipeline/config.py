@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 from pathlib import Path
 
 from ..research.allowlist import ALLOWLIST
@@ -108,7 +109,7 @@ def _str_or_none(where: str, v, max_len: int = 500) -> str | None:
 def _training_kind(where: str, obj, *, weekly: bool) -> dict:
     allowed = {"profile", "overrides", "seed"} | ({"enabled"} if weekly else set())
     _keys(where, obj, allowed)
-    if obj["profile"] not in runmeta.PROFILES:
+    if not isinstance(obj["profile"], str) or obj["profile"] not in runmeta.PROFILES:
         raise ConfigError(f"{where}.profile: {obj['profile']!r} is not one of {sorted(runmeta.PROFILES)}")
     if obj["profile"] == "smoke":
         raise ConfigError(
@@ -116,6 +117,14 @@ def _training_kind(where: str, obj, *, weekly: bool) -> dict:
             "scripts/modal_runs.py submit --profile smoke, which is what arms the smoke gate")
     if not isinstance(obj["overrides"], dict):
         raise ConfigError(f"{where}.overrides: expected an object")
+    for field, value in obj["overrides"].items():
+        if value is None:
+            continue  # resolve_profile uses the profile default for null overrides.
+        if field == "cell_m":
+            if type(value) not in (int, float) or not -math.inf < value < math.inf:
+                raise ConfigError(f"{where}.overrides.cell_m: expected a finite number")
+        elif isinstance(value, bool) or not isinstance(value, int):
+            raise ConfigError(f"{where}.overrides.{field}: expected an integer")
     try:
         runmeta.resolve_profile(obj["profile"], **obj["overrides"])
     except (TypeError, ValueError) as e:
@@ -144,13 +153,13 @@ def validate(doc: dict, *, source: str) -> dict:
             "naigos/rl/modal_pipeline.py`; a schedule in the Volume config would "
             "read as in force while the deployed crons ignored it."
         )
-    if doc["schema"] != CONFIG_SCHEMA:
+    if type(doc["schema"]) is not int or doc["schema"] != CONFIG_SCHEMA:
         raise ConfigError(f"config.schema: expected {CONFIG_SCHEMA}, got {doc['schema']!r}")
     _int("config.version", doc["version"], 1, 10**9)
     _bool("config.paused", doc["paused"])
     doc["pause_reason"] = _str_or_none("config.pause_reason", doc.get("pause_reason"))
     _bool("config.auto_promote", doc["auto_promote"])
-    if doc["aoi"] not in AOIS:
+    if not isinstance(doc["aoi"], str) or doc["aoi"] not in AOIS:
         raise ConfigError(f"config.aoi: {doc['aoi']!r} is not one of {sorted(AOIS)}")
     for k in ("updated_utc", "updated_by", "note"):
         if k in doc:
@@ -169,7 +178,9 @@ def validate(doc: dict, *, source: str) -> dict:
 
     snap = _keys("config.snapshot", doc["snapshot"],
                  {"refresh_sources", "skip_flights", "flight_snapshots", "timeout_s"})
-    if not isinstance(snap["refresh_sources"], list) or len(set(snap["refresh_sources"])) != len(snap["refresh_sources"]):
+    sources = snap["refresh_sources"]
+    if (not isinstance(sources, list) or not all(isinstance(s, str) for s in sources)
+            or len(set(sources)) != len(sources)):
         raise ConfigError("config.snapshot.refresh_sources: expected a list without duplicates")
     bad = sorted(set(snap["refresh_sources"]) - set(REFRESHABLE_SOURCES))
     if bad:

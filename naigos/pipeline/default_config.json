@@ -28,7 +28,7 @@
     "heldout_seeds": [900001, 900002, 900003, 900004, 900005, 900006, 900007, 900008],
     "worlds_per_seed": 16,
     "weekly_worlds_per_seed": 48,
-    "red_level": 0.0,
+    "red_level": 0.5,
     "verifier_episodes": 4,
     "use_cbf": false
   },

@@ -260,8 +260,18 @@ def run_evaluation(svc: Services, payload: dict, *, measure: Callable[..., dict]
                   promotion.INCONCLUSIVE: jobs.INCONCLUSIVE}[decision["outcome"]]
         note = None
         if decision["action"] == "auto_promote":
+            eval_champ = ev.get("champion")
+            eval_gen = (
+                int(eval_champ["generation"])
+                if isinstance(eval_champ, dict) and eval_champ.get("generation") is not None
+                else 0
+            )
             try:
-                pointer = promote(svc, cid, actor="auto-promote", mode="auto", rerun_measure=None)
+                pointer = promote(
+                    svc, cid, actor="auto-promote", mode="auto",
+                    rerun_measure=measure,
+                    expected_generation=eval_gen,
+                )
                 status, note = jobs.PROMOTED, f"auto-promoted to generation {pointer['generation']}"
             except (promotion.PromotionRefused, leases.LeaseError) as e:
                 note = f"auto-promotion refused: {e} {getattr(e, 'problems', '')}"
@@ -343,6 +353,17 @@ def promote(svc: Services, cid: str, *, actor: str, mode: str = "manual",
     layout.validate_candidate_id(cid)
     svc.reload()
     cfg, _ = pcfg.load_effective(svc.lay)
+    if rerun_measure is None and expected_generation is None:
+        # Without a fresh re-run against the live champion, pin CAS to the exact
+        # champion generation this candidate was evaluated against so a concurrent
+        # promotion cannot be silently overwritten.
+        ev = layout.read_json(svc.lay.candidate_dir(cid) / layout.EVALUATION_RECORD) or {}
+        eval_champ = ev.get("champion")
+        expected_generation = (
+            int(eval_champ["generation"])
+            if isinstance(eval_champ, dict) and eval_champ.get("generation") is not None
+            else 0
+        )
     with _champion_lease(svc, f"promote:{cid}:{actor}"):
         pointer = promotion.promote(
             svc.lay, candidate_id=cid, actor=actor, mode=mode,

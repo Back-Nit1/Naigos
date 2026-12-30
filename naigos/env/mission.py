@@ -10,8 +10,9 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 
-from .config import MISSION_FAMILIES, MissionConfig
+from .config import MISSION_FAMILIES, MissionConfig, TerrainConfig
 from .obs import POS_SCALE, RANGE_SCALE
+from . import terrain as terrain_mod
 
 
 MISSION_RNG_STREAM_ID = 108
@@ -60,6 +61,10 @@ def initial_state(
     recovery_pos: jax.Array,
     recovery_active: jax.Array,
     dt: float,
+    *,
+    hmap: jax.Array | None = None,
+    terrain_cfg: TerrainConfig | None = None,
+    bounds: jax.Array | None = None,
 ) -> MissionState:
     """Construct anonymous stages without moving any existing reset RNG stream."""
     b = start.shape[0]
@@ -77,7 +82,18 @@ def initial_state(
         lateral_scale = jnp.linalg.norm(delta[:, :2], axis=-1, keepdims=True)
         xy = (start[:, None, :2] + frac[None, :, None] * delta[:, None, :2]
               + offsets[..., None] * lateral_scale[..., None] * normal[:, None, :])
+        if bounds is not None:
+            w = bounds[1] - bounds[0]
+            h = bounds[3] - bounds[2]
+            margin = jnp.minimum(cfg.stage_radius_m, 0.05 * jnp.minimum(w, h))
+            xy = xy.at[..., 0].set(jnp.clip(xy[..., 0], bounds[0] + margin, bounds[1] - margin))
+            xy = xy.at[..., 1].set(jnp.clip(xy[..., 1], bounds[2] + margin, bounds[3] - margin))
         z = start[:, None, 2] + frac[None, :] * delta[:, None, 2]
+        if hmap is not None and terrain_cfg is not None:
+            g_wp = terrain_mod.sample_height(
+                hmap, terrain_cfg, xy[..., 0].reshape(-1), xy[..., 1].reshape(-1)
+            ).reshape(b, count)
+            z = jnp.maximum(z, g_wp + 200.0)
         generated = jnp.concatenate([xy, z[..., None]], -1)
         stage = stage.at[:, :count, :].set(generated)
     elif cfg.family == "recovery":
@@ -138,7 +154,7 @@ def advance(
         # horizontally and in altitude, without a break. Leaving resets the timer.
         dwell = jnp.where(inside & active, state.dwell_s + dt, 0.0)
         primary_now = (dwell >= cfg.dwell_required_s) & active & ~loss
-        recovered_now = jnp.zeros((b,), dtype=bool)
+        recovered_now = recovery_event & active & ~loss & ~primary_now
         next_idx = idx
     else:
         reached_stage = inside & active & ~loss
@@ -146,9 +162,9 @@ def advance(
         # off. Count the real entries to find the last waypoint.
         last = idx >= (jnp.sum(state.stage_mask, axis=-1) - 1)
         primary_now = reached_stage & last
-        next_idx = jnp.where(reached_stage & ~last, idx + 1, idx)
+        recovered_now = recovery_event & active & ~loss & ~primary_now
+        next_idx = jnp.where(reached_stage & ~last & ~recovered_now, idx + 1, idx)
         dwell = jnp.zeros_like(state.dwell_s)
-        recovered_now = jnp.zeros((b,), dtype=bool)
 
     completed = state.completed | primary_now
     recovered = state.recovered | recovered_now

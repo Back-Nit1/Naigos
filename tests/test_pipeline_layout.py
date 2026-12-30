@@ -27,7 +27,8 @@ def test_snapshot_and_candidate_ids_are_strict():
     for validate, bad_ids in (
         (layout.validate_snapshot_id, (
             "../etc", "s-20260911-../../x", "s-20260911-ABCDEF123456", "s-2026091-abcdef123456",
-            "s-20260911-abcdef12345", "/abs", "", None, 7, "s-20260911-abcdef123456/..")),
+            "s-20260911-abcdef12345", "/abs", "", None, 7, "s-20260911-abcdef123456/..",
+            "s-20260911-abcdef123456\n")),
         (layout.validate_candidate_id, (
             "c-20260911-nightly-../../../x", "c-20260911-evil-abcdef123456", "pipeline",
             "c-20260911-nightly-abcdef123456/../../s", "c-20260911-nightly-abcdef12345g")),
@@ -57,6 +58,8 @@ def test_paths_cannot_escape_the_pipeline_root(tmp_path):
         lay.lock_path("candidate:../../x")
     with pytest.raises(layout.LayoutError):
         lay.lock_path("Candidate:x")
+    with pytest.raises(layout.LayoutError):
+        lay.lock_path("candidate__x")
     with pytest.raises(layout.LayoutError):
         lay._inside(tmp_path / "pipeline" / ".." / "elsewhere")
     assert lay.lock_path("candidate:c-20260911-nightly-0123456789ab").name == \
@@ -161,11 +164,17 @@ def test_invalid_volume_configs_are_refused():
         (lambda d: d.update(surprise=1), "unknown key"),
         (lambda d: d.pop("gates"), "missing key"),
         (lambda d: d.update(auto_promote="yes"), "true/false"),
+        (lambda d: d.update(schema=True), "config.schema"),
+        (lambda d: d.update(aoi=[]), "config.aoi"),
+        (lambda d: d["snapshot"].update(refresh_sources=[{}]), "refresh_sources"),
         (lambda d: d.update(aoi="somewhere_else"), "config.aoi"),
         (lambda d: d["snapshot"].update(refresh_sources=["some_random_blog"]), "not fetchable"),
         (lambda d: d["snapshot"].update(refresh_sources=["radar_theory"]), "not fetchable"),
         (lambda d: d["training"]["nightly"].update(profile="huge"), "profile"),
         (lambda d: d["training"]["nightly"].update(overrides={"iterations": -1}), "positive"),
+        (lambda d: d["training"]["nightly"].update(overrides={"iterations": True}), "integer"),
+        (lambda d: d["training"]["nightly"].update(overrides={"n_steps": 1.5}), "integer"),
+        (lambda d: d["training"]["nightly"].update(overrides={"cell_m": float("nan")}), "finite"),
         (lambda d: d["training"]["nightly"].update(overrides={"learning_rate": 1}), "cannot override"),
         (lambda d: d["evaluation"].update(heldout_seeds=[0, 5]), "overlap training seeds"),
         (lambda d: d["evaluation"].update(heldout_seeds=[5, 5]), "duplicate"),
